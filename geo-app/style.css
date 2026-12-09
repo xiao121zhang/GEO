@@ -1,0 +1,651 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font: 14px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft Yahei", sans-serif;
+  color: #202b40;
+  background: #f5f7fb;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid #dce3ed;
+  background: white;
+  border-radius: 7px;
+  padding: 9px 15px;
+  color: #39465b;
+}
+
+button:hover {
+  border-color: #3878ed;
+  color: #2563eb;
+}
+
+button.primary {
+  background: #2867e8;
+  color: white;
+  border-color: #2867e8;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+aside {
+  width: 224px;
+  position: fixed;
+  inset: 0 auto 0 0;
+  background: white;
+  border-right: 1px solid #e4e9f1;
+  padding: 24px 15px;
+}
+
+.brand {
+  font-size: 21px;
+  font-weight: 750;
+  padding: 0 10px 30px;
+  letter-spacing: -0.5px;
+}
+
+.brand b {
+  color: #2867e8;
+}
+
+.nav {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  margin: 6px 0;
+  padding: 13px 15px;
+}
+
+.nav.active {
+  background: #eaf1ff;
+  color: #2463df;
+  font-weight: 650;
+}
+
+.muted {
+  color: #8490a3;
+  font-size: 13px;
+}
+
+.sidefoot {
+  position: absolute;
+  bottom: 25px;
+  left: 25px;
+}
+
+.main {
+  margin-left: 224px;
+}
+
+header {
+  height: 66px;
+  background: white;
+  border-bottom: 1px solid #e4e9f1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 30px;
+}
+
+main {
+  max-width: 1400px;
+  margin: auto;
+  padding: 26px 32px 45px;
+}
+
+h1 {
+  font-size: 25px;
+  margin: 0 0 8px;
+}
+
+h2 {
+  font-size: 17px;
+  margin: 0 0 16px;
+}
+
+h3 {
+  font-size: 15px;
+  margin: 0 0 10px;
+}
+
+p {
+  line-height: 1.7;
+  margin: 8px 0;
+}
+
+.card {
+  background: white;
+  border: 1px solid #e4e9f1;
+  border-radius: 10px;
+  padding: 22px;
+  margin: 18px 0;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.between {
+  justify-content: space-between;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+}
+
+.two {
+  grid-template-columns: 1fr 1fr;
+}
+
+.metric {
+  font-size: 29px;
+  font-weight: 700;
+  margin: 9px 0;
+}
+
+.tile {
+  border: 1px solid #e5eaf2;
+  border-radius: 8px;
+  padding: 17px;
+}
+
+.steps {
+  display: flex;
+  gap: 8px;
+  margin: 22px 0;
+  flex-wrap: wrap;
+}
+
+.step {
+  flex: 1;
+  min-width: 110px;
+  border: 1px solid #e0e6ee;
+  background: white;
+  padding: 13px;
+  border-radius: 8px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.step.on {
+  background: #edf4ff;
+  border-color: #8bb0ff;
+  color: #2463df;
+  font-weight: 650;
+}
+
+.step.done {
+  color: #16815e;
+}
+
+.tag {
+  display: inline-block;
+  padding: 4px 9px;
+  border-radius: 5px;
+  background: #edf3ff;
+  color: #2867e8;
+  font-size: 12px;
+}
+
+.green {
+  background: #e9f8ef;
+  color: #19845b;
+}
+
+.orange {
+  background: #fff3e2;
+  color: #a76712;
+}
+
+label {
+  display: block;
+  font-weight: 600;
+  margin: 16px 0 8px;
+}
+
+input:not([type=checkbox]),
+textarea,
+select {
+  width: 100%;
+  border: 1px solid #dce3ed;
+  border-radius: 7px;
+  padding: 11px;
+  background: white;
+  color: #25334b;
+}
+
+textarea {
+  min-height: 95px;
+  resize: vertical;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  text-align: left;
+}
+
+th,
+td {
+  padding: 13px 10px;
+  border-bottom: 1px solid #edf0f5;
+  vertical-align: top;
+}
+
+th {
+  background: #f7f9fc;
+  color: #68758a;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.link {
+  border: 0;
+  padding: 0;
+  color: #2867e8;
+  background: none;
+}
+
+.bar {
+  height: 8px;
+  background: #eaf0f9;
+  border-radius: 8px;
+  overflow: hidden;
+  margin: 10px 0;
+}
+
+.bar i {
+  display: block;
+  height: 100%;
+  background: #3978ed;
+  border-radius: 8px;
+}
+
+.notice {
+  padding: 12px 15px;
+  background: #f0f5ff;
+  color: #45638e;
+  border-radius: 7px;
+  line-height: 1.6;
+}
+
+.empty {
+  text-align: center;
+  padding: 35px;
+  color: #8490a3;
+}
+
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.toast {
+  position: fixed;
+  bottom: 28px;
+  right: 28px;
+  background: #26364e;
+  color: white;
+  padding: 13px 20px;
+  border-radius: 8px;
+  display: none;
+  z-index: 10;
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: #14203955;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 9;
+}
+
+.modal {
+  background: white;
+  border-radius: 12px;
+  width: min(660px, 90vw);
+  max-height: 85vh;
+  overflow: auto;
+  padding: 25px;
+}
+
+.small {
+  font-size: 12px;
+}
+
+@media (max-width: 850px) {
+  aside {
+    width: 155px;
+  }
+
+  .main {
+    margin-left: 155px;
+  }
+
+  main {
+    padding: 18px;
+  }
+
+  .grid {
+    grid-template-columns: 1fr;
+  }
+
+  .brand {
+    font-size: 17px;
+  }
+
+  table {
+    font-size: 12px;
+  }
+}
+
+.dash .card {
+  margin: 0;
+  padding: 17px 20px;
+}
+
+.dash {
+  display: grid;
+  gap: 16px;
+}
+
+.dash .steps {
+  margin: 12px 0 0;
+  gap: 6px;
+}
+
+.dash .step {
+  padding: 8px;
+  min-width: 80px;
+  font-size: 12px;
+}
+
+.dash .grid {
+  gap: 14px;
+}
+
+.dash .four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.dash .metric {
+  color: #2867e8;
+  font-size: 30px;
+}
+
+.dash h2 {
+  margin-bottom: 12px;
+}
+
+.dash .entry {
+  padding: 11px 0;
+  border-bottom: 1px solid #edf0f5;
+}
+
+.dash .entry:last-child {
+  border: 0;
+}
+
+.dash .entry p {
+  margin: 3px 0;
+}
+
+.dash .filters select {
+  width: auto;
+  max-width: 190px;
+  padding: 7px 10px;
+}
+
+.dash .chart {
+  width: 100%;
+  height: 200px;
+}
+
+.dash .compact {
+  padding: 14px 20px;
+}
+
+.dash .empty {
+  padding: 20px;
+}
+
+.dash .chartrow {
+  align-items: stretch;
+}
+
+.dash .rank {
+  margin: 12px 0;
+}
+
+.dash .rank .bar {
+  margin: 6px 0;
+}
+
+.dash .entry .link {
+  white-space: nowrap;
+}
+
+.dash .sub {
+  font-size: 12px;
+  color: #8490a3;
+}
+
+.dash .filters {
+  flex-wrap: wrap;
+}
+
+.dash td {
+  vertical-align: middle;
+}
+
+@media (max-width: 1050px) {
+  .dash .four {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .dash .two {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mockdash {
+  gap: 14px;
+}
+
+.mockdash .card {
+  padding: 16px 18px;
+  border-radius: 8px;
+}
+
+.mockdash .dashheading h1 {
+  font-size: 24px;
+  margin: 0;
+}
+
+.mockdash .dashheading p {
+  margin: 3px 0 0;
+}
+
+.mockdash h2 {
+  font-size: 15px;
+  margin: 0 0 10px;
+}
+
+.mockdash .row > h2 {
+  margin: 0;
+}
+
+.mockdash .compact {
+  padding: 13px 18px;
+}
+
+.mockdash .currentline {
+  margin: 9px 0 12px;
+}
+
+.mockdash .currentline h3 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+.mockdash .dashsteps {
+  border-top: 1px solid #edf0f4;
+  padding-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 5px;
+}
+
+.mockdash .dashstep {
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  font-size: 12px;
+  color: #667085;
+}
+
+.mockdash .stepcircle {
+  width: 21px;
+  height: 21px;
+  border: 2px solid #c5cad3;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  line-height: 1;
+  color: #fff;
+}
+
+.mockdash .complete .stepcircle {
+  background: #16a34a;
+  border-color: #16a34a;
+}
+
+.mockdash .current {
+  color: #2864e8;
+}
+
+.mockdash .current .stepcircle {
+  border-color: #2864e8;
+  color: #2864e8;
+  font-size: 10px;
+}
+
+.mockdash .stepchev {
+  color: #c5cad3;
+  font-size: 19px;
+}
+
+.mockdash .metric {
+  font-size: 28px;
+  margin: 5px 0;
+}
+
+.mockdash .chart {
+  height: 190px;
+}
+
+.mockdash .rank {
+  margin: 13px 0;
+}
+
+.mockdash .rank .bar {
+  height: 7px;
+  margin: 5px 0;
+}
+
+.mockdash .entry {
+  padding: 10px 0;
+  border: 0;
+}
+
+.mockdash .entry strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mockdash .entry p {
+  margin: 2px 0;
+}
+
+.mockdash .docicon {
+  font-size: 24px;
+  color: #2864e8;
+}
+
+.mockdash table th {
+  background: white;
+  font-weight: 500;
+}
+
+.mockdash table th,
+.mockdash table td {
+  padding: 10px 6px;
+  font-size: 12px;
+}
+
+.mockdash .tag {
+  font-size: 12px;
+}
+
+.mockdash .link {
+  font-size: 13px;
+}
+
+.mockdash .four .card {
+  min-width: 0;
+}
+
+.mockdash .two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 850px) {
+  .mockdash .two {
+    grid-template-columns: 1fr;
+  }
+
+  .mockdash .dashstep {
+    font-size: 10px;
+  }
+
+  .mockdash .currentline {
+    flex-wrap: wrap;
+  }
+}
+
+body.hide-sidebar aside {
+  display: none !important;
+}
+
+body.hide-sidebar .main {
+  margin-left: 0 !important;
+}
