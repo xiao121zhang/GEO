@@ -649,3 +649,92 @@ body.hide-sidebar aside {
 body.hide-sidebar .main {
   margin-left: 0 !important;
 }
+
+.script-type-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.script-type-btn {
+  position: relative;
+  padding: 8px 18px;
+  border-radius: 7px;
+  border: 1px solid #dce4f0;
+  background: #f5f8fc;
+  color: #3d4d66;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.script-type-btn:hover {
+  background: #edf3ff;
+  border-color: #9cbcff;
+  color: #2463df;
+}
+
+.script-type-btn.active {
+  background: #e8f0ff;
+  border-color: #4c84ff;
+  color: #2463df;
+  font-weight: 600;
+}
+
+.script-type-btn::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%) translateY(4px);
+  width: max-content;
+  max-width: 340px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #1f2d42;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 8px 20px rgba(20, 32, 57, 0.22);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 30;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.script-type-btn::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%) translateY(4px);
+  border: 6px solid transparent;
+  border-top-color: #1f2d42;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 30;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.script-type-btn:first-child::after {
+  left: 0;
+  transform: translateX(0) translateY(4px);
+}
+
+.script-type-btn:hover::after,
+.script-type-btn:hover::before,
+.script-type-btn:focus-visible::after,
+.script-type-btn:focus-visible::before {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.script-type-btn:first-child:hover::after,
+.script-type-btn:first-child:focus-visible::after {
+  transform: translateX(0) translateY(0);
+}

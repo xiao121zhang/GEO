@@ -28,6 +28,8 @@ venv/
 env/
 
 # 系统与编辑器临时文件
+.idea/
+.vscode/
 .DS_Store
 Thumbs.db
 *.log

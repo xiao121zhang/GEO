@@ -6,20 +6,88 @@ from email.policy import default as email_default_policy
 import io
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.request
 
 import config
 from app.doc_parser import MAX_DOC_CHARS, extract_document_text
-from app.prompts import SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
-from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id
+from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
+from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
 from app.storage import list_rule_documents, normalize_task_id, save_generated_scripts
 
 logger = logging.getLogger(__name__)
 
 ALLOWED_DURATIONS = ("60秒", "90秒", "120秒")
+MIN_CUSTOM_DURATION_SEC = 5
+MAX_CUSTOM_DURATION_SEC = 1800
 ALLOWED_COUNTS = (1, 2, 3)
+
+
+def normalize_duration(raw: str) -> str:
+    """规范化视频时长：支持 60秒/90秒/120秒 及 5~1800 秒自定义时长（如 45 / 45s / 45秒）。"""
+    text = (raw or "").strip() or "60秒"
+    if text in ALLOWED_DURATIONS:
+        return text
+    match = re.fullmatch(r"(\d+)\s*(?:秒|s|S)?", text)
+    if not match:
+        raise ValueError(
+            f"duration 仅支持 {' / '.join(ALLOWED_DURATIONS)} 或 {MIN_CUSTOM_DURATION_SEC}～{MAX_CUSTOM_DURATION_SEC} 秒的自定义时长"
+        )
+    seconds = int(match.group(1))
+    if seconds < MIN_CUSTOM_DURATION_SEC or seconds > MAX_CUSTOM_DURATION_SEC:
+        raise ValueError(
+            f"自定义视频时长需在 {MIN_CUSTOM_DURATION_SEC}～{MAX_CUSTOM_DURATION_SEC} 秒之间"
+        )
+    return f"{seconds}秒"
+
+
+def normalize_script_type(raw: str) -> str:
+    """校验脚本框架类型：空字符串表示不指定，非空时必须在 SCRIPT_FRAMEWORKS 中。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text in SCRIPT_FRAMEWORKS:
+        return text
+    allowed = " / ".join(SCRIPT_FRAMEWORKS.keys())
+    raise ValueError(f"不支持的脚本类型（{text}），可选值：{allowed} 或留空")
+
+
+def normalize_script_output(text: str) -> str:
+    """后处理脚本输出：确保「发布文案与话题」中的 #话题 始终另起一行，不改动脚本正文。"""
+    raw = (text or "").strip()
+    if not raw:
+        return raw
+
+    body_match = re.search(r"\n\s*脚本正文[：:]", raw)
+    if body_match:
+        header_part = raw[: body_match.start()]
+        body_part = raw[body_match.start() :]
+    else:
+        header_part = raw
+        body_part = ""
+
+    fixed_lines: list[str] = []
+    for line in header_part.splitlines():
+        stripped = line.strip()
+        if (
+            stripped
+            and not stripped.startswith("#")
+            and not re.match(r"^发布文案与话题[：:]?$", stripped)
+            and re.search(r"#[^\s#]+", stripped)
+        ):
+            m = re.match(r"^(.+?)\s*(#[^\s#].*)$", stripped)
+            if m:
+                copy_part = m.group(1).strip()
+                tags_part = m.group(2).strip()
+                if copy_part:
+                    fixed_lines.append(copy_part)
+                fixed_lines.append(tags_part)
+                continue
+        fixed_lines.append(line)
+
+    return ("\n".join(fixed_lines).rstrip() + body_part).strip()
 
 
 def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, dict]]:
@@ -126,6 +194,7 @@ def _call_llm_script(
     index: int,
     total: int,
     rule_docs: list[dict] | None = None,
+    script_type: str = "",
 ) -> str:
     user_prompt = build_script_user_prompt(
         target_question=target_question,
@@ -136,6 +205,7 @@ def _call_llm_script(
         index=index,
         total=total,
         rule_docs=rule_docs,
+        script_type=script_type,
     )
 
     try:
@@ -162,7 +232,7 @@ def _call_llm_script(
             temperature=0.7,
         )
         content = completion.choices[0].message.content or ""
-        return content.strip()
+        return normalize_script_output(content)
 
     # 兜底：若未安装 openai SDK，退回标准库 urllib
     base_url = provider_cfg["base_url"].rstrip("/")
@@ -186,7 +256,7 @@ def _call_llm_script(
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"].strip()
+    return normalize_script_output(data["choices"][0]["message"]["content"])
 
 
 async def _call_llm_script_async(
@@ -199,6 +269,7 @@ async def _call_llm_script_async(
     index: int,
     total: int,
     rule_docs: list[dict] | None = None,
+    script_type: str = "",
 ) -> str:
     """异步调用大模型（优先 openai.AsyncOpenAI，未安装时回退线程池）。"""
     user_prompt = build_script_user_prompt(
@@ -210,6 +281,7 @@ async def _call_llm_script_async(
         index=index,
         total=total,
         rule_docs=rule_docs,
+        script_type=script_type,
     )
 
     try:
@@ -236,7 +308,7 @@ async def _call_llm_script_async(
                 temperature=0.7,
             )
         content = completion.choices[0].message.content or ""
-        return content.strip()
+        return normalize_script_output(content)
 
     return await asyncio.to_thread(
         _call_llm_script,
@@ -249,6 +321,7 @@ async def _call_llm_script_async(
         index=index,
         total=total,
         rule_docs=rule_docs,
+        script_type=script_type,
     )
 
 
@@ -284,12 +357,10 @@ def generate_scripts(fields: dict[str, str], files: dict[str, dict]) -> dict:
     target_question = (fields.get("target_question") or "").strip()
     reference_text = (fields.get("reference_text") or "").strip()
     requirements = (fields.get("requirements") or "").strip()
-    duration = (fields.get("duration") or "60秒").strip()
+    duration = normalize_duration(fields.get("duration") or "60秒")
+    script_type = normalize_script_type(fields.get("script_type") or "")
     raw_count = (fields.get("count") or "1").strip()
     raw_rules = fields.get("rules") or "[]"
-
-    if duration not in ALLOWED_DURATIONS:
-        raise ValueError(f"duration 仅支持：{' / '.join(ALLOWED_DURATIONS)}")
 
     try:
         count = int(raw_count)
@@ -317,11 +388,12 @@ def generate_scripts(fields: dict[str, str], files: dict[str, dict]) -> dict:
     )
     reference_truncated = bool((parsed_doc and parsed_doc["truncated"]) or merged_truncated)
 
-    if not merged_reference and not requirements:
-        raise ValueError("请提供 reference_text、reference_file 或 requirements 中的至少一项")
+    if not merged_reference:
+        raise ValueError("请填写参考资料或上传参考资料文件")
 
     rules_list = parse_rules_json(raw_rules)
-    rule_docs = list_rule_documents()
+    tid = normalize_task_id(fields.get("task_id", ""))
+    rule_docs = list_rule_documents(tid)
 
     model_chain = config.get_model_chain("text")
     scripts = []
@@ -358,18 +430,32 @@ def generate_scripts(fields: dict[str, str], files: dict[str, dict]) -> dict:
                     index=i,
                     total=count,
                     rule_docs=rule_docs,
+                    script_type=script_type,
                 )
                 item_mode = "llm"
                 item_provider = provider_cfg["provider"]
                 item_model = provider_cfg["model"]
+                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
                 logger.info(
                     "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
                     i + 1,
                     count,
-                    int((time.perf_counter() - llm_started) * 1000),
+                    llm_elapsed_ms,
                     item_provider,
                     item_model,
                     len(text),
+                )
+                track_event(
+                    "llm_call",
+                    status="ok",
+                    task_id=tid,
+                    duration_ms=llm_elapsed_ms,
+                    provider=item_provider,
+                    model=item_model,
+                    script_index=i + 1,
+                    attempt=idx + 1,
+                    is_fallback=idx > 0,
+                    output_chars=len(text),
                 )
                 break
             except Exception as exc:
@@ -379,16 +465,30 @@ def generate_scripts(fields: dict[str, str], files: dict[str, dict]) -> dict:
                     if next_cfg
                     else "全部模型均失败，降级为本地模拟脚本"
                 )
+                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
                 logger.error(
                     "第 %d/%d 版调用 %s:%s 失败 (%dms)，%s: %s",
                     i + 1,
                     count,
                     provider_cfg["provider"],
                     provider_cfg["model"],
-                    int((time.perf_counter() - llm_started) * 1000),
+                    llm_elapsed_ms,
                     fallback_hint,
                     exc,
                     exc_info=True,
+                )
+                track_event(
+                    "llm_call",
+                    status="error",
+                    task_id=tid,
+                    duration_ms=llm_elapsed_ms,
+                    provider=provider_cfg["provider"],
+                    model=provider_cfg["model"],
+                    script_index=i + 1,
+                    attempt=idx + 1,
+                    is_fallback=idx > 0,
+                    will_fallback=bool(next_cfg),
+                    error_type=type(exc).__name__,
                 )
 
         if item_mode != "llm":
@@ -441,6 +541,7 @@ def generate_scripts(fields: dict[str, str], files: dict[str, dict]) -> dict:
             "reference_filename": parsed_doc["filename"] if parsed_doc else None,
             "reference_truncated": reference_truncated,
             "duration": duration,
+            "script_type": script_type,
             "count": count,
             "rules_count": len(rules_list),
             "rule_files_count": len(rule_docs),
@@ -459,12 +560,10 @@ async def generate_scripts_async(
     target_question = (fields.get("target_question") or "").strip()
     reference_text = (fields.get("reference_text") or "").strip()
     requirements = (fields.get("requirements") or "").strip()
-    duration = (fields.get("duration") or "60秒").strip()
+    duration = normalize_duration(fields.get("duration") or "60秒")
+    script_type = normalize_script_type(fields.get("script_type") or "")
     raw_count = (fields.get("count") or "1").strip()
     raw_rules = fields.get("rules") or "[]"
-
-    if duration not in ALLOWED_DURATIONS:
-        raise ValueError(f"duration 仅支持：{' / '.join(ALLOWED_DURATIONS)}")
 
     try:
         count = int(raw_count)
@@ -496,8 +595,8 @@ async def generate_scripts_async(
     )
     reference_truncated = bool((parsed_doc and parsed_doc["truncated"]) or merged_truncated)
 
-    if not merged_reference and not requirements:
-        raise ValueError("请提供 reference_text、reference_file 或 requirements 中的至少一项")
+    if not merged_reference:
+        raise ValueError("请填写参考资料或上传参考资料文件")
 
     rules_list = parse_rules_json(raw_rules)
     rule_docs = await asyncio.to_thread(list_rule_documents, tid)
@@ -505,10 +604,11 @@ async def generate_scripts_async(
     model_chain = config.get_model_chain("text")
 
     logger.info(
-        "开始异步并发生成脚本: task=%s target=%s duration=%s count=%d rule_docs=%d extra_rules=%d ref_chars=%d model_chain=%s",
+        "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s count=%d rule_docs=%d extra_rules=%d ref_chars=%d model_chain=%s",
         tid,
         target_question[:40] if target_question else "-",
         duration,
+        script_type or "-",
         count,
         len(rule_docs),
         len(rules_list),
@@ -538,18 +638,32 @@ async def generate_scripts_async(
                         index=i,
                         total=count,
                         rule_docs=rule_docs,
+                        script_type=script_type,
                     )
                 item_mode = "llm"
                 item_provider = provider_cfg["provider"]
                 item_model = provider_cfg["model"]
+                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
                 logger.info(
                     "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
                     i + 1,
                     count,
-                    int((time.perf_counter() - llm_started) * 1000),
+                    llm_elapsed_ms,
                     item_provider,
                     item_model,
                     len(text),
+                )
+                track_event(
+                    "llm_call",
+                    status="ok",
+                    task_id=tid,
+                    duration_ms=llm_elapsed_ms,
+                    provider=item_provider,
+                    model=item_model,
+                    script_index=i + 1,
+                    attempt=idx + 1,
+                    is_fallback=idx > 0,
+                    output_chars=len(text),
                 )
                 break
             except Exception as exc:
@@ -559,16 +673,30 @@ async def generate_scripts_async(
                     if next_cfg
                     else "全部模型均失败，降级为本地模拟脚本"
                 )
+                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
                 logger.error(
                     "第 %d/%d 版调用 %s:%s 失败 (%dms)，%s: %s",
                     i + 1,
                     count,
                     provider_cfg["provider"],
                     provider_cfg["model"],
-                    int((time.perf_counter() - llm_started) * 1000),
+                    llm_elapsed_ms,
                     fallback_hint,
                     exc,
                     exc_info=True,
+                )
+                track_event(
+                    "llm_call",
+                    status="error",
+                    task_id=tid,
+                    duration_ms=llm_elapsed_ms,
+                    provider=provider_cfg["provider"],
+                    model=provider_cfg["model"],
+                    script_index=i + 1,
+                    attempt=idx + 1,
+                    is_fallback=idx > 0,
+                    will_fallback=bool(next_cfg),
+                    error_type=type(exc).__name__,
                 )
 
         if item_mode != "llm":
@@ -627,6 +755,7 @@ async def generate_scripts_async(
             "reference_filename": parsed_doc["filename"] if parsed_doc else None,
             "reference_truncated": reference_truncated,
             "duration": duration,
+            "script_type": script_type,
             "count": count,
             "rules_count": len(rules_list),
             "rule_files_count": len(rule_docs),

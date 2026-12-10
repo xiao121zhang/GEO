@@ -42,8 +42,14 @@ DATA_DIR = _resolve_path(os.getenv("DATA_DIR") or os.getenv("LINGHU_DATA_DIR") o
 LOG_DIR = _resolve_path(os.getenv("LOG_DIR") or "", "logs")
 LINGHU_PYTHON = os.getenv("LINGHU_PYTHON", "")
 UI_HIDE_SIDEBAR = _env_bool("UI_HIDE_SIDEBAR", True)
-LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "6"))
-DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "3"))
+LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "20"))
+DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "8"))
+ASYNC_THREAD_POOL_SIZE = max(
+    LLM_MAX_CONCURRENCY + DOC_PARSE_CONCURRENCY + 12,
+    int(os.getenv("ASYNC_THREAD_POOL_SIZE") or "40"),
+)
+UVICORN_WORKERS = max(1, int(os.getenv("UVICORN_WORKERS") or "1"))
+UVICORN_LIMIT_CONCURRENCY = max(20, int(os.getenv("UVICORN_LIMIT_CONCURRENCY") or "200"))
 
 # 2. 阿里百炼 DashScope 配置
 DASHSCOPE_API_BASE = os.getenv("DASHSCOPE_API_BASE", "")

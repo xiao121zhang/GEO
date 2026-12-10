@@ -6,8 +6,11 @@
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import json
 import logging
+from pathlib import Path
 import sys
 import time
 from urllib.parse import quote
@@ -21,7 +24,7 @@ import uvicorn
 
 import config
 from app.doc_parser import parse_rules_from_document
-from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime
+from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
 from app.services import get_health_status
 from app.storage import (
@@ -41,7 +44,23 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 
 logger = logging.getLogger(__name__)
 
-fastapi_app = FastAPI(title="GEO 视频分析", docs_url="/docs", redoc_url=None)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if not logging.getLogger().handlers:
+        setup_runtime()
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(
+        max_workers=config.ASYNC_THREAD_POOL_SIZE,
+        thread_name_prefix="geo-worker",
+    )
+    loop.set_default_executor(executor)
+    try:
+        yield
+    finally:
+        executor.shutdown(wait=False)
+
+
+fastapi_app = FastAPI(title="GEO 视频分析", docs_url="/docs", redoc_url=None, lifespan=_lifespan)
 
 
 def _json_resp(payload: dict, status_code: int = 200) -> JSONResponse:
@@ -60,6 +79,8 @@ async def request_context_middleware(request: Request, call_next):
     try:
         response = await call_next(request)
         response.headers["X-Request-Id"] = req_id
+        if request.url.path == "/" or request.url.path.endswith((".html", ".js", ".css")):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         client_host = request.client.host if request.client else "-"
         logger.info(
@@ -71,13 +92,21 @@ async def request_context_middleware(request: Request, call_next):
             elapsed_ms,
         )
         return response
-    except Exception:
+    except Exception as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.exception(
             'HTTP 未捕获异常: "%s %s" (%dms)',
             request.method,
             request.url.path,
             elapsed_ms,
+        )
+        track_event(
+            "http_unhandled_error",
+            status="error",
+            duration_ms=elapsed_ms,
+            method=request.method,
+            path=request.url.path,
+            error_type=type(exc).__name__,
         )
         return _json_resp({"ok": False, "error": "服务器内部错误，请查看 logs/error.log"}, status_code=500)
     finally:
@@ -91,9 +120,17 @@ def _extract_task_id(request: Request, explicit: str = "") -> str:
 
 @fastapi_app.get("/api/bootstrap")
 async def api_bootstrap(request: Request):
+    started = time.perf_counter()
     task_id = _extract_task_id(request)
     health = get_health_status()
     files = await asyncio.to_thread(list_rule_files, task_id)
+    track_event(
+        "page_bootstrap",
+        status="ok",
+        task_id=task_id,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        rule_files_count=len(files),
+    )
     return _json_resp(
         {
             "ok": True,
@@ -107,8 +144,11 @@ async def api_bootstrap(request: Request):
 
 @fastapi_app.post("/api/rules")
 async def api_upload_rules(request: Request):
+    started = time.perf_counter()
     task_id = _extract_task_id(request)
     form = None
+    file_ext = ""
+    file_bytes = 0
     try:
         form = await request.form()
         if form.get("task_id") and not isinstance(form.get("task_id"), StarletteUploadFile):
@@ -122,8 +162,10 @@ async def api_upload_rules(request: Request):
         if not isinstance(upload, StarletteUploadFile) or not upload.filename:
             raise ValueError("缺少上传文件字段：rules_file")
 
+        file_ext = Path(upload.filename).suffix.lower()
         content = await upload.read()
-        if not content or len(content) > MAX_UPLOAD_BYTES:
+        file_bytes = len(content)
+        if not content or file_bytes > MAX_UPLOAD_BYTES:
             raise ValueError("上传文件为空或超过 20MB 限制")
 
         async with get_doc_semaphore():
@@ -137,20 +179,50 @@ async def api_upload_rules(request: Request):
         )
     except ValueError as exc:
         logger.warning("上传规则文件校验失败 (task=%s): %s", task_id, exc)
+        track_event(
+            "rule_upload",
+            status="invalid",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            file_ext=file_ext,
+            file_bytes=file_bytes,
+            error_type=type(exc).__name__,
+        )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
-    except Exception:
+    except Exception as exc:
         logger.exception("上传规则文件处理异常 (task=%s)", task_id)
+        track_event(
+            "rule_upload",
+            status="error",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            file_ext=file_ext,
+            file_bytes=file_bytes,
+            error_type=type(exc).__name__,
+        )
         return _json_resp({"ok": False, "error": "解析或保存规则文件失败，请查看 logs/error.log"}, status_code=500)
     finally:
         if form is not None:
             await form.close()
 
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
     logger.info(
         "已从文件解析并保存规则文档: task=%s file=%s parsed=%d md_chars=%d",
         task_id,
         parsed["filename"],
         len(parsed["rules"]),
         len(parsed["markdown_text"]),
+    )
+    track_event(
+        "rule_upload",
+        status="ok",
+        task_id=task_id,
+        duration_ms=elapsed_ms,
+        file_ext=file_ext,
+        file_bytes=file_bytes,
+        parsed_rules=len(parsed["rules"]),
+        md_chars=len(parsed["markdown_text"]),
+        truncated=bool(parsed["truncated"]),
     )
     return _json_resp(
         {
@@ -166,6 +238,7 @@ async def api_upload_rules(request: Request):
 
 @fastapi_app.delete("/api/rules")
 async def api_delete_rules(request: Request, name: str = Query(default="")):
+    started = time.perf_counter()
     task_id = _extract_task_id(request)
     filename = (name or "").strip()
     if filename:
@@ -175,12 +248,35 @@ async def api_delete_rules(request: Request, name: str = Query(default="")):
         deleted = await asyncio.to_thread(clear_custom_rules, task_id)
         logger.info("已清空持久化规则文件: task=%s count=%d", task_id, deleted)
     files = await asyncio.to_thread(list_rule_files, task_id)
+    track_event(
+        "rule_delete",
+        status="ok",
+        task_id=task_id,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        scope="single" if filename else "all",
+        deleted_count=deleted,
+        remaining_files=len(files),
+    )
     return _json_resp({"ok": True, "task_id": task_id, "deleted": deleted, "files": files})
 
 
 @fastapi_app.get("/api/scripts")
-async def api_list_scripts(limit: int = Query(default=50, ge=1, le=200), task_id: str = Query(default="")):
+async def api_list_scripts(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    task_id: str = Query(default=""),
+):
+    started = time.perf_counter()
     history = await asyncio.to_thread(list_script_history, limit, task_id or None)
+    track_event(
+        "script_history_view",
+        status="ok",
+        task_id=_extract_task_id(request, task_id),
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        limit=limit,
+        filtered_by_task=bool(task_id),
+        returned_count=len(history),
+    )
     return _json_resp({"ok": True, "history": history})
 
 
@@ -190,6 +286,9 @@ async def api_post_scripts(request: Request):
 
     # JSON 动作分发（目前支持 action=export_docx）
     if "application/json" in content_type:
+        started = time.perf_counter()
+        task_id = _extract_task_id(request)
+        text_chars = 0
         try:
             body = await request.json()
             if not isinstance(body, dict):
@@ -200,17 +299,42 @@ async def api_post_scripts(request: Request):
             text = str(body.get("text") or body.get("content") or "").strip()
             if not text:
                 raise ValueError("脚本内容为空，无法导出 Word 文档")
+            text_chars = len(text)
             filename = str(body.get("filename") or "脚本.docx").strip() or "脚本.docx"
             if not filename.lower().endswith(".docx"):
                 filename += ".docx"
             title = str(body.get("title") or "").strip()
             docx_bytes = await asyncio.to_thread(build_script_docx_bytes, text, title)
         except (ValueError, json.JSONDecodeError) as exc:
+            track_event(
+                "script_export_docx",
+                status="invalid",
+                task_id=task_id,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                text_chars=text_chars,
+                error_type=type(exc).__name__,
+            )
             return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
-        except Exception:
+        except Exception as exc:
             logger.exception("导出 Word 脚本失败")
+            track_event(
+                "script_export_docx",
+                status="error",
+                task_id=task_id,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                text_chars=text_chars,
+                error_type=type(exc).__name__,
+            )
             return _json_resp({"ok": False, "error": "导出 Word 文档失败，请查看 logs/error.log"}, status_code=500)
 
+        track_event(
+            "script_export_docx",
+            status="ok",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            text_chars=text_chars,
+            docx_bytes=len(docx_bytes),
+        )
         encoded_name = quote(filename)
         return Response(
             content=docx_bytes,
@@ -223,10 +347,19 @@ async def api_post_scripts(request: Request):
 
     # 默认 FormData：异步并发生成脚本
     started = time.perf_counter()
+    task_id = _extract_task_id(request)
     if "multipart/form-data" not in content_type:
+        track_event(
+            "script_generate",
+            status="invalid",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error_type="InvalidContentType",
+        )
         return _json_resp({"ok": False, "error": "请求格式必须为 multipart/form-data 或 application/json"}, status_code=400)
 
     form = None
+    ref_ext = ""
     try:
         form = await request.form()
         fields: dict[str, str] = {}
@@ -237,6 +370,8 @@ async def api_post_scripts(request: Request):
                     data = await val.read()
                     if len(data) > MAX_UPLOAD_BYTES:
                         raise ValueError("上传的参考资料超过 20MB 限制")
+                    if key == "reference_file":
+                        ref_ext = Path(val.filename).suffix.lower()
                     files[key] = {
                         "filename": val.filename,
                         "content_type": val.content_type or "application/octet-stream",
@@ -250,31 +385,68 @@ async def api_post_scripts(request: Request):
     except ValueError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning("脚本生成参数校验失败 (%dms): %s", elapsed_ms, exc)
+        track_event(
+            "script_generate",
+            status="invalid",
+            task_id=task_id,
+            duration_ms=elapsed_ms,
+            ref_ext=ref_ext,
+            error_type=type(exc).__name__,
+        )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
-    except Exception:
+    except Exception as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.exception("脚本生成接口未捕获异常 (%dms)", elapsed_ms)
+        track_event(
+            "script_generate",
+            status="error",
+            task_id=task_id,
+            duration_ms=elapsed_ms,
+            ref_ext=ref_ext,
+            error_type=type(exc).__name__,
+        )
         return _json_resp({"ok": False, "error": "服务器内部错误，请查看 logs/error.log"}, status_code=500)
     finally:
         if form is not None:
             await form.close()
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+    received = result.get("received", {})
+    scripts_out = result.get("scripts", [])
     logger.info(
         "脚本生成完成 (%dms): mode=%s models=%s count=%d rule_files=%d extra_rules=%d has_file=%s",
         elapsed_ms,
         result.get("mode"),
         result.get("models_used"),
-        len(result.get("scripts", [])),
-        result.get("received", {}).get("rule_files_count", 0),
-        result.get("received", {}).get("rules_count", 0),
-        result.get("received", {}).get("has_reference_file", False),
+        len(scripts_out),
+        received.get("rule_files_count", 0),
+        received.get("rules_count", 0),
+        received.get("has_reference_file", False),
+    )
+    track_event(
+        "script_generate",
+        status="ok",
+        task_id=task_id,
+        duration_ms=elapsed_ms,
+        mode=result.get("mode"),
+        models_used=result.get("models_used", []),
+        duration=received.get("duration"),
+        script_type=received.get("script_type", ""),
+        count=len(scripts_out),
+        rule_files_count=received.get("rule_files_count", 0),
+        extra_rules_count=received.get("rules_count", 0),
+        has_ref_file=bool(received.get("has_reference_file", False)),
+        ref_ext=ref_ext,
+        ref_truncated=bool(received.get("reference_truncated", False)),
+        output_chars_total=sum(len(s.get("text", "")) for s in scripts_out),
     )
     return _json_resp(result, status_code=200)
 
 
 @fastapi_app.put("/api/scripts")
 async def api_update_script(request: Request):
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
     try:
         body = await request.json()
         if not isinstance(body, dict):
@@ -287,17 +459,49 @@ async def api_update_script(request: Request):
         text = str(body.get("text") or body.get("content") or "")
         updated = await asyncio.to_thread(update_script_history, script_id, text)
     except (ValueError, json.JSONDecodeError) as exc:
+        track_event(
+            "script_update",
+            status="invalid",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            error_type=type(exc).__name__,
+        )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
 
     if not updated:
+        track_event(
+            "script_update",
+            status="not_found",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            script_id=script_id,
+        )
         return _json_resp({"ok": False, "error": "未找到对应的历史脚本"}, status_code=404)
     logger.info("已覆盖保存历史脚本: id=%d chars=%d", script_id, len(text))
+    track_event(
+        "script_update",
+        status="ok",
+        task_id=task_id,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        script_id=script_id,
+        text_chars=len(text),
+    )
     return _json_resp({"ok": True, "id": script_id})
 
 
 @fastapi_app.delete("/api/scripts")
-async def api_delete_script(id: int = Query(...)):
+async def api_delete_script(request: Request, id: int = Query(...)):
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
     deleted = await asyncio.to_thread(delete_script_history, id)
+    track_event(
+        "script_delete",
+        status="ok" if deleted else "not_found",
+        task_id=task_id,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        script_id=id,
+        deleted=deleted,
+    )
     return _json_resp({"ok": True, "deleted": deleted})
 
 
@@ -318,19 +522,32 @@ def run() -> None:
     logger.info("GEO 视频分析异步服务已启动 (FastAPI + Uvicorn): %s", url)
     logger.info("接口文档: %s/docs", url)
     logger.info(
-        "并发限流配置: LLM_MAX_CONCURRENCY=%d | DOC_PARSE_CONCURRENCY=%d",
+        "并发限流配置: LLM_MAX_CONCURRENCY=%d | DOC_PARSE_CONCURRENCY=%d | THREAD_POOL=%d | WORKERS=%d | LIMIT_CONCURRENCY=%d",
         config.LLM_MAX_CONCURRENCY,
         config.DOC_PARSE_CONCURRENCY,
+        config.ASYNC_THREAD_POOL_SIZE,
+        config.UVICORN_WORKERS,
+        config.UVICORN_LIMIT_CONCURRENCY,
     )
     logger.info("接口列表: GET /api/bootstrap | POST,DELETE /api/rules | GET,POST,PUT,DELETE /api/scripts")
     logger.info("数据库存储: %s", get_store_summary())
-    logger.info("日志文件: %s (错误日志: %s)", config.LOG_DIR / "app.log", config.LOG_DIR / "error.log")
+    logger.info(
+        "日志文件: %s (错误日志: %s | 数据埋点: %s)",
+        config.LOG_DIR / "app.log",
+        config.LOG_DIR / "error.log",
+        config.LOG_DIR / "events.jsonl",
+    )
     logger.info("按 Ctrl+C 停止服务")
 
-    uvicorn.run(
-        fastapi_app,
-        host=config.APP_HOST,
-        port=config.APP_PORT,
-        log_config=None,
-        access_log=False,
-    )
+    uvicorn_kwargs = {
+        "host": config.APP_HOST,
+        "port": config.APP_PORT,
+        "log_config": None,
+        "access_log": False,
+        "limit_concurrency": config.UVICORN_LIMIT_CONCURRENCY,
+        "backlog": 2048,
+    }
+    if config.UVICORN_WORKERS > 1:
+        uvicorn.run("app.server:fastapi_app", workers=config.UVICORN_WORKERS, **uvicorn_kwargs)
+    else:
+        uvicorn.run(fastapi_app, **uvicorn_kwargs)
