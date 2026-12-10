@@ -99,7 +99,8 @@ def _migrate_mysql_task_isolation(cur) -> None:
     cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'task_id'")
     if not cur.fetchone():
         cur.execute(
-            "ALTER TABLE geo_rule_documents ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
+            "ALTER TABLE geo_rule_documents "
+            "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
         )
     cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_rule_filename'")
     if cur.fetchone():
@@ -112,7 +113,8 @@ def _migrate_mysql_task_isolation(cur) -> None:
     cur.execute("SHOW COLUMNS FROM geo_script_history LIKE 'task_id'")
     if not cur.fetchone():
         cur.execute(
-            "ALTER TABLE geo_script_history ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
+            "ALTER TABLE geo_script_history "
+            "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
         )
     cur.execute("SHOW INDEX FROM geo_script_history WHERE Key_name = 'idx_geo_script_task'")
     if not cur.fetchone():
@@ -203,7 +205,8 @@ def save_rule_document(filename: str, markdown_text: str, rule_count: int, task_
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO geo_rule_documents (task_id, filename, markdown_text, rule_count, created_at, updated_at)
+                    INSERT INTO geo_rule_documents
+                        (task_id, filename, markdown_text, rule_count, created_at, updated_at)
                     VALUES (%s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         markdown_text = VALUES(markdown_text),

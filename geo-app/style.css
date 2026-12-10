@@ -738,3 +738,31 @@ body.hide-sidebar .main {
 .script-type-btn:first-child:focus-visible::after {
   transform: translateX(0) translateY(0);
 }
+
+.file-upload-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.file-upload-row input[type=file] {
+  flex: 1;
+  min-width: 0;
+}
+
+.btn-clear-file {
+  white-space: nowrap;
+  padding: 10px 14px;
+  border-radius: 7px;
+  border: 1px solid #f0c4c7;
+  background: #fff5f5;
+  color: #cf3a41;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.btn-clear-file:hover {
+  background: #ffe6e8;
+  border-color: #e5989d;
+}

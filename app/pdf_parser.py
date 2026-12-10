@@ -109,7 +109,10 @@ def _join_cell_fragments(prev: str, nxt: str) -> str:
     return f"{prev} {nxt}"
 
 
-def _rows_to_markdown_table(rows: list[list[str | None]], prev_header: list[str] | None = None) -> tuple[str, list[str] | None]:
+def _rows_to_markdown_table(
+    rows: list[list[str | None]],
+    prev_header: list[str] | None = None,
+) -> tuple[str, list[str] | None]:
     """将 pymupdf 提取的二维表格转为标准 Markdown 表格：
     - 自动裁剪全空列
     - 自动合并被拆成子行的折行续写（首列为空且非表头行）
@@ -160,7 +163,10 @@ def _rows_to_markdown_table(rows: list[list[str | None]], prev_header: list[str]
     return "\n".join(md_lines), header
 
 
-def _rect_overlaps_any(bbox: tuple[float, float, float, float], table_rects: list[tuple[float, float, float, float]]) -> bool:
+def _rect_overlaps_any(
+    bbox: tuple[float, float, float, float],
+    table_rects: list[tuple[float, float, float, float]],
+) -> bool:
     bx0, by0, bx1, by1 = bbox
     b_area = max((bx1 - bx0) * (by1 - by0), 1e-6)
     for tx0, ty0, tx1, ty1 in table_rects:
@@ -175,7 +181,11 @@ def _rect_overlaps_any(bbox: tuple[float, float, float, float], table_rects: lis
     return False
 
 
-def _extract_page_with_tables(mupdf_doc, page_idx: int, prev_header: list[str] | None) -> tuple[str, int, list[str] | None]:
+def _extract_page_with_tables(
+    mupdf_doc,
+    page_idx: int,
+    prev_header: list[str] | None,
+) -> tuple[str, int, list[str] | None]:
     """使用 pymupdf 检测并按版面纵坐标还原【正文 + Markdown 表格】。"""
     page = mupdf_doc[page_idx]
     finder = page.find_tables()

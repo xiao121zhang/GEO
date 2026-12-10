@@ -1,8 +1,6 @@
 """04 脚本生成业务逻辑：FormData 解析、多格式文档提取、模型降级调用与历史持久化。"""
 
 import asyncio
-from email.parser import BytesParser
-from email.policy import default as email_default_policy
 import io
 import json
 import logging
@@ -33,7 +31,8 @@ def normalize_duration(raw: str) -> str:
     match = re.fullmatch(r"(\d+)\s*(?:秒|s|S)?", text)
     if not match:
         raise ValueError(
-            f"duration 仅支持 {' / '.join(ALLOWED_DURATIONS)} 或 {MIN_CUSTOM_DURATION_SEC}～{MAX_CUSTOM_DURATION_SEC} 秒的自定义时长"
+            f"duration 仅支持 {' / '.join(ALLOWED_DURATIONS)} 或 "
+            f"{MIN_CUSTOM_DURATION_SEC}～{MAX_CUSTOM_DURATION_SEC} 秒的自定义时长"
         )
     seconds = int(match.group(1))
     if seconds < MIN_CUSTOM_DURATION_SEC or seconds > MAX_CUSTOM_DURATION_SEC:
@@ -88,44 +87,6 @@ def normalize_script_output(text: str) -> str:
         fixed_lines.append(line)
 
     return ("\n".join(fixed_lines).rstrip() + body_part).strip()
-
-
-def parse_multipart_form(content_type: str, body: bytes) -> tuple[dict[str, str], dict[str, dict]]:
-    """使用 Python 标准库解析 multipart/form-data。"""
-    if "multipart/form-data" not in (content_type or "").lower():
-        raise ValueError("请求格式必须为 multipart/form-data")
-
-    raw_message = (
-        f"Content-Type: {content_type}\r\n"
-        "MIME-Version: 1.0\r\n\r\n"
-    ).encode("utf-8") + body
-
-    msg = BytesParser(policy=email_default_policy).parsebytes(raw_message)
-    if not msg.is_multipart():
-        raise ValueError("无法解析 multipart/form-data 请求体")
-
-    fields: dict[str, str] = {}
-    files: dict[str, dict] = {}
-
-    for part in msg.iter_parts():
-        if part.get_content_disposition() != "form-data":
-            continue
-        name = part.get_param("name", header="content-disposition")
-        if not name:
-            continue
-        filename = part.get_filename()
-        payload = part.get_payload(decode=True) or b""
-        if filename is not None:
-            if filename:
-                files[name] = {
-                    "filename": filename,
-                    "content_type": part.get_content_type(),
-                    "content": payload,
-                }
-        else:
-            fields[name] = payload.decode("utf-8", errors="replace")
-
-    return fields, files
 
 
 def parse_rules_json(raw: str) -> list[str]:
@@ -352,202 +313,13 @@ def _build_mock_script(
     )
 
 
-def generate_scripts(fields: dict[str, str], files: dict[str, dict]) -> dict:
-    """校验 FormData 参数、解析参考文档、按优先级调用模型并持久化脚本历史。"""
-    target_question = (fields.get("target_question") or "").strip()
-    reference_text = (fields.get("reference_text") or "").strip()
-    requirements = (fields.get("requirements") or "").strip()
-    duration = normalize_duration(fields.get("duration") or "60秒")
-    script_type = normalize_script_type(fields.get("script_type") or "")
-    raw_count = (fields.get("count") or "1").strip()
-    raw_rules = fields.get("rules") or "[]"
-
-    try:
-        count = int(raw_count)
-    except ValueError as exc:
-        raise ValueError("count 必须为整数（1 / 2 / 3）") from exc
-    if count not in ALLOWED_COUNTS:
-        raise ValueError("count 仅支持 1 / 2 / 3")
-
-    ref_file = files.get("reference_file")
-    parsed_doc = None
-    if ref_file:
-        parsed_doc = extract_document_text(ref_file["filename"], ref_file["content"])
-        logger.info(
-            "参考文档解析完成: file=%s ext=%s chars=%d truncated=%s",
-            parsed_doc["filename"],
-            parsed_doc["ext"],
-            parsed_doc["char_count"],
-            parsed_doc["truncated"],
-        )
-
-    merged_reference, merged_truncated = _merge_reference(
-        reference_text,
-        parsed_doc["text"] if parsed_doc else "",
-        parsed_doc["filename"] if parsed_doc else "",
-    )
-    reference_truncated = bool((parsed_doc and parsed_doc["truncated"]) or merged_truncated)
-
-    if not merged_reference:
-        raise ValueError("请填写参考资料或上传参考资料文件")
-
-    rules_list = parse_rules_json(raw_rules)
-    tid = normalize_task_id(fields.get("task_id", ""))
-    rule_docs = list_rule_documents(tid)
-
-    model_chain = config.get_model_chain("text")
-    scripts = []
-    overall_mode = "llm" if model_chain else "mock"
-    used_providers: list[str] = []
-
-    logger.info(
-        "开始生成脚本: target=%s duration=%s count=%d rule_docs=%d extra_rules=%d ref_chars=%d model_chain=%s",
-        target_question[:40] if target_question else "-",
-        duration,
-        count,
-        len(rule_docs),
-        len(rules_list),
-        len(merged_reference),
-        [f"{m['provider']}:{m['model']}" for m in model_chain] or ["mock"],
-    )
-
-    for i in range(count):
-        text = ""
-        item_mode = "mock"
-        item_provider = "mock"
-        item_model = "mock"
-
-        for idx, provider_cfg in enumerate(model_chain):
-            llm_started = time.perf_counter()
-            try:
-                text = _call_llm_script(
-                    provider_cfg=provider_cfg,
-                    target_question=target_question,
-                    merged_reference=merged_reference,
-                    requirements=requirements,
-                    duration=duration,
-                    rules_list=rules_list,
-                    index=i,
-                    total=count,
-                    rule_docs=rule_docs,
-                    script_type=script_type,
-                )
-                item_mode = "llm"
-                item_provider = provider_cfg["provider"]
-                item_model = provider_cfg["model"]
-                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                logger.info(
-                    "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
-                    i + 1,
-                    count,
-                    llm_elapsed_ms,
-                    item_provider,
-                    item_model,
-                    len(text),
-                )
-                track_event(
-                    "llm_call",
-                    status="ok",
-                    task_id=tid,
-                    duration_ms=llm_elapsed_ms,
-                    provider=item_provider,
-                    model=item_model,
-                    script_index=i + 1,
-                    attempt=idx + 1,
-                    is_fallback=idx > 0,
-                    output_chars=len(text),
-                )
-                break
-            except Exception as exc:
-                next_cfg = model_chain[idx + 1] if idx + 1 < len(model_chain) else None
-                fallback_hint = (
-                    f"降级至 {next_cfg['provider']}:{next_cfg['model']}"
-                    if next_cfg
-                    else "全部模型均失败，降级为本地模拟脚本"
-                )
-                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                logger.error(
-                    "第 %d/%d 版调用 %s:%s 失败 (%dms)，%s: %s",
-                    i + 1,
-                    count,
-                    provider_cfg["provider"],
-                    provider_cfg["model"],
-                    llm_elapsed_ms,
-                    fallback_hint,
-                    exc,
-                    exc_info=True,
-                )
-                track_event(
-                    "llm_call",
-                    status="error",
-                    task_id=tid,
-                    duration_ms=llm_elapsed_ms,
-                    provider=provider_cfg["provider"],
-                    model=provider_cfg["model"],
-                    script_index=i + 1,
-                    attempt=idx + 1,
-                    is_fallback=idx > 0,
-                    will_fallback=bool(next_cfg),
-                    error_type=type(exc).__name__,
-                )
-
-        if item_mode != "llm":
-            overall_mode = "mock"
-            text = _build_mock_script(
-                target_question=target_question,
-                merged_reference=merged_reference,
-                requirements=requirements,
-                duration=duration,
-                rules_list=rules_list,
-                index=i,
-            )
-
-        tag = f"{item_provider}:{item_model}"
-        if tag not in used_providers:
-            used_providers.append(tag)
-
-        scripts.append(
-            {
-                "target": target_question,
-                "duration": duration,
-                "text": text,
-                "rules_used": rules_list,
-                "mode": item_mode,
-                "provider": item_provider,
-                "model": item_model,
-            }
-        )
-
-    saved_ids = save_generated_scripts(
-        request_id=get_request_id(),
-        duration=duration,
-        rule_files=[d["filename"] for d in rule_docs],
-        extra_rules=rules_list,
-        reference_filename=merged_reference or None,
-        requirements=requirements,
-        scripts=scripts,
-    )
-    for item, sid in zip(scripts, saved_ids):
-        item["id"] = sid
-
-    return {
-        "ok": True,
-        "mode": overall_mode,
-        "models_used": used_providers,
-        "saved_ids": saved_ids,
-        "received": {
-            "target_question": target_question,
-            "has_reference_file": bool(ref_file),
-            "reference_filename": parsed_doc["filename"] if parsed_doc else None,
-            "reference_truncated": reference_truncated,
-            "duration": duration,
-            "script_type": script_type,
-            "count": count,
-            "rules_count": len(rules_list),
-            "rule_files_count": len(rule_docs),
-        },
-        "scripts": scripts,
-    }
+def generate_scripts(
+    fields: dict[str, str],
+    files: dict[str, dict],
+    task_id: str | None = None,
+) -> dict:
+    """同步兼容入口：直接委托异步并发实现，避免同步/异步两套重复逻辑。"""
+    return asyncio.run(generate_scripts_async(fields, files, task_id=task_id))
 
 
 async def generate_scripts_async(
@@ -604,7 +376,8 @@ async def generate_scripts_async(
     model_chain = config.get_model_chain("text")
 
     logger.info(
-        "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s count=%d rule_docs=%d extra_rules=%d ref_chars=%d model_chain=%s",
+        "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s "
+        "count=%d rule_docs=%d extra_rules=%d ref_chars=%d model_chain=%s",
         tid,
         target_question[:40] if target_question else "-",
         duration,

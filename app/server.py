@@ -280,72 +280,70 @@ async def api_list_scripts(
     return _json_resp({"ok": True, "history": history})
 
 
-@fastapi_app.post("/api/scripts")
-async def api_post_scripts(request: Request):
-    content_type = (request.headers.get("Content-Type") or "").lower()
-
-    # JSON 动作分发（目前支持 action=export_docx）
-    if "application/json" in content_type:
-        started = time.perf_counter()
-        task_id = _extract_task_id(request)
-        text_chars = 0
-        try:
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise ValueError("JSON 请求体必须是对象")
-            action = str(body.get("action") or "").strip().lower()
-            if action != "export_docx":
-                raise ValueError(f"不支持的 action：{action or '(空)'}，目前 JSON 模式仅支持 export_docx")
-            text = str(body.get("text") or body.get("content") or "").strip()
-            if not text:
-                raise ValueError("脚本内容为空，无法导出 Word 文档")
-            text_chars = len(text)
-            filename = str(body.get("filename") or "脚本.docx").strip() or "脚本.docx"
-            if not filename.lower().endswith(".docx"):
-                filename += ".docx"
-            title = str(body.get("title") or "").strip()
-            docx_bytes = await asyncio.to_thread(build_script_docx_bytes, text, title)
-        except (ValueError, json.JSONDecodeError) as exc:
-            track_event(
-                "script_export_docx",
-                status="invalid",
-                task_id=task_id,
-                duration_ms=int((time.perf_counter() - started) * 1000),
-                text_chars=text_chars,
-                error_type=type(exc).__name__,
-            )
-            return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
-        except Exception as exc:
-            logger.exception("导出 Word 脚本失败")
-            track_event(
-                "script_export_docx",
-                status="error",
-                task_id=task_id,
-                duration_ms=int((time.perf_counter() - started) * 1000),
-                text_chars=text_chars,
-                error_type=type(exc).__name__,
-            )
-            return _json_resp({"ok": False, "error": "导出 Word 文档失败，请查看 logs/error.log"}, status_code=500)
-
+async def _handle_export_docx(request: Request) -> Response:
+    """处理 JSON 动作：将脚本文本导出为 Word (.docx) 文件下载。"""
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
+    text_chars = 0
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("JSON 请求体必须是对象")
+        action = str(body.get("action") or "").strip().lower()
+        if action != "export_docx":
+            raise ValueError(f"不支持的 action：{action or '(空)'}，目前 JSON 模式仅支持 export_docx")
+        text = str(body.get("text") or body.get("content") or "").strip()
+        if not text:
+            raise ValueError("脚本内容为空，无法导出 Word 文档")
+        text_chars = len(text)
+        filename = str(body.get("filename") or "脚本.docx").strip() or "脚本.docx"
+        if not filename.lower().endswith(".docx"):
+            filename += ".docx"
+        title = str(body.get("title") or "").strip()
+        docx_bytes = await asyncio.to_thread(build_script_docx_bytes, text, title)
+    except (ValueError, json.JSONDecodeError) as exc:
         track_event(
             "script_export_docx",
-            status="ok",
+            status="invalid",
             task_id=task_id,
             duration_ms=int((time.perf_counter() - started) * 1000),
             text_chars=text_chars,
-            docx_bytes=len(docx_bytes),
+            error_type=type(exc).__name__,
         )
-        encoded_name = quote(filename)
-        return Response(
-            content=docx_bytes,
-            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            headers={
-                "Content-Disposition": f"attachment; filename=\"script.docx\"; filename*=UTF-8''{encoded_name}",
-                "X-Request-Id": get_request_id(),
-            },
+        return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("导出 Word 脚本失败")
+        track_event(
+            "script_export_docx",
+            status="error",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            text_chars=text_chars,
+            error_type=type(exc).__name__,
         )
+        return _json_resp({"ok": False, "error": "导出 Word 文档失败，请查看 logs/error.log"}, status_code=500)
 
-    # 默认 FormData：异步并发生成脚本
+    track_event(
+        "script_export_docx",
+        status="ok",
+        task_id=task_id,
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        text_chars=text_chars,
+        docx_bytes=len(docx_bytes),
+    )
+    encoded_name = quote(filename)
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"script.docx\"; filename*=UTF-8''{encoded_name}",
+            "X-Request-Id": get_request_id(),
+        },
+    )
+
+
+async def _handle_generate_scripts(request: Request, content_type: str) -> JSONResponse:
+    """处理 FormData：异步并发生成脚本并持久化。"""
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     if "multipart/form-data" not in content_type:
@@ -356,7 +354,10 @@ async def api_post_scripts(request: Request):
             duration_ms=int((time.perf_counter() - started) * 1000),
             error_type="InvalidContentType",
         )
-        return _json_resp({"ok": False, "error": "请求格式必须为 multipart/form-data 或 application/json"}, status_code=400)
+        return _json_resp(
+            {"ok": False, "error": "请求格式必须为 multipart/form-data 或 application/json"},
+            status_code=400,
+        )
 
     form = None
     ref_ext = ""
@@ -443,6 +444,14 @@ async def api_post_scripts(request: Request):
     return _json_resp(result, status_code=200)
 
 
+@fastapi_app.post("/api/scripts")
+async def api_post_scripts(request: Request):
+    content_type = (request.headers.get("Content-Type") or "").lower()
+    if "application/json" in content_type:
+        return await _handle_export_docx(request)
+    return await _handle_generate_scripts(request, content_type)
+
+
 @fastapi_app.put("/api/scripts")
 async def api_update_script(request: Request):
     started = time.perf_counter()
@@ -522,7 +531,8 @@ def run() -> None:
     logger.info("GEO 视频分析异步服务已启动 (FastAPI + Uvicorn): %s", url)
     logger.info("接口文档: %s/docs", url)
     logger.info(
-        "并发限流配置: LLM_MAX_CONCURRENCY=%d | DOC_PARSE_CONCURRENCY=%d | THREAD_POOL=%d | WORKERS=%d | LIMIT_CONCURRENCY=%d",
+        "并发限流配置: LLM_MAX_CONCURRENCY=%d | DOC_PARSE_CONCURRENCY=%d | "
+        "THREAD_POOL=%d | WORKERS=%d | LIMIT_CONCURRENCY=%d",
         config.LLM_MAX_CONCURRENCY,
         config.DOC_PARSE_CONCURRENCY,
         config.ASYNC_THREAD_POOL_SIZE,

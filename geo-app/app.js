@@ -293,9 +293,11 @@ function render() {
         '<div class="actions" style="margin-top:0"><button onclick="openScriptHistory()">查看历史脚本</button><button class="primary" onclick="startNewScriptTask()">＋ 新建任务</button></div>';
     h =
       pageHeader +
-      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="scriptDraft.material=this.value">${esc(
+      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="onMaterialTextInput(this.value)">${esc(
         scriptDraft.material
-      )}</textarea><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx" onchange="readMaterial(this)"><p id="materialFileHint" class="muted small">${renderMaterialFileHintHtml()}</p><label>创作要求（可选）</label><textarea id="request" placeholder="例如：口语化、突出真实使用场景、不使用夸张表达" oninput="scriptDraft.request=this.value">${esc(
+      )}</textarea><div class="file-upload-row"><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx" onchange="readMaterial(this)"><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
+        scriptDraft.materialFile ? '' : 'display:none'
+      }" onclick="clearMaterialFile()">删除文件</button></div><p id="materialFileHint" class="muted small">${renderMaterialFileHintHtml()}</p><label>创作要求（可选）</label><textarea id="request" placeholder="例如：口语化、突出真实使用场景、不使用夸张表达" oninput="scriptDraft.request=this.value">${esc(
         scriptDraft.request
       )}</textarea><label>脚本类型（可选，再次点击可取消）</label><div id="scriptTypeGroup" class="script-type-group">${SCRIPT_TYPE_OPTIONS.map(
         o =>
@@ -553,7 +555,7 @@ function renderMaterialFileHintHtml() {
     lower.endsWith('.pdf') || lower.endsWith('.docx') || lower.endsWith('.doc')
       ? `已选择文档附件：<b>${esc(file.name)}</b>`
       : `已加载文本文件：<b>${esc(file.name)}</b>`;
-  return `${label} <button class="link" onclick="clearMaterialFile()">移除附件</button>`;
+  return label;
 }
 
 function getUploadedRuleFilenames() {
@@ -594,29 +596,58 @@ function refreshGeneratedScriptsUI() {
   }
 }
 
+function updateMaterialFileUI() {
+  if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
+  const clearBtn = $('clearMaterialFileBtn');
+  if (clearBtn) clearBtn.style.display = scriptDraft.materialFile ? '' : 'none';
+}
+
+function onMaterialTextInput(val) {
+  scriptDraft.material = val;
+  // 若用户清空了文本框，且当前挂载的是之前自动读入文本框的纯文本文件，一并清除防止残留提交
+  if (!val.trim() && scriptDraft.materialFile) {
+    const lower = scriptDraft.materialFile.name.toLowerCase();
+    if (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc')) {
+      scriptDraft.materialFile = null;
+      if ($('materialFile')) $('materialFile').value = '';
+      updateMaterialFileUI();
+    }
+  }
+}
+
 async function readMaterial(e) {
   const file = e.files?.[0];
   scriptDraft.materialFile = file || null;
   if (!file) {
-    if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
+    updateMaterialFileUI();
     return;
   }
   const lower = file.name.toLowerCase();
   if (lower.endsWith('.pdf') || lower.endsWith('.docx') || lower.endsWith('.doc')) {
-    if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
+    updateMaterialFileUI();
     toast(`已选择文档：${file.name}`);
     return;
   }
   const text = await file.text();
   scriptDraft.material = text;
   if ($('material')) $('material').value = text;
-  if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
+  updateMaterialFileUI();
 }
 
 function clearMaterialFile() {
+  const prev = scriptDraft.materialFile;
   scriptDraft.materialFile = null;
   if ($('materialFile')) $('materialFile').value = '';
-  if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
+  // 若之前加载的是纯文本文件（已填入文本框），删除文件时同步清空文本框，回到完全空状态
+  if (prev) {
+    const lower = prev.name.toLowerCase();
+    if (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc')) {
+      scriptDraft.material = '';
+      if ($('material')) $('material').value = '';
+    }
+  }
+  updateMaterialFileUI();
+  toast('已删除上传的参考资料文件');
 }
 
 function getCustomRuleItems() {
