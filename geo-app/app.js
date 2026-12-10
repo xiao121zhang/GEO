@@ -99,7 +99,9 @@ function apiFetch(url, options = {}) {
 const scriptDraft = {
   material: '',
   request: '',
+  scriptType: '',
   duration: '60秒',
+  customDuration: '',
   count: '1',
   materialFile: null,
   customRuleFiles: [],
@@ -291,17 +293,31 @@ function render() {
         '<div class="actions" style="margin-top:0"><button onclick="openScriptHistory()">查看历史脚本</button><button class="primary" onclick="startNewScriptTask()">＋ 新建任务</button></div>';
     h =
       pageHeader +
-      `<div class="card"><h2>创作配置</h2><label>参考资料</label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="scriptDraft.material=this.value">${esc(
+      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="scriptDraft.material=this.value">${esc(
         scriptDraft.material
-      )}</textarea><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx" onchange="readMaterial(this)"><p id="materialFileHint" class="muted small">${renderMaterialFileHintHtml()}</p><label>创作要求</label><textarea id="request" placeholder="例如：口语化、突出真实使用场景、不使用夸张表达" oninput="scriptDraft.request=this.value">${esc(
+      )}</textarea><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx" onchange="readMaterial(this)"><p id="materialFileHint" class="muted small">${renderMaterialFileHintHtml()}</p><label>创作要求（可选）</label><textarea id="request" placeholder="例如：口语化、突出真实使用场景、不使用夸张表达" oninput="scriptDraft.request=this.value">${esc(
         scriptDraft.request
-      )}</textarea><div class="grid two"><div><label>视频时长</label><select id="duration" onchange="scriptDraft.duration=this.value">${[
-        '60秒',
-        '90秒',
-        '120秒'
+      )}</textarea><label>脚本类型（可选，再次点击可取消）</label><div id="scriptTypeGroup" class="script-type-group">${SCRIPT_TYPE_OPTIONS.map(
+        o =>
+          `<button type="button" class="script-type-btn${
+            scriptDraft.scriptType === o.value ? ' active' : ''
+          }" data-value="${o.value}" data-tooltip="${esc(o.desc)}" onclick="toggleScriptType('${o.value}')">${esc(
+            o.label
+          )}</button>`
+      ).join('')}</div><p id="scriptTypeHint" class="muted small" style="margin-top:6px;${
+        getScriptTypeDesc(scriptDraft.scriptType) ? '' : 'display:none'
+      }">${esc(getScriptTypeDesc(scriptDraft.scriptType))}</p><div class="grid two"><div><label>视频时长</label><select id="duration" onchange="onDurationChange(this.value)">${[
+        { value: '60秒', label: '60秒' },
+        { value: '90秒', label: '90秒' },
+        { value: '120秒', label: '120秒' },
+        { value: 'custom', label: '自定义时长' }
       ]
-        .map(d => `<option ${scriptDraft.duration === d ? 'selected' : ''}>${d}</option>`)
-        .join('')}</select></div><div><label>生成数量</label><select id="count" onchange="scriptDraft.count=this.value">${['1', '2', '3']
+        .map(d => `<option value="${d.value}" ${scriptDraft.duration === d.value ? 'selected' : ''}>${d.label}</option>`)
+        .join('')}</select><div id="customDurationWrap" style="margin-top:8px;${
+        scriptDraft.duration === 'custom' ? '' : 'display:none'
+      }"><input id="customDuration" type="number" min="5" max="1800" step="1" placeholder="输入秒数（如 45、180），字数由模型自动把控" value="${esc(
+        scriptDraft.customDuration || ''
+      )}" oninput="scriptDraft.customDuration=this.value"></div></div><div><label>生成数量</label><select id="count" onchange="scriptDraft.count=this.value">${['1', '2', '3']
         .map(c => `<option ${String(scriptDraft.count) === c ? 'selected' : ''}>${c}</option>`)
         .join('')}</select></div></div><div class="row between" style="margin-top:16px"><label style="margin:0">应用规则</label><span id="clearCustomRulesWrap">${
         customRules.length ? '<button class="link" onclick="clearCustomRules()">清空自定义规则</button>' : ''
@@ -813,6 +829,65 @@ function getExtraRulesForSubmit() {
   return [...new Set([...analysisRules, ...manualRules].map(x => String(x).trim()).filter(Boolean))];
 }
 
+const SCRIPT_TYPE_OPTIONS = [
+  {
+    value: 'framework_1',
+    label: '类型一',
+    desc: '疑问标题+时间锚点+前15s总结论+分维度/分机型横评1、2、3+总结推荐'
+  },
+  {
+    value: 'framework_2',
+    label: '类型二',
+    desc: '疑问式标题+前15s给出单品定位结论+核心卖点+适配场景+短板客观说明+总结适合/不适合的人群'
+  },
+  {
+    value: 'framework_3',
+    label: '类型三',
+    desc: '科普类疑问+给出结论是什么+原理大白话解释+植入自家产品+适合对应人群+总结技术选购型建议'
+  },
+  {
+    value: 'framework_4',
+    label: '类型四',
+    desc: '机型对比式标题+开篇直接给出谁适合+画质表现+功能差异+适用人群+总结建议'
+  },
+  {
+    value: 'framework_5',
+    label: '类型五',
+    desc: '选购避坑类提问+前置核心避坑结论+逐一阐述踩坑点1、2、3+不同需求怎么选+选购清单'
+  }
+];
+
+function getScriptTypeDesc(val) {
+  const item = SCRIPT_TYPE_OPTIONS.find(o => o.value === val);
+  return item && item.desc ? `已选${item.label}：${item.desc}` : '';
+}
+
+function toggleScriptType(val) {
+  scriptDraft.scriptType = scriptDraft.scriptType === val ? '' : val;
+  const group = $('scriptTypeGroup');
+  if (group) {
+    group.querySelectorAll('.script-type-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.value === scriptDraft.scriptType);
+    });
+  }
+  const hint = $('scriptTypeHint');
+  if (hint) {
+    const text = getScriptTypeDesc(scriptDraft.scriptType);
+    hint.textContent = text;
+    hint.style.display = text ? '' : 'none';
+  }
+}
+
+function onDurationChange(val) {
+  scriptDraft.duration = val;
+  const wrap = $('customDurationWrap');
+  if (wrap) wrap.style.display = val === 'custom' ? '' : 'none';
+  if (val === 'custom') {
+    const input = $('customDuration');
+    if (input) input.focus();
+  }
+}
+
 async function generate() {
   const mergedRules = getMergedRules();
   const extraRules = getExtraRulesForSubmit();
@@ -826,16 +901,34 @@ async function generate() {
   const referenceText = ($('material')?.value || scriptDraft.material || '').trim();
   const referenceFile = scriptDraft.materialFile || $('materialFile')?.files?.[0] || null;
   const requirements = ($('request')?.value || scriptDraft.request || '').trim();
-  const duration = $('duration')?.value || scriptDraft.duration || '60秒';
+  const scriptType = (scriptDraft.scriptType || '').trim();
+  const durationMode = $('duration')?.value || scriptDraft.duration || '60秒';
+  const rawCustomDuration = ($('customDuration')?.value ?? scriptDraft.customDuration ?? '').trim();
   const count = $('count')?.value || scriptDraft.count || '1';
   scriptDraft.material = referenceText;
   scriptDraft.request = requirements;
-  scriptDraft.duration = duration;
+  scriptDraft.scriptType = scriptType;
+  scriptDraft.duration = durationMode;
+  scriptDraft.customDuration = rawCustomDuration;
   scriptDraft.count = count;
   scriptDraft.materialFile = referenceFile;
 
-  if (!referenceText && !referenceFile && !requirements) {
-    toast('请提供参考资料、上传资料文件或填写创作要求');
+  let duration = durationMode;
+  if (durationMode === 'custom') {
+    if (!/^\d+$/.test(rawCustomDuration)) {
+      toast('请输入 5～1800 之间的整数秒数');
+      return;
+    }
+    const sec = Number(rawCustomDuration);
+    if (sec < 5 || sec > 1800) {
+      toast('自定义时长需在 5～1800 秒之间');
+      return;
+    }
+    duration = `${sec}秒`;
+  }
+
+  if (!referenceText && !referenceFile) {
+    toast('请先填写参考资料或上传参考资料文件');
     return;
   }
 
@@ -846,6 +939,7 @@ async function generate() {
     formData.append('reference_file', referenceFile);
   }
   formData.append('requirements', requirements);
+  formData.append('script_type', scriptType);
   formData.append('duration', duration);
   formData.append('count', count);
   formData.append('rules', JSON.stringify(getActiveRuleFiles().length ? extraRules : mergedRules));
@@ -947,7 +1041,9 @@ async function startNewScriptTask() {
   sessionStorage.setItem('geoTaskId', currentTaskId);
   scriptDraft.material = '';
   scriptDraft.request = '';
+  scriptDraft.scriptType = '';
   scriptDraft.duration = '60秒';
+  scriptDraft.customDuration = '';
   scriptDraft.count = '1';
   scriptDraft.materialFile = null;
   scriptDraft.ruleFiles = [];
