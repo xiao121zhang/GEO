@@ -52,7 +52,7 @@ def get_llm_semaphore() -> asyncio.Semaphore:
 
 
 def get_doc_semaphore() -> asyncio.Semaphore:
-    """获取当前事件循环的文档解析并发信号量（默认 8）。"""
+    """获取当前事件循环的文档解析并发信号量（默认 4）。"""
     loop = asyncio.get_running_loop()
     sem = _doc_semaphores.get(loop)
     if sem is None:

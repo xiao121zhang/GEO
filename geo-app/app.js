@@ -104,6 +104,8 @@ const scriptDraft = {
   customDuration: '',
   count: '1',
   materialFile: null,
+  materialFileParsed: false,
+  materialFileParsing: false,
   customRuleFiles: [],
   ruleFiles: [],
   manualRules: []
@@ -295,7 +297,7 @@ function render() {
       pageHeader +
       `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="onMaterialTextInput(this.value)">${esc(
         scriptDraft.material
-      )}</textarea><div class="file-upload-row"><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx" onchange="readMaterial(this)"><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
+      )}</textarea><div class="file-upload-row"><div id="materialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')"><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
         scriptDraft.materialFile ? '' : 'display:none'
       }" onclick="clearMaterialFile()">删除文件</button></div><p id="materialFileHint" class="muted small">${renderMaterialFileHintHtml()}</p><label>创作要求（可选）</label><textarea id="request" placeholder="例如：口语化、突出真实使用场景、不使用夸张表达" oninput="scriptDraft.request=this.value">${esc(
         scriptDraft.request
@@ -323,7 +325,7 @@ function render() {
         .map(c => `<option ${String(scriptDraft.count) === c ? 'selected' : ''}>${c}</option>`)
         .join('')}</select></div></div><div class="row between" style="margin-top:16px"><label style="margin:0">应用规则</label><span id="clearCustomRulesWrap">${
         customRules.length ? '<button class="link" onclick="clearCustomRules()">清空自定义规则</button>' : ''
-      }</span></div><p id="appliedRulesList">${renderAppliedRulesHtml()}</p><label>手动新增自定义规则（可选）</label><div class="row"><input id="customRuleInput" placeholder="例如：前 3 秒必须抛出消费者痛点" onkeydown="if(event.key==='Enter'){event.preventDefault();addManualCustomRule();}"><button style="white-space:nowrap" onclick="addManualCustomRule()">＋ 添加规则</button></div><label>上传自定义规则文件（可选，将与上述规则合并传入）</label><input id="customRulesFile" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx" onchange="readCustomRules(this)"><p id="customRulesFileHint" class="muted small">${renderCustomRulesFileHintHtml()}</p><div class="actions"><button id="generateBtn" class="primary" onclick="generate()" ${generating ? 'disabled' : ''}>${
+      }</span></div><p id="appliedRulesList">${renderAppliedRulesHtml()}</p><label>手动新增自定义规则（可选）</label><div class="row"><input id="customRuleInput" placeholder="例如：前 3 秒必须抛出消费者痛点" onkeydown="if(event.key==='Enter'){event.preventDefault();addManualCustomRule();}"><button style="white-space:nowrap" onclick="addManualCustomRule()">＋ 添加规则</button></div><label>上传自定义规则文件（可选，将与上述规则合并传入）</label><div id="customRulesDropZone" class="file-drop-zone" style="margin-top:8px" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'rules')"><input id="customRulesFile" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="readCustomRules(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><p id="customRulesFileHint" class="muted small">${renderCustomRulesFileHintHtml()}</p><div class="actions"><button id="generateBtn" class="primary" onclick="generate()" ${generating ? 'disabled' : ''}>${
         generating ? '生成中…' : '生成脚本'
       }</button></div></div><div id="generatedScriptsArea">${renderGeneratedScriptsHtml()}</div>`;
   }
@@ -548,14 +550,26 @@ function ruleDetail(i) {
 function renderMaterialFileHintHtml() {
   const file = scriptDraft.materialFile;
   if (!file) {
-    return '支持上传 .txt / .md / .csv / .pdf / .docx 产品资料';
+    return '支持上传 .txt / .md / .csv / .pdf / .docx / .xlsx / .xls / 图片（png/jpg/webp/bmp）产品资料';
   }
   const lower = file.name.toLowerCase();
-  const label =
-    lower.endsWith('.pdf') || lower.endsWith('.docx') || lower.endsWith('.doc')
-      ? `已选择文档附件：<b>${esc(file.name)}</b>`
-      : `已加载文本文件：<b>${esc(file.name)}</b>`;
-  return label;
+  const isImage = /\.(png|jpe?g|webp|bmp)$/.test(lower);
+  if (scriptDraft.materialFileParsing) {
+    return isImage
+      ? `正在使用视觉模型解析图片：<b>${esc(file.name)}</b>，请稍候…`
+      : `正在解析文档：<b>${esc(file.name)}</b>，请稍候…`;
+  }
+  const isRichDoc = /\.(pdf|docx?|xlsx?)$/.test(lower);
+  if (isImage) {
+    return scriptDraft.materialFileParsed
+      ? `已解析图片：<b>${esc(file.name)}</b>（内容已填充至上方文本框，可直接预览或修改）`
+      : `已选择图片附件：<b>${esc(file.name)}</b>`;
+  }
+  return isRichDoc
+    ? scriptDraft.materialFileParsed
+      ? `已解析文档：<b>${esc(file.name)}</b>（内容已填充至上方文本框，可直接预览或修改）`
+      : `已选择文档附件：<b>${esc(file.name)}</b>`
+    : `已加载文本文件：<b>${esc(file.name)}</b>`;
 }
 
 function getUploadedRuleFilenames() {
@@ -568,7 +582,7 @@ function getUploadedRuleFilenames() {
 function renderCustomRulesFileHintHtml() {
   const files = getUploadedRuleFilenames();
   if (!files.length) {
-    return '支持 .txt / .md / .csv / .json / .pdf / .docx';
+    return '支持 .txt / .md / .csv / .json / .pdf / .docx / .xlsx / .xls';
   }
   return `已上传规则文件：${files.map(f => `<b>${esc(f)}</b>`).join('、')}（可继续上传其他文件追加）`;
 }
@@ -604,44 +618,133 @@ function updateMaterialFileUI() {
 
 function onMaterialTextInput(val) {
   scriptDraft.material = val;
-  // 若用户清空了文本框，且当前挂载的是之前自动读入文本框的纯文本文件，一并清除防止残留提交
+  // 若用户清空了文本框，且当前挂载的是已填充至文本框的文件，一并清除防止残留提交
   if (!val.trim() && scriptDraft.materialFile) {
     const lower = scriptDraft.materialFile.name.toLowerCase();
-    if (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc')) {
+    if (scriptDraft.materialFileParsed || (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc'))) {
       scriptDraft.materialFile = null;
+      scriptDraft.materialFileParsed = false;
       if ($('materialFile')) $('materialFile').value = '';
       updateMaterialFileUI();
     }
   }
 }
 
+function onFileDragOver(event, zone) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+  if (zone && !zone.classList.contains('drag-over')) {
+    zone.classList.add('drag-over');
+  }
+}
+
+function onFileDragLeave(event, zone) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (zone && (!event.relatedTarget || !zone.contains(event.relatedTarget))) {
+    zone.classList.remove('drag-over');
+  }
+}
+
+async function onFileDrop(event, zone, kind) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (zone) zone.classList.remove('drag-over');
+
+  const files = event.dataTransfer?.files;
+  if (!files || !files.length) return;
+  const file = files[0];
+
+  const isMaterial = kind === 'material';
+  const inputEl = $(isMaterial ? 'materialFile' : 'customRulesFile');
+  const acceptExts = isMaterial
+    ? ['.txt', '.md', '.csv', '.pdf', '.docx', '.xlsx', '.xls', '.png', '.jpg', '.jpeg', '.webp', '.bmp']
+    : ['.txt', '.md', '.json', '.csv', '.pdf', '.docx', '.xlsx', '.xls'];
+  const lowerName = (file.name || '').toLowerCase();
+  if (!acceptExts.some(ext => lowerName.endsWith(ext))) {
+    toast(`不支持的文件格式，支持：${acceptExts.join(' / ')}`);
+    return;
+  }
+
+  // 将拖入的文件同步到原生 file input，保持文件名显示与点击上传完全一致
+  if (inputEl && typeof DataTransfer !== 'undefined') {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      inputEl.files = dt.files;
+    } catch (e) {
+      // 极少数旧浏览器不支持赋值 input.files 时，使用伪对象兜底传入
+    }
+  }
+
+  const target = inputEl && inputEl.files?.[0] ? inputEl : { files: [file], value: '' };
+  if (isMaterial) {
+    await readMaterial(target);
+  } else {
+    await readCustomRules(target);
+  }
+}
+
 async function readMaterial(e) {
   const file = e.files?.[0];
   scriptDraft.materialFile = file || null;
+  scriptDraft.materialFileParsed = false;
+  scriptDraft.materialFileParsing = false;
   if (!file) {
     updateMaterialFileUI();
     return;
   }
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith('.pdf') || lower.endsWith('.docx') || lower.endsWith('.doc')) {
-    updateMaterialFileUI();
-    toast(`已选择文档：${file.name}`);
-    return;
-  }
-  const text = await file.text();
-  scriptDraft.material = text;
-  if ($('material')) $('material').value = text;
+  // 统一走后端预解析并入库 geo_rule_documents (doc_type='reference')，支持所有格式文件回显
+  scriptDraft.materialFileParsing = true;
   updateMaterialFileUI();
+  if ($('generateBtn')) {
+    $('generateBtn').disabled = true;
+    $('generateBtn').textContent = '解析文档中…';
+  }
+  try {
+    const formData = new FormData();
+    formData.append('action', 'parse_reference');
+    formData.append('reference_file', file);
+    const resp = await apiFetch('/api/scripts', {
+      method: 'POST',
+      body: formData
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
+      throw new Error(`${data.error || `解析失败（HTTP ${resp.status}）`}${reqId ? ` [ID: ${reqId}]` : ''}`);
+    }
+    scriptDraft.material = data.text || '';
+    scriptDraft.materialFileParsed = true;
+    if ($('material')) $('material').value = scriptDraft.material;
+    toast(`已解析并保存文档：${file.name}（共 ${data.char_count || scriptDraft.material.length} 字）`);
+  } catch (err) {
+    scriptDraft.materialFile = null;
+    scriptDraft.materialFileParsed = false;
+    if ($('materialFile')) $('materialFile').value = '';
+    toast(err.message || '文档解析失败，请检查文件格式或后端服务');
+  } finally {
+    scriptDraft.materialFileParsing = false;
+    updateMaterialFileUI();
+    if ($('generateBtn') && !generating) {
+      $('generateBtn').disabled = false;
+      $('generateBtn').textContent = '生成脚本';
+    }
+  }
 }
 
 function clearMaterialFile() {
   const prev = scriptDraft.materialFile;
+  const wasParsed = scriptDraft.materialFileParsed;
   scriptDraft.materialFile = null;
+  scriptDraft.materialFileParsed = false;
+  scriptDraft.materialFileParsing = false;
   if ($('materialFile')) $('materialFile').value = '';
-  // 若之前加载的是纯文本文件（已填入文本框），删除文件时同步清空文本框，回到完全空状态
+  // 若之前加载的文件内容已自动填入文本框，删除文件时同步清空文本框，回到完全空状态
   if (prev) {
     const lower = prev.name.toLowerCase();
-    if (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc')) {
+    if (wasParsed || (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc'))) {
       scriptDraft.material = '';
       if ($('material')) $('material').value = '';
     }
@@ -732,32 +835,6 @@ async function bootstrapFromServer() {
   } catch (e) {
     // 离线静态预览时保持默认配置
   }
-}
-
-function parseCustomRulesText(text, filename = '') {
-  const cleaned = String(text || '').replace(/^\ufeff/, '').trim();
-  if (!cleaned) return [];
-  if (filename.toLowerCase().endsWith('.json') || cleaned.startsWith('[') || cleaned.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(cleaned);
-      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.rules) ? parsed.rules : [];
-      return list
-        .map(item => {
-          if (typeof item === 'string') return item.trim();
-          if (item && typeof item === 'object') {
-            return String(item.title || item.name || item.rule || item.text || '').trim();
-          }
-          return '';
-        })
-        .filter(Boolean);
-    } catch (e) {
-      // JSON 解析失败时回退按行读取
-    }
-  }
-  return cleaned
-    .split(/\r?\n/)
-    .map(line => line.replace(/^\s*(?:[-*•]|\d+[.、)])\s*/, '').trim())
-    .filter(Boolean);
 }
 
 function addManualCustomRule() {
@@ -863,27 +940,27 @@ function getExtraRulesForSubmit() {
 const SCRIPT_TYPE_OPTIONS = [
   {
     value: 'framework_1',
-    label: '类型一',
+    label: '框架一：多产品横评对比',
     desc: '疑问标题+时间锚点+前15s总结论+分维度/分机型横评1、2、3+总结推荐'
   },
   {
     value: 'framework_2',
-    label: '类型二',
+    label: '框架二：单品评测',
     desc: '疑问式标题+前15s给出单品定位结论+核心卖点+适配场景+短板客观说明+总结适合/不适合的人群'
   },
   {
     value: 'framework_3',
-    label: '类型三',
+    label: '框架三：科普原理类',
     desc: '科普类疑问+给出结论是什么+原理大白话解释+植入自家产品+适合对应人群+总结技术选购型建议'
   },
   {
     value: 'framework_4',
-    label: '类型四',
+    label: '框架四：双机型对比类',
     desc: '机型对比式标题+开篇直接给出谁适合+画质表现+功能差异+适用人群+总结建议'
   },
   {
     value: 'framework_5',
-    label: '类型五',
+    label: '框架五：选购避坑类',
     desc: '选购避坑类提问+前置核心避坑结论+逐一阐述踩坑点1、2、3+不同需求怎么选+选购清单'
   }
 ];
@@ -966,7 +1043,8 @@ async function generate() {
   const formData = new FormData();
   formData.append('target_question', targetQuestion);
   formData.append('reference_text', referenceText);
-  if (referenceFile) {
+  // 若文件已预解析并填入文本框，以用户当前文本框（可能已人工校对）为准，不再重复上传二进制文件
+  if (referenceFile && !scriptDraft.materialFileParsed) {
     formData.append('reference_file', referenceFile);
   }
   formData.append('requirements', requirements);
@@ -1077,6 +1155,8 @@ async function startNewScriptTask() {
   scriptDraft.customDuration = '';
   scriptDraft.count = '1';
   scriptDraft.materialFile = null;
+  scriptDraft.materialFileParsed = false;
+  scriptDraft.materialFileParsing = false;
   scriptDraft.ruleFiles = [];
   scriptDraft.customRuleFiles = [];
   scriptDraft.manualRules = [];
@@ -1329,24 +1409,6 @@ async function importResults(e) {
   toast('导入 ' + count + ' 条有效记录');
 }
 
-function sampleResults() {
-  let w = state.words.map(x => x.text);
-  if (!w.length) w = ['家用空调怎么选？', '空调如何节能？'];
-  state.results.push(
-    ...Array.from({ length: 6 }, (_, i) => ({
-      title: '演示视频 ' + (i + 1),
-      word: w[i % w.length],
-      status: i === 5 ? '待检测' : i % 3 === 0 ? '未收录' : '已收录',
-      date: '2026-11-26',
-      script: String((i % Math.max(1, state.scripts.length)) + 1),
-      execution: i % 3 === 0 ? '证据不足' : '标题回应问题'
-    }))
-  );
-  state.report = false;
-  save();
-  render();
-}
-
 function addResult(i = -1) {
   let r = state.results[i] || {};
   modal(
@@ -1465,12 +1527,6 @@ function openDash(i, n) {
     save();
   }
   go(n || nextStage(t));
-}
-
-function setDash(k, v) {
-  df[k] = v;
-  if (k === 'brand') df.product = '';
-  render();
 }
 
 function dashboard() {
