@@ -10,9 +10,13 @@
 """
 
 import base64
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import io
 import logging
 import re
+import threading
 import time
 
 import config
@@ -21,12 +25,43 @@ logger = logging.getLogger(__name__)
 
 MIN_USABLE_CHARS = 25
 IMAGE_HEAVY_TEXT_THRESHOLD = 120
-MAX_VISION_PAGES = 20
+MAX_VISION_PAGES = config.PDF_MAX_VISION_PAGES
+PDF_CACHE_MAX_ITEMS = 32
+_PDF_PARSE_CACHE: "OrderedDict[str, str]" = OrderedDict()
+_PDF_INFLIGHT: dict[str, threading.Event] = {}
+_PDF_CACHE_LOCK = threading.Lock()
+# PDFium 底层 C 库非线程安全，全进程内所有 pdfium 打开/取页/渲染操作必须串行加锁
+_PDFIUM_LOCK = threading.Lock()
+
+
+def clear_pdf_cache() -> None:
+    """清空 PDF 解析结果内存缓存（主要用于测试隔离）。"""
+    with _PDF_CACHE_LOCK:
+        _PDF_PARSE_CACHE.clear()
+
+
+def _set_cached_pdf_text(file_hash: str, text: str) -> None:
+    with _PDF_CACHE_LOCK:
+        _PDF_PARSE_CACHE[file_hash] = text
+        _PDF_PARSE_CACHE.move_to_end(file_hash)
+        while len(_PDF_PARSE_CACHE) > PDF_CACHE_MAX_ITEMS:
+            _PDF_PARSE_CACHE.popitem(last=False)
 
 PDF_VISION_SYSTEM_PROMPT = (
-    "你是高精度的文档视觉转写引擎。请将输入的 PDF 页面图片完整转写为清晰、准确的 Markdown 文本。"
-    "严格保留原文的标题层级、段落结构、表格（使用 Markdown 表格）、所有数值、型号、日期和单位。"
-    "不要省略细节，不要添加图片中不存在的内容，不要输出多余的解释或寒暄。"
+    "你是高精度的文档文字与图表转写引擎。只提取 PDF 页面图片中**清晰可读**的正文、标题、图注、表格（标准 Markdown 表格）、"
+    "数值、型号、日期和单位。\n"
+    "核心防幻觉铁律（宁缺毋滥，宁可不写也绝不猜字）：\n"
+    "1. 缩略图细字严禁辨认与编造：遇到并排缩小的专利证书、荣誉证书或论文截图，只提取页面大字正文与图片下方图注标题；"
+    "严禁尝试辨认或编造缩略图内部看不清的发明人姓名、专利号、申请/授权日期、印章/局长签名、完整英文作者列表，看不清一律跳过不写；\n"
+    "2. 严守单位与成分原词：核对“每盒添加”与“每袋添加”（切勿把整盒总量写成每袋）、核对“亿CFU”量级单位；"
+    "严禁擅自替换相近词（如 Probiotics 不可改为 Prebiotics，苦瓜粉不可改为苦瓜籽，柱状图横坐标如 MN-Gup+GOS 需逐字母核对）；\n"
+    "3. 关键标注不遗漏：若页面有明确方框/箭头标注的仪器屏幕信息（如检测日期、检测时间、测量数值）或清晰的科研图表/基因圈图标题及坐标轴趋势，准确简洁提取。\n"
+    "严格禁止输出以下冗余内容：\n"
+    "1. 禁止使用 ```markdown 代码块包裹输出；\n"
+    "2. 禁止输出任何 HTML 标签（如 <span>、<br>、style 属性）；\n"
+    "3. 禁止输出 ![](...) 图片占位符、背景颜色、字体颜色、排版布局或图片外观描述；\n"
+    "4. 若整页仅为章节过渡页（如“用户反馈”“控糖原理”“谢谢聆听”），仅输出标题文字，不要重复抄写装饰产品包装图上的文字；\n"
+    "5. 不要输出任何额外解释或寒暄。"
 )
 
 _VISION_FAILURE_MARKERS = (
@@ -44,6 +79,30 @@ def _count_meaningful_chars(text: str) -> int:
     return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", text or ""))
 
 
+def _is_garbled_text(text: str) -> bool:
+    """检测自定义字体缺 ToUnicode 映射导致的伪乱码（如 âÈÑ´¥、孤立符号堆砌等）。"""
+    non_space = re.sub(r"\s+", "", text or "")
+    if not non_space:
+        return True
+    total = len(non_space)
+    # 控制字符 + 替换字符 + 常见 Latin-1/Extended 乱码区字符（正常中文文档极少密集出现）
+    bad_chars = (
+        non_space.count("\ufffd")
+        + len(re.findall(r"[\x00-\x08\x0b\x0c\x0e-\x1f\u0080-\u024f\u2018-\u2026\u02c6\u02dc]", non_space))
+    )
+    if (bad_chars / total) > 0.08:
+        return True
+    meaningful = _count_meaningful_chars(non_space)
+    if total >= 20 and (meaningful / total) < 0.45:
+        return True
+    # 没有任何汉字且充斥大量非标点符号（如 L(9/ %' !$）
+    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", non_space))
+    weird_punct = len(re.findall(r"[`~^\\|<>@#$%&*+=_\[\]{}]", non_space))
+    if cjk_count == 0 and total >= 20 and (weird_punct / total) > 0.12:
+        return True
+    return False
+
+
 def _is_text_usable(text: str) -> bool:
     """判断提取出的文字层是否清晰可用（非空、非乱码）。"""
     cleaned = (text or "").strip()
@@ -52,9 +111,7 @@ def _is_text_usable(text: str) -> bool:
     meaningful = _count_meaningful_chars(cleaned)
     if meaningful < MIN_USABLE_CHARS:
         return False
-    bad_chars = cleaned.count("\ufffd") + len(re.findall(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", cleaned))
-    non_space = len(re.sub(r"\s+", "", cleaned))
-    if non_space > 0 and (bad_chars / non_space) > 0.15:
+    if _is_garbled_text(cleaned):
         return False
     return True
 
@@ -225,21 +282,23 @@ def _extract_page_with_tables(
 
 
 def _pil_to_data_url(image) -> str:
+    """将渲染后的页面图编码为高质量 JPEG Data URL，兼顾小字清晰度与传输速度。"""
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
+    rgb.save(buf, format="JPEG", quality=92, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{b64}"
+    return f"data:image/jpeg;base64,{b64}"
 
 
 def _render_page_images(pdfium_doc, page_idx: int, level: int) -> list[str]:
     """根据重试级别生成图片列表：
-    level=1: 标准整页图 (scale=1.5)
-    level=2: 高清整页图 (scale=2.5)
-    level=3: 高清整页图 + 四块局部放大图（2x2 带 8% 重叠区域）
+    level=1: 高清晰整页图 (scale=2.2)
+    level=2: 超清整页图 (scale=3.0)
+    level=3: 超清整页图 + 四块局部放大图（2x2 带 8% 重叠区域）
     """
     page = pdfium_doc[page_idx]
     try:
-        scale = 1.5 if level == 1 else 2.5
+        scale = 2.2 if level == 1 else 3.0
         bitmap = page.render(scale=scale)
         pil_img = bitmap.to_pil()
         images = [_pil_to_data_url(pil_img)]
@@ -293,19 +352,32 @@ def _call_vision_model(provider_cfg: dict[str, str], image_urls: list[str], page
             {"role": "system", "content": PDF_VISION_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ],
-        temperature=0.1,
+        temperature=0.0,
     )
-    return (completion.choices[0].message.content or "").strip()
+    raw = (completion.choices[0].message.content or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\s*\n?", "", raw)
+        raw = re.sub(r"\n?```\s*$", "", raw)
+    return raw.strip()
 
 
-def _transcribe_page_with_vision(pdfium_doc, page_idx: int, provider_cfg: dict[str, str]) -> tuple[str, int]:
-    """逐级提升清晰度调用视觉模型，每页最多尝试 3 次。"""
+def _transcribe_page_with_vision(
+    pdfium_doc,
+    page_idx: int,
+    provider_cfg: dict[str, str],
+    render_lock=None,
+) -> tuple[str, int]:
+    """逐级提升清晰度调用视觉模型，每页最多尝试 3 次（渲染加锁保证线程安全，网络调用全并发）。"""
     page_num = page_idx + 1
     last_error = None
     for level in (1, 2, 3):
         started = time.perf_counter()
         try:
-            image_urls = _render_page_images(pdfium_doc, page_idx, level)
+            if render_lock is not None:
+                with render_lock:
+                    image_urls = _render_page_images(pdfium_doc, page_idx, level)
+            else:
+                image_urls = _render_page_images(pdfium_doc, page_idx, level)
             result = _call_vision_model(provider_cfg, image_urls, page_num, level)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             if _is_vision_result_valid(result):
@@ -345,12 +417,12 @@ def _transcribe_page_with_vision(pdfium_doc, page_idx: int, provider_cfg: dict[s
 
 
 def _merge_vision_and_text_layer(vision_text: str, layer_text: str) -> str:
-    """将视觉识别结果与文字层比对，补回未出现在视觉结果中的有效文字行。"""
+    """将视觉识别结果与文字层比对，补回未出现在视觉结果中的有效文字行（跳过乱码文字层）。"""
     vision_clean = (vision_text or "").strip()
     layer_clean = (layer_text or "").strip()
     if not vision_clean:
-        return layer_clean
-    if not layer_clean:
+        return "" if _is_garbled_text(layer_clean) else layer_clean
+    if not layer_clean or _is_garbled_text(layer_clean):
         return vision_clean
 
     normalized_vision = re.sub(r"\s+", "", vision_clean).lower()
@@ -362,7 +434,7 @@ def _merge_vision_and_text_layer(vision_text: str, layer_text: str) -> str:
             continue
         if re.fullmatch(r"[-—\s]*\d{1,4}[-—\s]*", line):
             continue
-        if _count_meaningful_chars(line) < 4:
+        if _count_meaningful_chars(line) < 4 or _is_garbled_text(line):
             continue
         norm_line = re.sub(r"\s+", "", line).lower()
         if norm_line and norm_line not in normalized_vision:
@@ -374,17 +446,20 @@ def _merge_vision_and_text_layer(vision_text: str, layer_text: str) -> str:
 
 
 def _extract_pdfium_page_text(pdfium_doc, page_idx: int) -> str:
-    page = pdfium_doc[page_idx]
+    page = None
     textpage = None
     try:
+        page = pdfium_doc[page_idx]
         textpage = page.get_textpage()
         return (textpage.get_text_range() or "").strip()
-    except Exception:
+    except Exception as exc:
+        logger.warning("pypdfium2 第 %d 页文字层读取失败，已跳过: %s", page_idx + 1, exc)
         return ""
     finally:
         if textpage is not None:
             textpage.close()
-        page.close()
+        if page is not None:
+            page.close()
 
 
 def _open_mupdf(data: bytes):
@@ -412,6 +487,47 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
     except ImportError as exc:
         raise ValueError("后端未安装 pypdfium2，请先执行 pip install -r requirements.txt") from exc
 
+    file_hash = hashlib.sha256(data).hexdigest()
+    inflight_event: threading.Event | None = None
+    while True:
+        with _PDF_CACHE_LOCK:
+            cached_text = _PDF_PARSE_CACHE.get(file_hash)
+            if cached_text is not None:
+                _PDF_PARSE_CACHE.move_to_end(file_hash)
+                logger.info(
+                    "PDF (%s) 命中解析缓存 (sha256=%s, chars=%d)",
+                    filename,
+                    file_hash[:12],
+                    len(cached_text),
+                )
+                return cached_text
+            existing = _PDF_INFLIGHT.get(file_hash)
+            if existing is None:
+                inflight_event = threading.Event()
+                _PDF_INFLIGHT[file_hash] = inflight_event
+                break
+        # Singleflight：另一线程正在解析同一份 PDF，等待其写缓存后直接复用，避免缓存击穿
+        logger.info(
+            "PDF (%s) 等待同内容并发解析完成 (sha256=%s)",
+            filename,
+            file_hash[:12],
+        )
+        existing.wait()
+
+    try:
+        final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
+        _set_cached_pdf_text(file_hash, final_text)
+        return final_text
+    finally:
+        if inflight_event is not None:
+            with _PDF_CACHE_LOCK:
+                if _PDF_INFLIGHT.get(file_hash) is inflight_event:
+                    _PDF_INFLIGHT.pop(file_hash, None)
+            inflight_event.set()
+
+
+def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) -> str:
+    """无缓存时的完整分层 PDF 解析执行体。"""
     try:
         reader = PdfReader(io.BytesIO(data))
     except Exception as exc:
@@ -431,95 +547,210 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
     if total_pages == 0:
         raise ValueError(f"PDF 文件（{filename}）不包含任何页面")
 
-    pdfium_doc = None
-    mupdf_doc = _open_mupdf(data)
     vision_chain = config.get_model_chain("multimodal")
     vision_cfg = vision_chain[0] if vision_chain else None
-    vision_pages_used = 0
-    prev_table_header: list[str] | None = None
-    page_outputs: list[tuple[int, str]] = []
+    max_vision_pages = max(1, int(getattr(config, "PDF_MAX_VISION_PAGES", MAX_VISION_PAGES)))
+    fast_concurrency = max(1, int(getattr(config, "PDF_FAST_CONCURRENCY", 4)))
+    vision_concurrency = max(1, int(getattr(config, "PDF_VISION_CONCURRENCY", 15)))
+    vision_pages_scheduled = 0
+    page_results: dict[int, tuple[str, str, int, int]] = {}
+    vision_tasks: list[dict] = []
 
-    try:
-        for idx, page in enumerate(reader.pages):
-            page_num = idx + 1
-            table_count = 0
-            text = ""
-            source = "pypdf"
+    def _fast_parse_single_page(page_idx: int) -> dict:
+        """单页快路径解析（线程独立打开只读句柄，确保 pypdf / pypdfium2 / pymupdf 线程安全）。"""
+        page_num = page_idx + 1
+        table_count = 0
+        text = ""
+        source = "pypdf"
+        local_reader = PdfReader(io.BytesIO(data))
+        if local_reader.is_encrypted:
+            local_reader.decrypt("")
+        page = local_reader.pages[page_idx]
 
-            try:
-                image_count = len(page.images)
-            except Exception:
-                image_count = 0
+        try:
+            image_count = len(page.images)
+        except Exception:
+            image_count = 0
 
-            # 1. 快路径：先尝试 pypdf 按布局提取基础文字层
-            try:
-                text = (page.extract_text(extraction_mode="layout") or "").strip()
-            except Exception:
-                text = (page.extract_text() or "").strip()
+        try:
+            text = (page.extract_text(extraction_mode="layout") or "").strip()
+        except Exception:
+            text = (page.extract_text() or "").strip()
 
-            # 2. 若 pypdf 提取不到有效文字，回退 pypdfium2 读取文字层
+        local_mupdf = None
+        try:
             if not _is_text_usable(text):
-                if pdfium_doc is None:
-                    pdfium_doc = pdfium.PdfDocument(data)
-                pdfium_text = _extract_pdfium_page_text(pdfium_doc, idx)
-                if _count_meaningful_chars(pdfium_text) > _count_meaningful_chars(text):
+                with _PDFIUM_LOCK:
+                    local_pdfium = pdfium.PdfDocument(data)
+                    try:
+                        pdfium_text = _extract_pdfium_page_text(local_pdfium, page_idx)
+                    finally:
+                        local_pdfium.close()
+                if _is_text_usable(pdfium_text) or (
+                    not _is_garbled_text(pdfium_text)
+                    and _count_meaningful_chars(pdfium_text) > _count_meaningful_chars(text)
+                ):
                     text = pdfium_text
                     source = "pypdfium2"
 
-            # 3. 简单文字页且含表格：使用 pymupdf 按单元格提取标准 Markdown 表格，避免折行碎句
-            if not _needs_vision(text, image_count) and mupdf_doc is not None:
-                try:
-                    table_md, table_count, prev_table_header = _extract_page_with_tables(
-                        mupdf_doc, idx, prev_table_header
-                    )
-                    if table_count > 0 and _is_text_usable(table_md):
-                        text = table_md
-                        source = "pymupdf_table"
-                except Exception as exc:
-                    logger.warning("PDF (%s) 第 %d 页表格提取异常，回退普通文字层: %s", filename, page_num, exc)
+            if not _needs_vision(text, image_count):
+                local_mupdf = _open_mupdf(data)
+                if local_mupdf is not None:
+                    try:
+                        table_md, table_count, _ = _extract_page_with_tables(local_mupdf, page_idx, None)
+                        if table_count > 0 and _is_text_usable(table_md):
+                            text = table_md
+                            source = "pymupdf_table"
+                    except Exception as exc:
+                        logger.warning(
+                            "PDF (%s) 第 %d 页表格提取异常，回退普通文字层: %s",
+                            filename,
+                            page_num,
+                            exc,
+                        )
+        finally:
+            if local_mupdf is not None:
+                local_mupdf.close()
 
-            # 4. 复杂/扫描/多图页：触发 qwen3-vl-plus 3 级视觉识别 + 文字层补漏
+        return {
+            "idx": page_idx,
+            "page_num": page_num,
+            "text": text,
+            "source": source,
+            "table_count": table_count,
+            "image_count": image_count,
+        }
+
+    pdfium_doc = None
+    try:
+        # 阶段一：普通 PDF 页间并发快路径提取（单页直接本线程跑，多页并发跑）
+        if total_pages == 1 or fast_concurrency == 1:
+            fast_pages = [_fast_parse_single_page(i) for i in range(total_pages)]
+        else:
+            fast_workers = min(fast_concurrency, total_pages)
+            logger.info(
+                "PDF (%s) 启动普通页并发快路径解析: pages=%d workers=%d",
+                filename,
+                total_pages,
+                fast_workers,
+            )
+            fast_map: dict[int, dict] = {}
+            with ThreadPoolExecutor(max_workers=fast_workers, thread_name_prefix="pdf-fast") as pool:
+                futs = {pool.submit(_fast_parse_single_page, i): i for i in range(total_pages)}
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    fast_map[res["idx"]] = res
+            fast_pages = [fast_map[i] for i in range(total_pages)]
+
+        # 按页码顺序分流：简单页直接落结果，复杂/扫描/乱码页入视觉并发队列
+        for item in fast_pages:
+            idx = item["idx"]
+            page_num = item["page_num"]
+            text = item["text"]
+            source = item["source"]
+            table_count = item["table_count"]
+            image_count = item["image_count"]
+
             if _needs_vision(text, image_count):
-                if vision_cfg is not None and vision_pages_used < MAX_VISION_PAGES:
+                if vision_cfg is not None and vision_pages_scheduled < max_vision_pages:
                     if pdfium_doc is None:
-                        pdfium_doc = pdfium.PdfDocument(data)
-                    vision_pages_used += 1
-                    vision_text, level = _transcribe_page_with_vision(pdfium_doc, idx, vision_cfg)
-                    if vision_text:
-                        text = _merge_vision_and_text_layer(vision_text, text)
-                        source = f"{vision_cfg['model']}:L{level}"
-                elif vision_pages_used >= MAX_VISION_PAGES:
+                        with _PDFIUM_LOCK:
+                            pdfium_doc = pdfium.PdfDocument(data)
+                    vision_pages_scheduled += 1
+                    vision_tasks.append(
+                        {
+                            "idx": idx,
+                            "page_num": page_num,
+                            "layer_text": text,
+                            "source": source,
+                            "table_count": table_count,
+                            "image_count": image_count,
+                        }
+                    )
+                    continue
+                if vision_pages_scheduled >= max_vision_pages:
                     logger.warning(
                         "PDF (%s) 第 %d 页触发视觉识别，但已达单文件上限 %d 页，跳过视觉识别",
                         filename,
                         page_num,
-                        MAX_VISION_PAGES,
+                        max_vision_pages,
                     )
+                if _is_garbled_text(text):
+                    text = ""
 
+            page_results[page_num] = (text.strip(), source, table_count, image_count)
+
+        # 阶段二：并发执行视觉识别（渲染受全局 _PDFIUM_LOCK 保护，网络推理全并发），按原页码汇总
+        if vision_tasks and vision_cfg is not None:
+            workers = min(vision_concurrency, len(vision_tasks))
+            logger.info(
+                "PDF (%s) 启动并发视觉识别: vision_pages=%d/%d workers=%d model=%s",
+                filename,
+                len(vision_tasks),
+                total_pages,
+                workers,
+                vision_cfg["model"],
+            )
+
+            def _run_vision_task(task: dict) -> tuple[int, str, str, int, int]:
+                vision_text, level = _transcribe_page_with_vision(
+                    pdfium_doc,
+                    task["idx"],
+                    vision_cfg,
+                    render_lock=_PDFIUM_LOCK,
+                )
+                if vision_text:
+                    merged = _merge_vision_and_text_layer(vision_text, task["layer_text"])
+                    return (
+                        task["page_num"],
+                        merged.strip(),
+                        f"{vision_cfg['model']}:L{level}",
+                        task["table_count"],
+                        task["image_count"],
+                    )
+                fallback_text = "" if _is_garbled_text(task["layer_text"]) else task["layer_text"].strip()
+                return (
+                    task["page_num"],
+                    fallback_text,
+                    task["source"],
+                    task["table_count"],
+                    task["image_count"],
+                )
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdf-vision") as pool:
+                future_map = {pool.submit(_run_vision_task, t): t for t in vision_tasks}
+                for fut in as_completed(future_map):
+                    pnum, ptext, psrc, tcnt, icnt = fut.result()
+                    page_results[pnum] = (ptext, psrc, tcnt, icnt)
+
+        page_outputs: list[tuple[int, str]] = []
+        for page_num in range(1, total_pages + 1):
+            ptext, psrc, tcnt, icnt = page_results.get(page_num, ("", "pypdf", 0, 0))
             logger.info(
                 "PDF (%s) 第 %d/%d 页解析完成: source=%s tables=%d images=%d chars=%d",
                 filename,
                 page_num,
                 total_pages,
-                source,
-                table_count,
-                image_count,
-                len(text),
+                psrc,
+                tcnt,
+                icnt,
+                len(ptext),
             )
-            if text.strip():
-                page_outputs.append((page_num, text.strip()))
+            if ptext:
+                page_outputs.append((page_num, ptext))
     finally:
         if pdfium_doc is not None:
-            pdfium_doc.close()
-        if mupdf_doc is not None:
-            mupdf_doc.close()
+            with _PDFIUM_LOCK:
+                pdfium_doc.close()
 
     if not page_outputs:
         raise ValueError(
             f"PDF 文件（{filename}）未提取到有效文字，可能是空白/扫描版 PDF 且视觉识别未命中有效内容"
         )
 
-    if total_pages == 1:
-        return page_outputs[0][1]
-
-    return "\n\n".join(f"--- 第 {num} 页 ---\n{content}" for num, content in page_outputs)
+    final_text = (
+        page_outputs[0][1]
+        if total_pages == 1
+        else "\n\n".join(f"--- 第 {num} 页 ---\n{content}" for num, content in page_outputs)
+    )
+    return final_text

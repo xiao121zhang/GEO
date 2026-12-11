@@ -10,7 +10,7 @@ from app.pdf_parser import extract_pdf_text
 
 logger = logging.getLogger(__name__)
 
-MAX_DOC_CHARS = 12000
+MAX_DOC_CHARS = 30000
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".json"}
 SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | {".pdf", ".docx"}
 

@@ -13,7 +13,7 @@ import config
 from app.doc_parser import MAX_DOC_CHARS, extract_document_text
 from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
 from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
-from app.storage import list_rule_documents, normalize_task_id, save_generated_scripts
+from app.storage import list_rule_documents, normalize_task_id, save_generated_scripts, save_rule_document
 
 logger = logging.getLogger(__name__)
 
@@ -192,8 +192,7 @@ def _call_llm_script(
             ],
             temperature=0.7,
         )
-        content = completion.choices[0].message.content or ""
-        return normalize_script_output(content)
+        return completion.choices[0].message.content or ""
 
     # 兜底：若未安装 openai SDK，退回标准库 urllib
     base_url = provider_cfg["base_url"].rstrip("/")
@@ -217,7 +216,7 @@ def _call_llm_script(
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    return normalize_script_output(data["choices"][0]["message"]["content"])
+    return data["choices"][0]["message"]["content"] or ""
 
 
 async def _call_llm_script_async(
@@ -268,8 +267,7 @@ async def _call_llm_script_async(
                 ],
                 temperature=0.7,
             )
-        content = completion.choices[0].message.content or ""
-        return normalize_script_output(content)
+        return completion.choices[0].message.content or ""
 
     return await asyncio.to_thread(
         _call_llm_script,
@@ -351,6 +349,14 @@ async def generate_scripts_async(
             parsed_doc = await asyncio.to_thread(
                 extract_document_text, ref_file["filename"], ref_file["content"]
             )
+        await asyncio.to_thread(
+            save_rule_document,
+            parsed_doc["filename"],
+            parsed_doc["text"],
+            0,
+            tid,
+            "reference",
+        )
         logger.info(
             "参考文档解析完成: task=%s file=%s ext=%s chars=%d truncated=%s",
             tid,
@@ -481,6 +487,8 @@ async def generate_scripts_async(
                 rules_list=rules_list,
                 index=i,
             )
+
+        text = normalize_script_output(text)
 
         return {
             "target": target_question,

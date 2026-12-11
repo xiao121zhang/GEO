@@ -43,7 +43,10 @@ LOG_DIR = _resolve_path(os.getenv("LOG_DIR") or "", "logs")
 LINGHU_PYTHON = os.getenv("LINGHU_PYTHON", "")
 UI_HIDE_SIDEBAR = _env_bool("UI_HIDE_SIDEBAR", True)
 LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "20"))
-DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "8"))
+DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "4"))
+PDF_FAST_CONCURRENCY = max(1, int(os.getenv("PDF_FAST_CONCURRENCY") or "4"))
+PDF_VISION_CONCURRENCY = max(1, int(os.getenv("PDF_VISION_CONCURRENCY") or "15"))
+PDF_MAX_VISION_PAGES = max(1, int(os.getenv("PDF_MAX_VISION_PAGES") or "40"))
 ASYNC_THREAD_POOL_SIZE = max(
     LLM_MAX_CONCURRENCY + DOC_PARSE_CONCURRENCY + 12,
     int(os.getenv("ASYNC_THREAD_POOL_SIZE") or "40"),

@@ -10,12 +10,21 @@ from datetime import datetime
 import json
 import logging
 import sqlite3
+import threading
 
 import config
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TASK_ID = "default"
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_TARGETS: set[tuple] = set()
+
+
+def _current_db_target() -> tuple:
+    if _use_mysql():
+        return ("mysql", config.LINGHU_DB_HOST, int(config.LINGHU_DB_PORT), config.LINGHU_DB_NAME)
+    return ("sqlite", str(config.DB_PATH))
 
 
 def normalize_task_id(task_id: str | None) -> str:
@@ -94,7 +103,7 @@ def _format_dt(val) -> str:
 
 
 def _migrate_mysql_task_isolation(cur) -> None:
-    """对已有 MySQL 旧表无损补充 task_id 列与联合唯一索引。"""
+    """对已有 MySQL 旧表无损补充 task_id / doc_type 列与联合唯一索引。"""
     # 1. geo_rule_documents
     cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'task_id'")
     if not cur.fetchone():
@@ -102,12 +111,23 @@ def _migrate_mysql_task_isolation(cur) -> None:
             "ALTER TABLE geo_rule_documents "
             "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
         )
-    cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_rule_filename'")
-    if cur.fetchone():
-        cur.execute("ALTER TABLE geo_rule_documents DROP INDEX uk_geo_rule_filename")
-    cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_rule_task_file'")
+    cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'doc_type'")
     if not cur.fetchone():
-        cur.execute("ALTER TABLE geo_rule_documents ADD UNIQUE KEY uk_geo_rule_task_file (task_id, filename)")
+        cur.execute(
+            "ALTER TABLE geo_rule_documents "
+            "ADD COLUMN doc_type VARCHAR(32) NOT NULL DEFAULT 'rule' "
+            "COMMENT '文档用途：rule=规则文件 / reference=参考资料' AFTER task_id"
+        )
+    for old_idx in ("uk_geo_rule_filename", "uk_geo_rule_task_file"):
+        cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = %s", (old_idx,))
+        if cur.fetchone():
+            cur.execute(f"ALTER TABLE geo_rule_documents DROP INDEX {old_idx}")
+    cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_doc_task_type_file'")
+    if not cur.fetchone():
+        cur.execute(
+            "ALTER TABLE geo_rule_documents "
+            "ADD UNIQUE KEY uk_geo_doc_task_type_file (task_id, doc_type, filename)"
+        )
 
     # 2. geo_script_history
     cur.execute("SHOW COLUMNS FROM geo_script_history LIKE 'task_id'")
@@ -121,8 +141,31 @@ def _migrate_mysql_task_isolation(cur) -> None:
         cur.execute("ALTER TABLE geo_script_history ADD KEY idx_geo_script_task (task_id)")
 
 
-def init_db() -> None:
-    """初始化并迁移 geo_rule_documents 与 geo_script_history 两张核心表。"""
+ALLOWED_DOC_TYPES = ("rule", "reference")
+
+
+def normalize_doc_type(doc_type: str | None) -> str:
+    raw = (doc_type or "rule").strip().lower()
+    if raw not in ALLOWED_DOC_TYPES:
+        raise ValueError(f"不支持的文档用途 doc_type={raw}，仅支持 {' / '.join(ALLOWED_DOC_TYPES)}")
+    return raw
+
+
+def init_db(force: bool = False) -> None:
+    """初始化并迁移 geo_rule_documents 与 geo_script_history 两张核心表（同目标库仅执行一次）。"""
+    target = _current_db_target()
+    if not force and target in _INITIALIZED_TARGETS and (_use_mysql() or config.DB_PATH.exists()):
+        return
+
+    with _INIT_LOCK:
+        if not force and target in _INITIALIZED_TARGETS and (_use_mysql() or config.DB_PATH.exists()):
+            return
+        _init_db_once()
+        _INITIALIZED_TARGETS.add(target)
+
+
+def _init_db_once() -> None:
+    """执行建表与无损迁移逻辑。"""
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
@@ -131,14 +174,15 @@ def init_db() -> None:
                     CREATE TABLE IF NOT EXISTS geo_rule_documents (
                         id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
                         task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID',
-                        filename VARCHAR(255) NOT NULL COMMENT '规则文件名',
+                        doc_type VARCHAR(32) NOT NULL DEFAULT 'rule' COMMENT '文档用途：rule=规则文件 / reference=参考资料',
+                        filename VARCHAR(255) NOT NULL COMMENT '上传文件名',
                         markdown_text MEDIUMTEXT NOT NULL COMMENT '解析清洗后的完整Markdown正文',
-                        rule_count INT NOT NULL DEFAULT 0 COMMENT '解析规则条数',
+                        rule_count INT NOT NULL DEFAULT 0 COMMENT '解析规则条数（参考资料为0）',
                         created_at DATETIME NOT NULL COMMENT '首次上传时间',
                         updated_at DATETIME NOT NULL COMMENT '最近更新时间',
                         PRIMARY KEY (id),
-                        UNIQUE KEY uk_geo_rule_task_file (task_id, filename)
-                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO规则文件表'
+                        UNIQUE KEY uk_geo_doc_task_type_file (task_id, doc_type, filename)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO上传文档表（规则/参考资料）'
                     """
                 )
                 cur.execute(
@@ -170,12 +214,13 @@ def init_db() -> None:
                 CREATE TABLE IF NOT EXISTS geo_rule_documents (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id TEXT NOT NULL DEFAULT 'default',
+                    doc_type TEXT NOT NULL DEFAULT 'rule',
                     filename TEXT NOT NULL,
                     markdown_text TEXT NOT NULL,
                     rule_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE(task_id, filename)
+                    UNIQUE(task_id, doc_type, filename)
                 );
 
                 CREATE TABLE IF NOT EXISTS geo_script_history (
@@ -195,10 +240,17 @@ def init_db() -> None:
             )
 
 
-def save_rule_document(filename: str, markdown_text: str, rule_count: int, task_id: str | None = None) -> dict:
-    """按 task_id 保存或更新整份规则文件的完整 Markdown 正文（同任务同名覆盖）。"""
+def save_rule_document(
+    filename: str,
+    markdown_text: str,
+    rule_count: int = 0,
+    task_id: str | None = None,
+    doc_type: str = "rule",
+) -> dict:
+    """按 (task_id, doc_type, filename) 保存或更新上传文档（支持规则 rule / 参考资料 reference）。"""
     init_db()
     tid = normalize_task_id(task_id)
+    dtype = normalize_doc_type(doc_type)
     now = _now_str()
     if _use_mysql():
         with _connect() as conn:
@@ -206,61 +258,88 @@ def save_rule_document(filename: str, markdown_text: str, rule_count: int, task_
                 cur.execute(
                     """
                     INSERT INTO geo_rule_documents
-                        (task_id, filename, markdown_text, rule_count, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                        (task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         markdown_text = VALUES(markdown_text),
                         rule_count = VALUES(rule_count),
                         updated_at = VALUES(updated_at)
                     """,
-                    (tid, filename, markdown_text, int(rule_count), now, now),
+                    (tid, dtype, filename, markdown_text, int(rule_count), now, now),
                 )
     else:
         with _connect() as conn:
             conn.execute(
                 """
-                INSERT INTO geo_rule_documents (task_id, filename, markdown_text, rule_count, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(task_id, filename) DO UPDATE SET
+                INSERT INTO geo_rule_documents
+                    (task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, doc_type, filename) DO UPDATE SET
                     markdown_text = excluded.markdown_text,
                     rule_count = excluded.rule_count,
                     updated_at = excluded.updated_at
                 """,
-                (tid, filename, markdown_text, int(rule_count), now, now),
+                (tid, dtype, filename, markdown_text, int(rule_count), now, now),
             )
-    return {"files": list_rule_files(task_id=tid)}
+    return {"files": list_rule_files(task_id=tid, doc_type=dtype)}
 
 
-def list_rule_documents(task_id: str | None = None) -> list[dict]:
+def list_rule_documents(task_id: str | None = None, doc_type: str | None = "rule") -> list[dict]:
     init_db()
     tid = normalize_task_id(task_id)
+    dtype = normalize_doc_type(doc_type) if doc_type else None
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, task_id, filename, markdown_text, rule_count, created_at, updated_at
-                    FROM geo_rule_documents
-                    WHERE task_id = %s
-                    ORDER BY id ASC
-                    """,
-                    (tid,),
-                )
+                if dtype:
+                    cur.execute(
+                        """
+                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        FROM geo_rule_documents
+                        WHERE task_id = %s AND doc_type = %s
+                        ORDER BY id ASC
+                        """,
+                        (tid, dtype),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        FROM geo_rule_documents
+                        WHERE task_id = %s
+                        ORDER BY id ASC
+                        """,
+                        (tid,),
+                    )
                 rows = cur.fetchall()
     else:
         with _connect() as conn:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, task_id, filename, markdown_text, rule_count, created_at, updated_at
-                    FROM geo_rule_documents
-                    WHERE task_id = ?
-                    ORDER BY id ASC
-                    """,
-                    (tid,),
-                ).fetchall()
-            ]
+            if dtype:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        FROM geo_rule_documents
+                        WHERE task_id = ? AND doc_type = ?
+                        ORDER BY id ASC
+                        """,
+                        (tid, dtype),
+                    ).fetchall()
+                ]
+            else:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        FROM geo_rule_documents
+                        WHERE task_id = ?
+                        ORDER BY id ASC
+                        """,
+                        (tid,),
+                    ).fetchall()
+                ]
 
     for r in rows:
         r["created_at"] = _format_dt(r.get("created_at"))
@@ -268,21 +347,22 @@ def list_rule_documents(task_id: str | None = None) -> list[dict]:
     return rows
 
 
-def list_rule_files(task_id: str | None = None) -> list[dict]:
-    """返回指定 task_id 的规则文件摘要列表 [{id, filename, count, updated_at}]。"""
+def list_rule_files(task_id: str | None = None, doc_type: str = "rule") -> list[dict]:
+    """返回指定 task_id 与 doc_type 的上传文件摘要列表 [{id, filename, doc_type, count, updated_at}]。"""
     init_db()
     tid = normalize_task_id(task_id)
+    dtype = normalize_doc_type(doc_type)
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, filename, rule_count, updated_at
+                    SELECT id, doc_type, filename, rule_count, updated_at
                     FROM geo_rule_documents
-                    WHERE task_id = %s
+                    WHERE task_id = %s AND doc_type = %s
                     ORDER BY id ASC
                     """,
-                    (tid,),
+                    (tid, dtype),
                 )
                 rows = cur.fetchall()
     else:
@@ -291,18 +371,19 @@ def list_rule_files(task_id: str | None = None) -> list[dict]:
                 dict(r)
                 for r in conn.execute(
                     """
-                    SELECT id, filename, rule_count, updated_at
+                    SELECT id, doc_type, filename, rule_count, updated_at
                     FROM geo_rule_documents
-                    WHERE task_id = ?
+                    WHERE task_id = ? AND doc_type = ?
                     ORDER BY id ASC
                     """,
-                    (tid,),
+                    (tid, dtype),
                 ).fetchall()
             ]
 
     return [
         {
             "id": int(r["id"]),
+            "doc_type": r.get("doc_type") or dtype,
             "filename": r["filename"],
             "count": int(r["rule_count"]),
             "updated_at": _format_dt(r.get("updated_at")),
@@ -311,38 +392,46 @@ def list_rule_files(task_id: str | None = None) -> list[dict]:
     ]
 
 
-def delete_rules_by_file(filename: str, task_id: str | None = None) -> int:
+def delete_rules_by_file(filename: str, task_id: str | None = None, doc_type: str = "rule") -> int:
     init_db()
     tid = normalize_task_id(task_id)
+    dtype = normalize_doc_type(doc_type)
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM geo_rule_documents WHERE task_id = %s AND filename = %s",
-                    (tid, filename),
+                    "DELETE FROM geo_rule_documents WHERE task_id = %s AND doc_type = %s AND filename = %s",
+                    (tid, dtype, filename),
                 )
                 return int(cur.rowcount)
     else:
         with _connect() as conn:
             cur = conn.execute(
-                "DELETE FROM geo_rule_documents WHERE task_id = ? AND filename = ?",
-                (tid, filename),
+                "DELETE FROM geo_rule_documents WHERE task_id = ? AND doc_type = ? AND filename = ?",
+                (tid, dtype, filename),
             )
             return int(cur.rowcount)
 
 
-def clear_custom_rules(task_id: str | None = None) -> int:
-    """仅清空指定 task_id 的持久化规则文件，不影响其他在线用户的任务。"""
+def clear_custom_rules(task_id: str | None = None, doc_type: str = "rule") -> int:
+    """仅清空指定 task_id 下指定用途（默认 rule）的上传文档，不影响其他用户或参考资料档案。"""
     init_db()
     tid = normalize_task_id(task_id)
+    dtype = normalize_doc_type(doc_type)
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM geo_rule_documents WHERE task_id = %s", (tid,))
+                cur.execute(
+                    "DELETE FROM geo_rule_documents WHERE task_id = %s AND doc_type = %s",
+                    (tid, dtype),
+                )
                 return int(cur.rowcount)
     else:
         with _connect() as conn:
-            cur = conn.execute("DELETE FROM geo_rule_documents WHERE task_id = ?", (tid,))
+            cur = conn.execute(
+                "DELETE FROM geo_rule_documents WHERE task_id = ? AND doc_type = ?",
+                (tid, dtype),
+            )
             return int(cur.rowcount)
 
 

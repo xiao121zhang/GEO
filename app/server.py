@@ -23,7 +23,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import uvicorn
 
 import config
-from app.doc_parser import parse_rules_from_document
+from app.doc_parser import extract_document_text, parse_rules_from_document
 from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
 from app.services import get_health_status
@@ -176,6 +176,7 @@ async def api_upload_rules(request: Request):
             parsed["markdown_text"],
             len(parsed["rules"]),
             task_id,
+            "rule",
         )
     except ValueError as exc:
         logger.warning("上传规则文件校验失败 (task=%s): %s", task_id, exc)
@@ -382,6 +383,59 @@ async def _handle_generate_scripts(request: Request, content_type: str) -> JSONR
                 fields[key] = str(val)
 
         task_id = _extract_task_id(request, fields.get("task_id", ""))
+
+        # 动作分发：仅解析参考资料文件并回显文本（复用 POST /api/scripts，不新增接口）
+        if (fields.get("action") or "").strip().lower() == "parse_reference":
+            ref_file = files.get("reference_file")
+            if not ref_file:
+                for val in files.values():
+                    ref_file = val
+                    break
+            if not ref_file:
+                raise ValueError("缺少上传文件字段：reference_file")
+            async with get_doc_semaphore():
+                parsed_doc = await asyncio.to_thread(
+                    extract_document_text, ref_file["filename"], ref_file["content"]
+                )
+            await asyncio.to_thread(
+                save_rule_document,
+                parsed_doc["filename"],
+                parsed_doc["text"],
+                0,
+                task_id,
+                "reference",
+            )
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            logger.info(
+                "参考文档预解析完成 (%dms): task=%s file=%s ext=%s chars=%d truncated=%s",
+                elapsed_ms,
+                task_id,
+                parsed_doc["filename"],
+                parsed_doc["ext"],
+                parsed_doc["char_count"],
+                parsed_doc["truncated"],
+            )
+            track_event(
+                "reference_parse",
+                status="ok",
+                task_id=task_id,
+                duration_ms=elapsed_ms,
+                file_ext=parsed_doc["ext"],
+                chars=parsed_doc["char_count"],
+                truncated=bool(parsed_doc["truncated"]),
+            )
+            return _json_resp(
+                {
+                    "ok": True,
+                    "filename": parsed_doc["filename"],
+                    "ext": parsed_doc["ext"],
+                    "text": parsed_doc["text"],
+                    "char_count": parsed_doc["char_count"],
+                    "truncated": parsed_doc["truncated"],
+                },
+                status_code=200,
+            )
+
         result = await generate_scripts_async(fields, files, task_id=task_id)
     except ValueError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
