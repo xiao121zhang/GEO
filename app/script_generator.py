@@ -13,7 +13,13 @@ import config
 from app.doc_parser import MAX_DOC_CHARS, extract_document_text
 from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
 from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
-from app.storage import list_rule_documents, normalize_task_id, save_generated_scripts, save_rule_document
+from app.storage import (
+    list_rule_documents,
+    normalize_task_id,
+    normalize_user_id,
+    save_generated_scripts,
+    save_rule_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -315,17 +321,20 @@ def generate_scripts(
     fields: dict[str, str],
     files: dict[str, dict],
     task_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
     """同步兼容入口：直接委托异步并发实现，避免同步/异步两套重复逻辑。"""
-    return asyncio.run(generate_scripts_async(fields, files, task_id=task_id))
+    return asyncio.run(generate_scripts_async(fields, files, task_id=task_id, user_id=user_id))
 
 
 async def generate_scripts_async(
     fields: dict[str, str],
     files: dict[str, dict],
     task_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
-    """异步并发版脚本生成：文档解析与 LLM 调用受全局信号量限流，规则与历史按 task_id 隔离。"""
+    """异步并发版脚本生成：文档解析与 LLM 调用受全局信号量限流，规则与历史按 (user_id, task_id) 双重隔离。"""
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id or fields.get("task_id"))
     target_question = (fields.get("target_question") or "").strip()
     reference_text = (fields.get("reference_text") or "").strip()
@@ -353,9 +362,9 @@ async def generate_scripts_async(
             save_rule_document,
             parsed_doc["filename"],
             parsed_doc["text"],
-            0,
             tid,
             "reference",
+            uid,
         )
         logger.info(
             "参考文档解析完成: task=%s file=%s ext=%s chars=%d truncated=%s",
@@ -377,7 +386,7 @@ async def generate_scripts_async(
         raise ValueError("请填写参考资料或上传参考资料文件")
 
     rules_list = parse_rules_json(raw_rules)
-    rule_docs = await asyncio.to_thread(list_rule_documents, tid)
+    rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
 
     model_chain = config.get_model_chain("text")
 
@@ -520,6 +529,7 @@ async def generate_scripts_async(
         requirements=requirements,
         scripts=scripts,
         task_id=tid,
+        user_id=uid,
     )
     for item, sid in zip(scripts, saved_ids):
         item["id"] = sid

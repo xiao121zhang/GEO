@@ -1,5 +1,5 @@
 const names = ['工作台', '提问词管理', '视频采集', '规则分析', '脚本生成', '收录归因', '任务历史'];
-let hideSidebar = true; // 由后端 .env 的 UI_HIDE_SIDEBAR 控制
+const ENABLED_PAGES = new Set([4]);
 let page = 4;
 
 const fresh = () => ({
@@ -84,6 +84,17 @@ let mode = 'manual';
 let busy = false;
 let generating = false;
 let scriptHistoryCache = [];
+let authToken = localStorage.getItem('geoAuthToken') || '';
+let currentUser = null;
+try {
+  currentUser = JSON.parse(localStorage.getItem('geoAuthUser') || 'null');
+} catch (e) {
+  currentUser = null;
+}
+if (!authToken) currentUser = null;
+let authMode = 'login';
+let authSubmitting = false;
+let historyScope = 'all';
 
 function createTaskId() {
   return 'task_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
@@ -91,10 +102,58 @@ function createTaskId() {
 let currentTaskId = sessionStorage.getItem('geoTaskId') || createTaskId();
 sessionStorage.setItem('geoTaskId', currentTaskId);
 
-function apiFetch(url, options = {}) {
+function resetWorkspaceDraft() {
+  currentTaskId = createTaskId();
+  sessionStorage.setItem('geoTaskId', currentTaskId);
+  scriptDraft.material = '';
+  scriptDraft.request = '';
+  scriptDraft.scriptType = '';
+  scriptDraft.duration = '60秒';
+  scriptDraft.customDuration = '';
+  scriptDraft.count = '1';
+  scriptDraft.materialFile = null;
+  scriptDraft.materialFileParsed = false;
+  scriptDraft.materialFileParsing = false;
+  scriptDraft.ruleFiles = [];
+  scriptDraft.customRuleFiles = [];
+  scriptDraft.manualRules = [];
+  state.customRules = [];
+  state.scripts = [];
+  scriptHistoryCache = [];
+}
+
+function setAuthSession(token, user) {
+  authToken = token || '';
+  currentUser = user || null;
+  if (authToken && currentUser) {
+    localStorage.setItem('geoAuthToken', authToken);
+    localStorage.setItem('geoAuthUser', JSON.stringify(currentUser));
+  } else {
+    localStorage.removeItem('geoAuthToken');
+    localStorage.removeItem('geoAuthUser');
+  }
+}
+
+function handleUnauthorized(msg) {
+  const hadSession = Boolean(authToken || currentUser);
+  setAuthSession('', null);
+  resetWorkspaceDraft();
+  closeModal();
+  render();
+  if (hadSession && msg) toast(msg);
+}
+
+async function apiFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set('X-Task-Id', currentTaskId);
-  return fetch(url, { ...options, headers });
+  if (authToken) {
+    headers.set('Authorization', 'Bearer ' + authToken);
+  }
+  const resp = await fetch(url, { ...options, headers });
+  if (resp.status === 401 && !String(url).startsWith('/api/auth')) {
+    handleUnauthorized('登录状态已失效，请重新登录');
+  }
+  return resp;
 }
 const scriptDraft = {
   material: '',
@@ -135,6 +194,7 @@ function toast(s) {
 }
 
 function go(n) {
+  if (!ENABLED_PAGES.has(n)) return;
   if (page === 1) capture();
   page = n;
   render();
@@ -147,15 +207,21 @@ function status(i) {
 function steps() {
   return (
     '<div class="steps">' +
-    names.slice(1, 6).map((n, i) =>
-      `<div class="step ${page === i + 1 ? 'on' : ''} ${status(i) && page !== i + 1 ? 'done' : ''}" onclick="go(${i + 1})">${status(i) ? '✓' : '0' + (i + 1)}　${n}</div>`
-    ).join('') +
+    names.slice(1, 6).map((n, i) => {
+      const stepPage = i + 1;
+      const enabled = ENABLED_PAGES.has(stepPage);
+      if (!enabled) {
+        return `<div class="step disabled" aria-disabled="true" title="功能暂未开放">0${stepPage}　${n}</div>`;
+      }
+      return `<div class="step ${page === stepPage ? 'on' : ''}" onclick="go(${stepPage})">0${stepPage}　${n}</div>`;
+    }).join('') +
     '</div>'
   );
 }
 
-function head(title, desc) {
-  return `<h1>${title}</h1><p class="muted">${desc}</p><div class="row" style="justify-content:flex-end"><button onclick="archive()">保存任务</button></div>${steps()}`;
+function head(title, desc, actionsHtml = '') {
+  const rightHtml = actionsHtml ? `<div class="row" style="flex-wrap:wrap">${actionsHtml}</div>` : '';
+  return `<div class="row between" style="align-items:flex-end;flex-wrap:wrap;gap:12px"><div><h1>${title}</h1><p class="muted" style="margin:4px 0 0">${desc}</p></div>${rightHtml}</div>${steps()}`;
 }
 
 function archive() {
@@ -220,12 +286,139 @@ const rules = [
   ['结尾总结适用人群与建议', '脚本结构', '59%', '明确适用条件，避免不加限制的绝对结论。']
 ];
 
+function renderAuthPage() {
+  const isReg = authMode === 'register';
+  return `<div class="auth-wrap"><div class="auth-card"><div class="auth-brand"><b>GEO</b> 视频分析</div><p class="muted small" style="text-align:center;margin:4px 0 18px">短视频 GEO 脚本智能创作与规则管理平台</p><div class="auth-tabs"><button type="button" class="auth-tab${
+    !isReg ? ' active' : ''
+  }" onclick="switchAuthMode('login')">账号登录</button><button type="button" class="auth-tab${
+    isReg ? ' active' : ''
+  }" onclick="switchAuthMode('register')">注册新账号</button></div><label for="authUsername">用户名</label><input id="authUsername" autocomplete="username" placeholder="${
+    isReg ? '2～32 位中文、字母、数字或下划线' : '请输入用户名'
+  }" onkeydown="if(event.key==='Enter')submitAuth()"><label for="authPassword">密码</label><input id="authPassword" type="password" autocomplete="${
+    isReg ? 'new-password' : 'current-password'
+  }" placeholder="${isReg ? '6～64 位密码' : '请输入密码'}" onkeydown="if(event.key==='Enter')submitAuth()">${
+    isReg
+      ? '<label for="authConfirm">确认密码</label><input id="authConfirm" type="password" autocomplete="new-password" placeholder="请再次输入密码" onkeydown="if(event.key===\'Enter\')submitAuth()">'
+      : ''
+  }<p id="authError" class="auth-error"></p><button type="button" id="authSubmitBtn" class="primary auth-submit" onclick="submitAuth()" ${
+    authSubmitting ? 'disabled' : ''
+  }>${authSubmitting ? '登陆中…' : isReg ? '注册并登录' : '立即登录'}</button></div></div>`;
+}
+
+function switchAuthMode(nextMode) {
+  authMode = nextMode === 'register' ? 'register' : 'login';
+  render();
+  setTimeout(() => $('authUsername')?.focus(), 0);
+}
+
+async function submitAuth() {
+  if (authSubmitting) return;
+  const username = ($('authUsername')?.value || '').trim();
+  const password = $('authPassword')?.value || '';
+  const confirmPassword = $('authConfirm')?.value || '';
+  const errEl = $('authError');
+  const setErr = msg => {
+    if (errEl) errEl.textContent = msg || '';
+  };
+
+  if (!username || !password) {
+    setErr('请输入用户名和密码');
+    return;
+  }
+  if (authMode === 'register' && password !== confirmPassword) {
+    setErr('两次输入的密码不一致');
+    return;
+  }
+
+  authSubmitting = true;
+  setErr('');
+  if ($('authSubmitBtn')) {
+    $('authSubmitBtn').disabled = true;
+    $('authSubmitBtn').textContent = '提交中…';
+  }
+  try {
+    const payload =
+      authMode === 'register'
+        ? { action: 'register', username, password, confirm_password: confirmPassword }
+        : { action: 'login', username, password };
+    const resp = await fetch('/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+    }
+    resetWorkspaceDraft();
+    setAuthSession(data.token, data.user);
+    historyScope = data.user?.role === 'admin' ? 'all' : 'mine';
+    toast(authMode === 'register' ? `注册成功，欢迎 ${data.user.username}` : `欢迎回来，${data.user.username}`);
+    render();
+    await bootstrapFromServer();
+  } catch (err) {
+    setErr(err.message || '操作失败，请确认后端服务已启动');
+  } finally {
+    authSubmitting = false;
+    if ($('authSubmitBtn')) {
+      $('authSubmitBtn').disabled = false;
+      $('authSubmitBtn').textContent = authMode === 'register' ? '注册并登录' : '立即登录';
+    }
+  }
+}
+
+async function logoutAccount() {
+  try {
+    if (authToken) {
+      await apiFetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'logout' })
+      });
+    }
+  } catch (e) {
+    // 静默忽略网络退出异常
+  }
+  setAuthSession('', null);
+  resetWorkspaceDraft();
+  closeModal();
+  render();
+  toast('已退出登录');
+}
+
+function renderSidefoot() {
+  const el = $('sidefoot');
+  if (!el) return;
+  if (!currentUser) {
+    el.innerHTML = '';
+    return;
+  }
+  const roleLabel = currentUser.role === 'admin' ? '管理员' : '普通用户';
+  el.innerHTML = `<div class="side-user-box"><div class="side-user-info" title="当前登录账号"><span class="side-user-name">👤 ${esc(
+    currentUser.username
+  )}</span><span class="side-user-role">${roleLabel}</span></div><button type="button" class="side-logout-btn" onclick="logoutAccount()">退出登录</button></div>`;
+}
+
 function render() {
-  document.body.classList.toggle('hide-sidebar', hideSidebar);
+  if (!authToken || !currentUser) {
+    document.body.classList.add('hide-sidebar');
+    renderSidefoot();
+    $('app').innerHTML = renderAuthPage();
+    return;
+  }
+  if (!ENABLED_PAGES.has(page)) page = 4;
+  document.body.classList.remove('hide-sidebar');
   const icons = ['▦', '⌕', '⇩', '▤', '✎', '◈', '◷'];
   $('nav').innerHTML = names
-    .map((n, i) => `<button class="nav ${page === i ? 'active' : ''}" onclick="go(${i})">${icons[i]}　${n}</button>`)
+    .map((n, i) => {
+      const enabled = ENABLED_PAGES.has(i);
+      if (!enabled) {
+        return `<button type="button" class="nav nav-disabled" disabled title="功能暂未开放">${icons[i]}　${n}</button>`;
+      }
+      return `<button type="button" class="nav ${page === i ? 'active' : ''}" onclick="go(${i})">${icons[i]}　${n}</button>`;
+    })
     .join('');
+  renderSidefoot();
   $('crumb').textContent = 'GEO 视频分析 / ' + names[page];
 
   let h = '';
@@ -289,10 +482,9 @@ function render() {
 
   if (page === 4) {
     const customRules = getCustomRuleItems();
-    const pageHeader = hideSidebar
-      ? '<div class="row between"><div><h1>脚本生成</h1><p class="muted">将自定义规则与参考资料结合，生成短视频脚本。</p></div><div class="row"><button onclick="openScriptHistory()">查看历史脚本</button><button class="primary" onclick="startNewScriptTask()">＋ 新建任务</button></div></div>'
-      : head('脚本生成', '将收录共性规则、自定义规则与参考资料结合，生成短视频脚本。') +
-        '<div class="actions" style="margin-top:0"><button onclick="openScriptHistory()">查看历史脚本</button><button class="primary" onclick="startNewScriptTask()">＋ 新建任务</button></div>';
+    const topActions =
+      '<button onclick="openScriptHistory()">查看历史脚本</button><button class="primary" onclick="startNewScriptTask()">＋ 新建任务</button>';
+    const pageHeader = head('脚本生成', '将自定义规则与参考资料结合，生成短视频脚本。', topActions);
     h =
       pageHeader +
       `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="onMaterialTextInput(this.value)">${esc(
@@ -782,7 +974,7 @@ function getActiveRuleFiles() {
 }
 
 function renderAppliedRulesHtml() {
-  const analysisRules = !hideSidebar && state.rules ? (state.selected || rules.map((_, i) => i)).map(i => rules[i][0]) : [];
+  const analysisRules = [];
   const ruleFiles = getActiveRuleFiles();
   const manualRules = Array.isArray(scriptDraft.manualRules) ? scriptDraft.manualRules : [];
 
@@ -794,7 +986,7 @@ function renderAppliedRulesHtml() {
   const fileTags = ruleFiles
     .map(
       f =>
-        `<span class="tag" style="margin:3px">📄 ${esc(f.filename)}（${f.count} 条） <button class="link" style="color:inherit;margin-left:4px" title="移除该规则文件" onclick="removeRuleFile('${esc(
+        `<span class="tag" style="margin:3px">📄 ${esc(f.filename)} <button class="link" style="color:inherit;margin-left:4px" title="移除该规则文件" onclick="removeRuleFile('${esc(
           f.filename
         ).replace(/'/g, '&#39;')}')">×</button></span>`
     )
@@ -821,13 +1013,13 @@ function refreshAppliedRulesUI() {
 }
 
 async function bootstrapFromServer() {
+  if (!authToken) return;
   try {
     const resp = await apiFetch('/api/bootstrap');
     const data = await resp.json().catch(() => ({}));
     if (resp.ok && data.ok) {
-      if (typeof data.ui_hide_sidebar === 'boolean') {
-        hideSidebar = data.ui_hide_sidebar;
-        if (hideSidebar) page = 4;
+      if (data.user) {
+        setAuthSession(authToken, data.user);
       }
       scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
       render();
@@ -910,7 +1102,7 @@ async function readCustomRules(e) {
     }
     refreshAppliedRulesUI();
     e.value = '';
-    toast(`已加载规则文件 ${file.name}（解析 ${data.parsed_count} 条）`);
+    toast(`已加载规则文件：${file.name}`);
   } catch (err) {
     e.value = '';
     modal('规则文件解析失败', '<p>解析规则文件需要启动本地后端服务，请先运行 <code>python main.py</code>。</p>');
@@ -932,7 +1124,7 @@ async function clearCustomRules() {
 }
 
 function getExtraRulesForSubmit() {
-  const analysisRules = !hideSidebar && state.rules ? (state.selected || rules.map((_, i) => i)).map(i => rules[i][0]) : [];
+  const analysisRules = [];
   const manualRules = Array.isArray(scriptDraft.manualRules) ? scriptDraft.manualRules : [];
   return [...new Set([...analysisRules, ...manualRules].map(x => String(x).trim()).filter(Boolean))];
 }
@@ -1202,37 +1394,58 @@ function formatHistoryTime(iso) {
   return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString('zh-CN');
 }
 
-async function openScriptHistory() {
+async function openScriptHistory(nextScope) {
+  const isAdmin = currentUser?.role === 'admin';
+  if (nextScope) {
+    historyScope = nextScope;
+  } else if (!isAdmin) {
+    historyScope = 'mine';
+  }
+  const activeScope = isAdmin ? (historyScope === 'mine' ? 'mine' : 'all') : 'mine';
   try {
-    const resp = await apiFetch('/api/scripts');
+    const resp = await apiFetch(`/api/scripts?scope=${encodeURIComponent(activeScope)}`);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data.ok) {
       throw new Error(data.error || `加载失败（HTTP ${resp.status}）`);
     }
     scriptHistoryCache = data.history || [];
+    const scopeBar = isAdmin
+      ? `<div class="row" style="gap:8px;margin:10px 0"><button class="${
+          activeScope === 'all' ? 'primary' : ''
+        }" onclick="openScriptHistory('all')">全部用户历史</button><button class="${
+          activeScope === 'mine' ? 'primary' : ''
+        }" onclick="openScriptHistory('mine')">仅看我的历史</button></div>`
+      : '';
     if (!scriptHistoryCache.length) {
-      modal('历史生成脚本', '<div class="empty">暂无历史生成记录</div>');
+      modal('历史生成脚本', scopeBar + '<div class="empty">暂无历史生成记录</div>');
       return;
     }
-    const body = scriptHistoryCache
-      .map((item, idx) => {
-        const preview = String(item.content || '').trim();
-        const ruleFilesText = Array.isArray(item.rule_files) && item.rule_files.length ? item.rule_files.join('、') : '';
-        const refPreview = item.reference_filename
-          ? String(item.reference_filename).trim().slice(0, 100) +
-            (String(item.reference_filename).trim().length > 100 ? '…' : '')
-          : '';
-        return `<div class="tile" style="margin:10px 0"><div class="row between"><div><strong>#${item.id} · ${esc(
-          item.duration
-        )}</strong></div><span class="muted small">${esc(formatHistoryTime(item.updated_at || item.created_at))}</span></div>${
-          ruleFilesText ? `<p class="muted small">规则文件：${esc(ruleFilesText)}</p>` : ''
-        }${
-          refPreview ? `<p class="muted small">参考资料：${esc(refPreview)}</p>` : ''
-        }<pre style="white-space:pre-wrap;font:inherit;background:#f7f9fc;padding:10px;border-radius:6px;max-height:180px;overflow:auto;margin:8px 0">${esc(
-          preview
-        )}</pre><div class="actions" style="margin-top:8px"><button onclick="copyHistoryScript(${idx})">复制</button><button onclick="downloadHistoryDocx(${idx})">下载 Word</button><button onclick="loadHistoryScript(${idx})">载入编辑</button><button onclick="deleteHistoryScript(${item.id})">删除</button></div></div>`;
-      })
-      .join('');
+    const body =
+      scopeBar +
+      scriptHistoryCache
+        .map((item, idx) => {
+          const preview = String(item.content || '').trim();
+          const ruleFilesText = Array.isArray(item.rule_files) && item.rule_files.length ? item.rule_files.join('、') : '';
+          const refPreview = item.reference_filename
+            ? String(item.reference_filename).trim().slice(0, 100) +
+              (String(item.reference_filename).trim().length > 100 ? '…' : '')
+            : '';
+          const ownerTag = isAdmin
+            ? ` <span class="tag" style="margin-left:6px">👤 ${esc(item.username || 'admin')}</span>`
+            : '';
+          return `<div class="tile" style="margin:10px 0"><div class="row between"><div><strong>#${item.id} · ${esc(
+            item.duration
+          )}</strong>${ownerTag}</div><span class="muted small">${esc(
+            formatHistoryTime(item.updated_at || item.created_at)
+          )}</span></div>${
+            ruleFilesText ? `<p class="muted small">规则文件：${esc(ruleFilesText)}</p>` : ''
+          }${
+            refPreview ? `<p class="muted small">参考资料：${esc(refPreview)}</p>` : ''
+          }<pre style="white-space:pre-wrap;font:inherit;background:#f7f9fc;padding:10px;border-radius:6px;max-height:180px;overflow:auto;margin:8px 0">${esc(
+            preview
+          )}</pre><div class="actions" style="margin-top:8px"><button onclick="copyHistoryScript(${idx})">复制</button><button onclick="downloadHistoryDocx(${idx})">下载 Word</button><button onclick="loadHistoryScript(${idx})">载入编辑</button><button onclick="deleteHistoryScript(${item.id})">删除</button></div></div>`;
+        })
+        .join('');
     modal(`历史生成脚本（共 ${scriptHistoryCache.length} 条）`, body);
   } catch (err) {
     modal('加载历史脚本失败', `<p>${esc(err.message || '请确认已启动 python main.py')}</p>`);

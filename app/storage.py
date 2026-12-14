@@ -1,8 +1,9 @@
 """持久化存储层：优先对接 .env 配置的 MySQL（同时保留 SQLite 兼容供本地测试使用）。
 
-仅维护两张核心表，均支持多任务/多会话 task_id 隔离：
-1. geo_rule_documents：上传的规则文件及清洗后的完整 Markdown 正文（按 task_id + filename 唯一隔离）
-2. geo_script_history：每次生成的脚本历史（记录归属 task_id，查看历史默认全局共享，亦支持按 task_id 筛选）
+维护三张核心表，支持账号级（user_id）+ 多任务（task_id）双重隔离：
+1. geo_users：系统用户表（自动初始化管理员 admin，支持自主注册普通用户）
+2. geo_rule_documents：上传的规则/参考资料及清洗后的完整 Markdown 正文（按 user_id + task_id + doc_type + filename 唯一隔离）
+3. geo_script_history：每次生成的脚本历史（按 user_id 隔离，管理员支持查看全部用户历史）
 """
 
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ import sqlite3
 import threading
 
 import config
+from app.auth import hash_password
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,11 @@ def _current_db_target() -> tuple:
     if _use_mysql():
         return ("mysql", config.LINGHU_DB_HOST, int(config.LINGHU_DB_PORT), config.LINGHU_DB_NAME)
     return ("sqlite", str(config.DB_PATH))
+
+
+def normalize_user_id(user_id: str | int | None) -> str:
+    cleaned = str(user_id or "").strip()[:64]
+    return cleaned or config.ADMIN_USERNAME
 
 
 def normalize_task_id(task_id: str | None) -> str:
@@ -103,13 +110,42 @@ def _format_dt(val) -> str:
 
 
 def _migrate_mysql_task_isolation(cur) -> None:
-    """对已有 MySQL 旧表无损补充 task_id / doc_type 列与联合唯一索引。"""
+    """对已有 MySQL 旧表无损迁移：移除 rule_count、将 user_id 转为用户名 VARCHAR(64) 并重建索引。"""
     # 1. geo_rule_documents
+    cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'rule_count'")
+    if cur.fetchone():
+        cur.execute("ALTER TABLE geo_rule_documents DROP COLUMN rule_count")
+
+    cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'user_id'")
+    doc_uid_col = cur.fetchone()
+    if not doc_uid_col:
+        cur.execute(
+            "ALTER TABLE geo_rule_documents "
+            "ADD COLUMN user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名' AFTER id"
+        )
+    elif not str(doc_uid_col.get("Type") or "").lower().startswith("varchar"):
+        cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_doc_user_task_type_file'")
+        if cur.fetchone():
+            cur.execute("ALTER TABLE geo_rule_documents DROP INDEX uk_geo_doc_user_task_type_file")
+        cur.execute(
+            "ALTER TABLE geo_rule_documents "
+            "MODIFY COLUMN user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名'"
+        )
+    cur.execute(
+        """
+        UPDATE geo_rule_documents d
+        LEFT JOIN geo_users u ON CAST(d.user_id AS UNSIGNED) = u.id
+        SET d.user_id = COALESCE(u.username, %s)
+        WHERE d.user_id REGEXP '^[0-9]+$'
+        """,
+        (config.ADMIN_USERNAME,),
+    )
+
     cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'task_id'")
     if not cur.fetchone():
         cur.execute(
             "ALTER TABLE geo_rule_documents "
-            "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
+            "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER user_id"
         )
     cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'doc_type'")
     if not cur.fetchone():
@@ -118,27 +154,55 @@ def _migrate_mysql_task_isolation(cur) -> None:
             "ADD COLUMN doc_type VARCHAR(32) NOT NULL DEFAULT 'rule' "
             "COMMENT '文档用途：rule=规则文件 / reference=参考资料' AFTER task_id"
         )
-    for old_idx in ("uk_geo_rule_filename", "uk_geo_rule_task_file"):
+    for old_idx in ("uk_geo_rule_filename", "uk_geo_rule_task_file", "uk_geo_doc_task_type_file"):
         cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = %s", (old_idx,))
         if cur.fetchone():
             cur.execute(f"ALTER TABLE geo_rule_documents DROP INDEX {old_idx}")
-    cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_doc_task_type_file'")
+    cur.execute("SHOW INDEX FROM geo_rule_documents WHERE Key_name = 'uk_geo_doc_user_task_type_file'")
     if not cur.fetchone():
         cur.execute(
             "ALTER TABLE geo_rule_documents "
-            "ADD UNIQUE KEY uk_geo_doc_task_type_file (task_id, doc_type, filename)"
+            "ADD UNIQUE KEY uk_geo_doc_user_task_type_file (user_id, task_id, doc_type, filename)"
         )
 
     # 2. geo_script_history
+    cur.execute("SHOW COLUMNS FROM geo_script_history LIKE 'user_id'")
+    hist_uid_col = cur.fetchone()
+    if not hist_uid_col:
+        cur.execute(
+            "ALTER TABLE geo_script_history "
+            "ADD COLUMN user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名' AFTER id"
+        )
+    elif not str(hist_uid_col.get("Type") or "").lower().startswith("varchar"):
+        cur.execute("SHOW INDEX FROM geo_script_history WHERE Key_name = 'idx_geo_script_user_created'")
+        if cur.fetchone():
+            cur.execute("ALTER TABLE geo_script_history DROP INDEX idx_geo_script_user_created")
+        cur.execute(
+            "ALTER TABLE geo_script_history "
+            "MODIFY COLUMN user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名'"
+        )
+        cur.execute(
+            """
+            UPDATE geo_script_history h
+            LEFT JOIN geo_users u ON CAST(h.user_id AS UNSIGNED) = u.id
+            SET h.user_id = COALESCE(u.username, %s)
+            WHERE h.user_id REGEXP '^[0-9]+$'
+            """,
+            (config.ADMIN_USERNAME,),
+        )
+
     cur.execute("SHOW COLUMNS FROM geo_script_history LIKE 'task_id'")
     if not cur.fetchone():
         cur.execute(
             "ALTER TABLE geo_script_history "
-            "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER id"
+            "ADD COLUMN task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID' AFTER user_id"
         )
     cur.execute("SHOW INDEX FROM geo_script_history WHERE Key_name = 'idx_geo_script_task'")
     if not cur.fetchone():
         cur.execute("ALTER TABLE geo_script_history ADD KEY idx_geo_script_task (task_id)")
+    cur.execute("SHOW INDEX FROM geo_script_history WHERE Key_name = 'idx_geo_script_user_created'")
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE geo_script_history ADD KEY idx_geo_script_user_created (user_id, created_at)")
 
 
 ALLOWED_DOC_TYPES = ("rule", "reference")
@@ -164,24 +228,65 @@ def init_db(force: bool = False) -> None:
         _INITIALIZED_TARGETS.add(target)
 
 
+def _ensure_default_admin_mysql(cur) -> None:
+    cur.execute("SELECT id FROM geo_users WHERE username = %s", (config.ADMIN_USERNAME,))
+    if not cur.fetchone():
+        now = _now_str()
+        cur.execute(
+            """
+            INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
+            VALUES (%s, %s, 'admin', 1, %s, %s)
+            """,
+            (config.ADMIN_USERNAME, hash_password(config.ADMIN_PASSWORD), now, now),
+        )
+
+
+def _ensure_default_admin_sqlite(conn) -> None:
+    row = conn.execute("SELECT id FROM geo_users WHERE username = ?", (config.ADMIN_USERNAME,)).fetchone()
+    if not row:
+        now = _now_str()
+        conn.execute(
+            """
+            INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
+            VALUES (?, ?, 'admin', 1, ?, ?)
+            """,
+            (config.ADMIN_USERNAME, hash_password(config.ADMIN_PASSWORD), now, now),
+        )
+
+
 def _init_db_once() -> None:
-    """执行建表与无损迁移逻辑。"""
+    """执行建表、无损迁移与默认管理员初始化逻辑。"""
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS geo_users (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        username VARCHAR(64) NOT NULL COMMENT '用户名',
+                        password_hash VARCHAR(255) NOT NULL COMMENT '密码哈希',
+                        role VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT '角色：admin / user',
+                        is_active TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        updated_at DATETIME NOT NULL COMMENT '更新时间',
+                        PRIMARY KEY (id),
+                        UNIQUE KEY uk_geo_users_username (username)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO系统用户表'
+                    """
+                )
+                cur.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS geo_rule_documents (
                         id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名',
                         task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID',
                         doc_type VARCHAR(32) NOT NULL DEFAULT 'rule' COMMENT '文档用途：rule=规则文件 / reference=参考资料',
                         filename VARCHAR(255) NOT NULL COMMENT '上传文件名',
                         markdown_text MEDIUMTEXT NOT NULL COMMENT '解析清洗后的完整Markdown正文',
-                        rule_count INT NOT NULL DEFAULT 0 COMMENT '解析规则条数（参考资料为0）',
                         created_at DATETIME NOT NULL COMMENT '首次上传时间',
                         updated_at DATETIME NOT NULL COMMENT '最近更新时间',
                         PRIMARY KEY (id),
-                        UNIQUE KEY uk_geo_doc_task_type_file (task_id, doc_type, filename)
+                        UNIQUE KEY uk_geo_doc_user_task_type_file (user_id, task_id, doc_type, filename)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO上传文档表（规则/参考资料）'
                     """
                 )
@@ -189,6 +294,7 @@ def _init_db_once() -> None:
                     """
                     CREATE TABLE IF NOT EXISTS geo_script_history (
                         id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名',
                         task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID',
                         request_id VARCHAR(32) NOT NULL COMMENT '请求追踪ID',
                         duration VARCHAR(16) NOT NULL COMMENT '视频时长',
@@ -201,30 +307,43 @@ def _init_db_once() -> None:
                         updated_at DATETIME NOT NULL COMMENT '最近修改时间',
                         PRIMARY KEY (id),
                         KEY idx_geo_script_task (task_id),
+                        KEY idx_geo_script_user_created (user_id, created_at),
                         KEY idx_geo_script_req (request_id),
                         KEY idx_geo_script_created (created_at)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO脚本生成历史表'
                     """
                 )
+                _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
     else:
         with _connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS geo_users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS geo_rule_documents (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'admin',
                     task_id TEXT NOT NULL DEFAULT 'default',
                     doc_type TEXT NOT NULL DEFAULT 'rule',
                     filename TEXT NOT NULL,
                     markdown_text TEXT NOT NULL,
-                    rule_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    UNIQUE(task_id, doc_type, filename)
+                    UNIQUE(user_id, task_id, doc_type, filename)
                 );
 
                 CREATE TABLE IF NOT EXISTS geo_script_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'admin',
                     task_id TEXT NOT NULL DEFAULT 'default',
                     request_id TEXT NOT NULL,
                     duration TEXT NOT NULL,
@@ -238,17 +357,115 @@ def _init_db_once() -> None:
                 );
                 """
             )
+            _ensure_default_admin_sqlite(conn)
+
+
+def _normalize_user_row(row: dict | None) -> dict | None:
+    if not row:
+        return None
+    return {
+        "id": int(row["id"]),
+        "username": str(row["username"]),
+        "password_hash": str(row["password_hash"]),
+        "role": str(row.get("role") or "user"),
+        "is_active": bool(row.get("is_active", 1)),
+        "created_at": _format_dt(row.get("created_at")),
+        "updated_at": _format_dt(row.get("updated_at")),
+    }
+
+
+def get_user_by_username(username: str) -> dict | None:
+    init_db()
+    uname = (username or "").strip()
+    if not uname:
+        return None
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
+                    "FROM geo_users WHERE username = %s",
+                    (uname,),
+                )
+                return _normalize_user_row(cur.fetchone())
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
+            "FROM geo_users WHERE username = ?",
+            (uname,),
+        ).fetchone()
+        return _normalize_user_row(dict(row) if row else None)
+
+
+def get_user_by_id(user_id: int) -> dict | None:
+    init_db()
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
+                    "FROM geo_users WHERE id = %s",
+                    (int(user_id),),
+                )
+                return _normalize_user_row(cur.fetchone())
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
+            "FROM geo_users WHERE id = ?",
+            (int(user_id),),
+        ).fetchone()
+        return _normalize_user_row(dict(row) if row else None)
+
+
+def create_user(username: str, password_hash: str, role: str = "user") -> dict:
+    """注册新用户；若用户名已存在则抛出 ValueError。"""
+    init_db()
+    uname = (username or "").strip()
+    if get_user_by_username(uname):
+        raise ValueError("该用户名已被注册，请更换其他用户名")
+    now = _now_str()
+    user_role = "admin" if role == "admin" else "user"
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
+                    VALUES (%s, %s, %s, 1, %s, %s)
+                    """,
+                    (uname, password_hash, user_role, now, now),
+                )
+                uid = int(cur.lastrowid)
+    else:
+        with _connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
+                VALUES (?, ?, ?, 1, ?, ?)
+                """,
+                (uname, password_hash, user_role, now, now),
+            )
+            uid = int(cur.lastrowid)
+    return {
+        "id": uid,
+        "username": uname,
+        "role": user_role,
+        "is_active": True,
+        "created_at": now,
+        "updated_at": now,
+    }
 
 
 def save_rule_document(
     filename: str,
     markdown_text: str,
-    rule_count: int = 0,
     task_id: str | None = None,
     doc_type: str = "rule",
+    user_id: str | None = None,
 ) -> dict:
-    """按 (task_id, doc_type, filename) 保存或更新上传文档（支持规则 rule / 参考资料 reference）。"""
+    """按 (user_id, task_id, doc_type, filename) 保存或更新上传文档（user_id 存用户名）。"""
     init_db()
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
     now = _now_str()
@@ -258,34 +475,37 @@ def save_rule_document(
                 cur.execute(
                     """
                     INSERT INTO geo_rule_documents
-                        (task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at)
+                        (user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at)
                     VALUES (%s, %s, %s, %s, %s, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         markdown_text = VALUES(markdown_text),
-                        rule_count = VALUES(rule_count),
                         updated_at = VALUES(updated_at)
                     """,
-                    (tid, dtype, filename, markdown_text, int(rule_count), now, now),
+                    (uid, tid, dtype, filename, markdown_text, now, now),
                 )
     else:
         with _connect() as conn:
             conn.execute(
                 """
                 INSERT INTO geo_rule_documents
-                    (task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at)
+                    (user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(task_id, doc_type, filename) DO UPDATE SET
+                ON CONFLICT(user_id, task_id, doc_type, filename) DO UPDATE SET
                     markdown_text = excluded.markdown_text,
-                    rule_count = excluded.rule_count,
                     updated_at = excluded.updated_at
                 """,
-                (tid, dtype, filename, markdown_text, int(rule_count), now, now),
+                (uid, tid, dtype, filename, markdown_text, now, now),
             )
-    return {"files": list_rule_files(task_id=tid, doc_type=dtype)}
+    return {"files": list_rule_files(task_id=tid, doc_type=dtype, user_id=uid)}
 
 
-def list_rule_documents(task_id: str | None = None, doc_type: str | None = "rule") -> list[dict]:
+def list_rule_documents(
+    task_id: str | None = None,
+    doc_type: str | None = "rule",
+    user_id: str | None = None,
+) -> list[dict]:
     init_db()
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type) if doc_type else None
     if _use_mysql():
@@ -294,22 +514,22 @@ def list_rule_documents(task_id: str | None = None, doc_type: str | None = "rule
                 if dtype:
                     cur.execute(
                         """
-                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
                         FROM geo_rule_documents
-                        WHERE task_id = %s AND doc_type = %s
+                        WHERE user_id = %s AND task_id = %s AND doc_type = %s
                         ORDER BY id ASC
                         """,
-                        (tid, dtype),
+                        (uid, tid, dtype),
                     )
                 else:
                     cur.execute(
                         """
-                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
                         FROM geo_rule_documents
-                        WHERE task_id = %s
+                        WHERE user_id = %s AND task_id = %s
                         ORDER BY id ASC
                         """,
-                        (tid,),
+                        (uid, tid),
                     )
                 rows = cur.fetchall()
     else:
@@ -319,12 +539,12 @@ def list_rule_documents(task_id: str | None = None, doc_type: str | None = "rule
                     dict(r)
                     for r in conn.execute(
                         """
-                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
                         FROM geo_rule_documents
-                        WHERE task_id = ? AND doc_type = ?
+                        WHERE user_id = ? AND task_id = ? AND doc_type = ?
                         ORDER BY id ASC
                         """,
-                        (tid, dtype),
+                        (uid, tid, dtype),
                     ).fetchall()
                 ]
             else:
@@ -332,12 +552,12 @@ def list_rule_documents(task_id: str | None = None, doc_type: str | None = "rule
                     dict(r)
                     for r in conn.execute(
                         """
-                        SELECT id, task_id, doc_type, filename, markdown_text, rule_count, created_at, updated_at
+                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
                         FROM geo_rule_documents
-                        WHERE task_id = ?
+                        WHERE user_id = ? AND task_id = ?
                         ORDER BY id ASC
                         """,
-                        (tid,),
+                        (uid, tid),
                     ).fetchall()
                 ]
 
@@ -347,9 +567,14 @@ def list_rule_documents(task_id: str | None = None, doc_type: str | None = "rule
     return rows
 
 
-def list_rule_files(task_id: str | None = None, doc_type: str = "rule") -> list[dict]:
-    """返回指定 task_id 与 doc_type 的上传文件摘要列表 [{id, filename, doc_type, count, updated_at}]。"""
+def list_rule_files(
+    task_id: str | None = None,
+    doc_type: str = "rule",
+    user_id: str | None = None,
+) -> list[dict]:
+    """返回指定 (user_id, task_id, doc_type) 的上传文件摘要列表。"""
     init_db()
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
     if _use_mysql():
@@ -357,12 +582,12 @@ def list_rule_files(task_id: str | None = None, doc_type: str = "rule") -> list[
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT id, doc_type, filename, rule_count, updated_at
+                    SELECT id, doc_type, filename, updated_at
                     FROM geo_rule_documents
-                    WHERE task_id = %s AND doc_type = %s
+                    WHERE user_id = %s AND task_id = %s AND doc_type = %s
                     ORDER BY id ASC
                     """,
-                    (tid, dtype),
+                    (uid, tid, dtype),
                 )
                 rows = cur.fetchall()
     else:
@@ -371,12 +596,12 @@ def list_rule_files(task_id: str | None = None, doc_type: str = "rule") -> list[
                 dict(r)
                 for r in conn.execute(
                     """
-                    SELECT id, doc_type, filename, rule_count, updated_at
+                    SELECT id, doc_type, filename, updated_at
                     FROM geo_rule_documents
-                    WHERE task_id = ? AND doc_type = ?
+                    WHERE user_id = ? AND task_id = ? AND doc_type = ?
                     ORDER BY id ASC
                     """,
-                    (tid, dtype),
+                    (uid, tid, dtype),
                 ).fetchall()
             ]
 
@@ -385,52 +610,64 @@ def list_rule_files(task_id: str | None = None, doc_type: str = "rule") -> list[
             "id": int(r["id"]),
             "doc_type": r.get("doc_type") or dtype,
             "filename": r["filename"],
-            "count": int(r["rule_count"]),
             "updated_at": _format_dt(r.get("updated_at")),
         }
         for r in rows
     ]
 
 
-def delete_rules_by_file(filename: str, task_id: str | None = None, doc_type: str = "rule") -> int:
+def delete_rules_by_file(
+    filename: str,
+    task_id: str | None = None,
+    doc_type: str = "rule",
+    user_id: str | None = None,
+) -> int:
     init_db()
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM geo_rule_documents WHERE task_id = %s AND doc_type = %s AND filename = %s",
-                    (tid, dtype, filename),
+                    "DELETE FROM geo_rule_documents "
+                    "WHERE user_id = %s AND task_id = %s AND doc_type = %s AND filename = %s",
+                    (uid, tid, dtype, filename),
                 )
                 return int(cur.rowcount)
     else:
         with _connect() as conn:
             cur = conn.execute(
-                "DELETE FROM geo_rule_documents WHERE task_id = ? AND doc_type = ? AND filename = ?",
-                (tid, dtype, filename),
+                "DELETE FROM geo_rule_documents "
+                "WHERE user_id = ? AND task_id = ? AND doc_type = ? AND filename = ?",
+                (uid, tid, dtype, filename),
             )
             return int(cur.rowcount)
 
 
-def clear_custom_rules(task_id: str | None = None, doc_type: str = "rule") -> int:
-    """仅清空指定 task_id 下指定用途（默认 rule）的上传文档，不影响其他用户或参考资料档案。"""
+def clear_custom_rules(
+    task_id: str | None = None,
+    doc_type: str = "rule",
+    user_id: str | None = None,
+) -> int:
+    """仅清空指定 (user_id, task_id) 下指定用途（默认 rule）的上传文档，不影响其他用户或参考资料档案。"""
     init_db()
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM geo_rule_documents WHERE task_id = %s AND doc_type = %s",
-                    (tid, dtype),
+                    "DELETE FROM geo_rule_documents WHERE user_id = %s AND task_id = %s AND doc_type = %s",
+                    (uid, tid, dtype),
                 )
                 return int(cur.rowcount)
     else:
         with _connect() as conn:
             cur = conn.execute(
-                "DELETE FROM geo_rule_documents WHERE task_id = ? AND doc_type = ?",
-                (tid, dtype),
+                "DELETE FROM geo_rule_documents WHERE user_id = ? AND task_id = ? AND doc_type = ?",
+                (uid, tid, dtype),
             )
             return int(cur.rowcount)
 
@@ -445,8 +682,10 @@ def save_generated_scripts(
     requirements: str,
     scripts: list[dict],
     task_id: str | None = None,
+    user_id: str | None = None,
 ) -> list[int]:
     init_db()
+    uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     now = _now_str()
     rule_files_json = json.dumps(rule_files or [], ensure_ascii=False)
@@ -460,11 +699,12 @@ def save_generated_scripts(
                     cur.execute(
                         """
                         INSERT INTO geo_script_history (
-                            task_id, request_id, duration, rule_files_json, extra_rules_json,
+                            user_id, task_id, request_id, duration, rule_files_json, extra_rules_json,
                             reference_filename, requirements, content, created_at, updated_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
+                            uid,
                             tid,
                             request_id,
                             item.get("duration") or duration,
@@ -484,11 +724,12 @@ def save_generated_scripts(
                 cur = conn.execute(
                     """
                     INSERT INTO geo_script_history (
-                        task_id, request_id, duration, rule_files_json, extra_rules_json,
+                        user_id, task_id, request_id, duration, rule_files_json, extra_rules_json,
                         reference_filename, requirements, content, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
+                        uid,
                         tid,
                         request_id,
                         item.get("duration") or duration,
@@ -505,74 +746,52 @@ def save_generated_scripts(
     return ids
 
 
-def list_script_history(limit: int = 50, task_id: str | None = None) -> list[dict]:
-    """查询历史脚本；默认 task_id=None 时全局共享，传入 task_id 时按任务筛选。"""
+def list_script_history(
+    limit: int = 50,
+    task_id: str | None = None,
+    user_id: str | None = None,
+) -> list[dict]:
+    """查询历史脚本；传入 user_id（用户名）时仅返回该用户记录，user_id=None 时返回全部用户记录（管理员视图）。"""
     init_db()
     filter_tid = (task_id or "").strip()
+    conds: list[str] = []
+    params: list = []
+    if user_id is not None:
+        conds.append("user_id = %s" if _use_mysql() else "user_id = ?")
+        params.append(normalize_user_id(user_id))
+    if filter_tid:
+        conds.append("task_id = %s" if _use_mysql() else "task_id = ?")
+        params.append(filter_tid)
+    where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+    limit_ph = "%s" if _use_mysql() else "?"
+    sql = f"""
+        SELECT id, user_id, task_id, request_id, duration,
+               rule_files_json, extra_rules_json, reference_filename,
+               requirements, content, created_at, updated_at
+        FROM geo_script_history
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT {limit_ph}
+    """
+    params.append(int(limit))
+
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
-                if filter_tid:
-                    cur.execute(
-                        """
-                        SELECT id, task_id, request_id, duration, rule_files_json, extra_rules_json,
-                               reference_filename, requirements, content, created_at, updated_at
-                        FROM geo_script_history
-                        WHERE task_id = %s
-                        ORDER BY id DESC
-                        LIMIT %s
-                        """,
-                        (filter_tid, int(limit)),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        SELECT id, task_id, request_id, duration, rule_files_json, extra_rules_json,
-                               reference_filename, requirements, content, created_at, updated_at
-                        FROM geo_script_history
-                        ORDER BY id DESC
-                        LIMIT %s
-                        """,
-                        (int(limit),),
-                    )
+                cur.execute(sql, tuple(params))
                 rows = cur.fetchall()
     else:
         with _connect() as conn:
-            if filter_tid:
-                rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT id, task_id, request_id, duration, rule_files_json, extra_rules_json,
-                               reference_filename, requirements, content, created_at, updated_at
-                        FROM geo_script_history
-                        WHERE task_id = ?
-                        ORDER BY id DESC
-                        LIMIT ?
-                        """,
-                        (filter_tid, int(limit)),
-                    ).fetchall()
-                ]
-            else:
-                rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT id, task_id, request_id, duration, rule_files_json, extra_rules_json,
-                               reference_filename, requirements, content, created_at, updated_at
-                        FROM geo_script_history
-                        ORDER BY id DESC
-                        LIMIT ?
-                        """,
-                        (int(limit),),
-                    ).fetchall()
-                ]
+            rows = [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
 
     result = []
     for row in rows:
+        owner = normalize_user_id(row.get("user_id"))
         result.append(
             {
                 "id": int(row["id"]),
+                "user_id": owner,
+                "username": owner,
                 "task_id": row.get("task_id") or DEFAULT_TASK_ID,
                 "request_id": row["request_id"],
                 "duration": row["duration"],
@@ -588,35 +807,69 @@ def list_script_history(limit: int = 50, task_id: str | None = None) -> list[dic
     return result
 
 
-def update_script_history(script_id: int, content: str) -> bool:
-    """人工修改并保存脚本时，直接覆盖原记录的 content 并更新 updated_at。"""
+def update_script_history(
+    script_id: int,
+    content: str,
+    user_id: str | None = None,
+    is_admin: bool = False,
+) -> bool:
+    """人工修改并保存脚本时，直接覆盖原记录的 content；非管理员强制校验归属 user_id（用户名）。"""
     init_db()
     now = _now_str()
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE geo_script_history SET content = %s, updated_at = %s WHERE id = %s",
-                    (content, now, int(script_id)),
-                )
+                if user_id is not None and not is_admin:
+                    cur.execute(
+                        "UPDATE geo_script_history SET content = %s, updated_at = %s WHERE id = %s AND user_id = %s",
+                        (content, now, int(script_id), normalize_user_id(user_id)),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE geo_script_history SET content = %s, updated_at = %s WHERE id = %s",
+                        (content, now, int(script_id)),
+                    )
                 return cur.rowcount > 0
     else:
         with _connect() as conn:
-            cur = conn.execute(
-                "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ?",
-                (content, now, int(script_id)),
-            )
+            if user_id is not None and not is_admin:
+                cur = conn.execute(
+                    "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                    (content, now, int(script_id), normalize_user_id(user_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ?",
+                    (content, now, int(script_id)),
+                )
             return cur.rowcount > 0
 
 
-def delete_script_history(script_id: int) -> bool:
+def delete_script_history(
+    script_id: int,
+    user_id: str | None = None,
+    is_admin: bool = False,
+) -> bool:
+    """删除历史脚本；非管理员强制校验归属 user_id（用户名），防止越权删除。"""
     init_db()
     if _use_mysql():
         with _connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("DELETE FROM geo_script_history WHERE id = %s", (int(script_id),))
+                if user_id is not None and not is_admin:
+                    cur.execute(
+                        "DELETE FROM geo_script_history WHERE id = %s AND user_id = %s",
+                        (int(script_id), normalize_user_id(user_id)),
+                    )
+                else:
+                    cur.execute("DELETE FROM geo_script_history WHERE id = %s", (int(script_id),))
                 return cur.rowcount > 0
     else:
         with _connect() as conn:
-            cur = conn.execute("DELETE FROM geo_script_history WHERE id = ?", (int(script_id),))
+            if user_id is not None and not is_admin:
+                cur = conn.execute(
+                    "DELETE FROM geo_script_history WHERE id = ? AND user_id = ?",
+                    (int(script_id), normalize_user_id(user_id)),
+                )
+            else:
+                cur = conn.execute("DELETE FROM geo_script_history WHERE id = ?", (int(script_id),))
             return cur.rowcount > 0

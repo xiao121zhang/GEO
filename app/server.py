@@ -1,8 +1,9 @@
 """FastAPI + Uvicorn 异步并发 Web 服务：
-对外保持 3 个精简 /api 资源入口，同时托管 geo-app 前端静态页面：
-1. GET  /api/bootstrap — 健康状态 + 前端配置 + 当前已上传规则文件列表
-2. POST/DELETE /api/rules — 上传规则文件 / 按 name 删除或清空全部规则文件
-3. GET/POST/PUT/DELETE /api/scripts — 历史查询 / 异步并发生成脚本或导出 Word(action) / 覆盖保存 / 删除
+对外保持 4 个精简 /api 资源入口，同时托管 geo-app 前端静态页面：
+1. GET/POST /api/auth — 校验当前登录态 / 统一认证动作（action: login | register | logout）
+2. GET  /api/bootstrap — 健康状态 + 前端配置 + 当前已上传规则文件列表
+3. POST/DELETE /api/rules — 上传规则文件 / 按 name 删除或清空全部规则文件
+4. GET/POST/PUT/DELETE /api/scripts — 历史查询 / 异步并发生成脚本或导出 Word(action) / 覆盖保存 / 删除
 """
 
 import asyncio
@@ -23,15 +24,26 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import uvicorn
 
 import config
+from app.auth import (
+    create_access_token,
+    hash_password,
+    validate_password,
+    validate_username,
+    verify_access_token,
+    verify_password,
+)
 from app.doc_parser import extract_document_text, parse_rules_from_document
 from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
 from app.services import get_health_status
 from app.storage import (
     clear_custom_rules,
+    create_user,
     delete_rules_by_file,
     delete_script_history,
     get_store_summary,
+    get_user_by_id,
+    get_user_by_username,
     init_db,
     list_rule_files,
     list_script_history,
@@ -118,25 +130,147 @@ def _extract_task_id(request: Request, explicit: str = "") -> str:
     return normalize_task_id(raw)
 
 
+def _public_user(user: dict) -> dict:
+    return {
+        "id": int(user["id"]),
+        "username": str(user["username"]),
+        "role": str(user.get("role") or "user"),
+    }
+
+
+async def _get_current_user(request: Request) -> dict | None:
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if not auth_header.lower().startswith("bearer "):
+        return None
+    token = auth_header[7:].strip()
+    payload = verify_access_token(token)
+    if not payload:
+        return None
+    user = await asyncio.to_thread(get_user_by_id, int(payload["sub"]))
+    if not user or not user.get("is_active", True):
+        return None
+    return _public_user(user)
+
+
+def _unauthorized_resp(msg: str = "请先登录账号") -> JSONResponse:
+    return _json_resp({"ok": False, "error": msg, "code": "UNAUTHORIZED"}, status_code=401)
+
+
+@fastapi_app.get("/api/auth")
+async def api_auth_me(request: Request):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp("登录状态已失效，请重新登录")
+    return _json_resp({"ok": True, "user": user})
+
+
+@fastapi_app.post("/api/auth")
+async def api_auth_action(request: Request):
+    """统一认证入口：通过 JSON 字段 action 分发 login / register / logout。"""
+    started = time.perf_counter()
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("JSON 请求体必须是对象")
+        action = str(body.get("action") or "login").strip().lower()
+    except (ValueError, json.JSONDecodeError) as exc:
+        return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
+
+    if action == "logout":
+        user = await _get_current_user(request)
+        if user:
+            track_event("auth_logout", status="ok", user_id=user["id"], username=user["username"])
+        return _json_resp({"ok": True})
+
+    if action == "register":
+        try:
+            username = validate_username(str(body.get("username") or ""))
+            password = validate_password(str(body.get("password") or ""))
+            confirm = body.get("confirm_password")
+            if confirm is not None and str(confirm) != password:
+                raise ValueError("两次输入的密码不一致")
+            pwd_hash = await asyncio.to_thread(hash_password, password)
+            user = await asyncio.to_thread(create_user, username, pwd_hash, "user")
+            token = create_access_token(user)
+        except ValueError as exc:
+            track_event(
+                "auth_register",
+                status="invalid",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__,
+            )
+            return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
+
+        pub = _public_user(user)
+        logger.info("新用户注册成功: user_id=%d username=%s", pub["id"], pub["username"])
+        track_event(
+            "auth_register",
+            status="ok",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=pub["id"],
+            username=pub["username"],
+        )
+        return _json_resp({"ok": True, "token": token, "user": pub})
+
+    if action == "login":
+        username = str(body.get("username") or "").strip()
+        password = str(body.get("password") or "")
+        if not username or not password:
+            return _json_resp({"ok": False, "error": "请输入用户名和密码"}, status_code=400)
+        user = await asyncio.to_thread(get_user_by_username, username)
+        if not user or not verify_password(password, user["password_hash"]):
+            track_event(
+                "auth_login",
+                status="failed",
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                username=username,
+            )
+            return _json_resp({"ok": False, "error": "用户名或密码错误"}, status_code=401)
+        if not user.get("is_active", True):
+            return _json_resp({"ok": False, "error": "该账号已被禁用"}, status_code=403)
+        token = create_access_token(user)
+        pub = _public_user(user)
+        logger.info("用户登录成功: user_id=%d username=%s role=%s", pub["id"], pub["username"], pub["role"])
+        track_event(
+            "auth_login",
+            status="ok",
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=pub["id"],
+            username=pub["username"],
+            role=pub["role"],
+        )
+        return _json_resp({"ok": True, "token": token, "user": pub})
+
+    return _json_resp(
+        {"ok": False, "error": f"不支持的认证 action：{action}，可选值：login / register / logout"},
+        status_code=400,
+    )
+
+
 @fastapi_app.get("/api/bootstrap")
 async def api_bootstrap(request: Request):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     health = get_health_status()
-    files = await asyncio.to_thread(list_rule_files, task_id)
+    files = await asyncio.to_thread(list_rule_files, task_id, "rule", user["username"])
     track_event(
         "page_bootstrap",
         status="ok",
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
+        user_id=user["id"],
+        username=user["username"],
         rule_files_count=len(files),
     )
     return _json_resp(
         {
             "ok": True,
             **health,
+            "user": user,
             "task_id": task_id,
-            "ui_hide_sidebar": config.UI_HIDE_SIDEBAR,
             "files": files,
         }
     )
@@ -144,6 +278,9 @@ async def api_bootstrap(request: Request):
 
 @fastapi_app.post("/api/rules")
 async def api_upload_rules(request: Request):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     form = None
@@ -174,9 +311,9 @@ async def api_upload_rules(request: Request):
             save_rule_document,
             parsed["filename"],
             parsed["markdown_text"],
-            len(parsed["rules"]),
             task_id,
             "rule",
+            user["username"],
         )
     except ValueError as exc:
         logger.warning("上传规则文件校验失败 (task=%s): %s", task_id, exc)
@@ -230,7 +367,6 @@ async def api_upload_rules(request: Request):
             "ok": True,
             "task_id": task_id,
             "filename": parsed["filename"],
-            "parsed_count": len(parsed["rules"]),
             "truncated": parsed["truncated"],
             "files": res["files"],
         }
@@ -239,21 +375,26 @@ async def api_upload_rules(request: Request):
 
 @fastapi_app.delete("/api/rules")
 async def api_delete_rules(request: Request, name: str = Query(default="")):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     filename = (name or "").strip()
     if filename:
-        deleted = await asyncio.to_thread(delete_rules_by_file, filename, task_id)
-        logger.info("已移除规则文件: task=%s file=%s deleted=%d", task_id, filename, deleted)
+        deleted = await asyncio.to_thread(delete_rules_by_file, filename, task_id, "rule", user["username"])
+        logger.info("已移除规则文件: user=%s task=%s file=%s deleted=%d", user["username"], task_id, filename, deleted)
     else:
-        deleted = await asyncio.to_thread(clear_custom_rules, task_id)
-        logger.info("已清空持久化规则文件: task=%s count=%d", task_id, deleted)
-    files = await asyncio.to_thread(list_rule_files, task_id)
+        deleted = await asyncio.to_thread(clear_custom_rules, task_id, "rule", user["username"])
+        logger.info("已清空持久化规则文件: user=%s task=%s count=%d", user["username"], task_id, deleted)
+    files = await asyncio.to_thread(list_rule_files, task_id, "rule", user["username"])
     track_event(
         "rule_delete",
         status="ok",
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
+        user_id=user["id"],
+        username=user["username"],
         scope="single" if filename else "all",
         deleted_count=deleted,
         remaining_files=len(files),
@@ -266,19 +407,28 @@ async def api_list_scripts(
     request: Request,
     limit: int = Query(default=50, ge=1, le=200),
     task_id: str = Query(default=""),
+    scope: str = Query(default="all"),
 ):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     started = time.perf_counter()
-    history = await asyncio.to_thread(list_script_history, limit, task_id or None)
+    is_admin = user["role"] == "admin"
+    query_uid = None if (is_admin and (scope or "all").strip().lower() != "mine") else user["username"]
+    history = await asyncio.to_thread(list_script_history, limit, task_id or None, query_uid)
     track_event(
         "script_history_view",
         status="ok",
         task_id=_extract_task_id(request, task_id),
         duration_ms=int((time.perf_counter() - started) * 1000),
+        user_id=user["id"],
+        username=user["username"],
+        scope="all" if query_uid is None else "mine",
         limit=limit,
         filtered_by_task=bool(task_id),
         returned_count=len(history),
     )
-    return _json_resp({"ok": True, "history": history})
+    return _json_resp({"ok": True, "history": history, "scope": "all" if query_uid is None else "mine"})
 
 
 async def _handle_export_docx(request: Request) -> Response:
@@ -343,7 +493,7 @@ async def _handle_export_docx(request: Request) -> Response:
     )
 
 
-async def _handle_generate_scripts(request: Request, content_type: str) -> JSONResponse:
+async def _handle_generate_scripts(request: Request, content_type: str, user: dict) -> JSONResponse:
     """处理 FormData：异步并发生成脚本并持久化。"""
     started = time.perf_counter()
     task_id = _extract_task_id(request)
@@ -401,14 +551,15 @@ async def _handle_generate_scripts(request: Request, content_type: str) -> JSONR
                 save_rule_document,
                 parsed_doc["filename"],
                 parsed_doc["text"],
-                0,
                 task_id,
                 "reference",
+                user["username"],
             )
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             logger.info(
-                "参考文档预解析完成 (%dms): task=%s file=%s ext=%s chars=%d truncated=%s",
+                "参考文档预解析完成 (%dms): user=%s task=%s file=%s ext=%s chars=%d truncated=%s",
                 elapsed_ms,
+                user["username"],
                 task_id,
                 parsed_doc["filename"],
                 parsed_doc["ext"],
@@ -420,6 +571,8 @@ async def _handle_generate_scripts(request: Request, content_type: str) -> JSONR
                 status="ok",
                 task_id=task_id,
                 duration_ms=elapsed_ms,
+                user_id=user["id"],
+                username=user["username"],
                 file_ext=parsed_doc["ext"],
                 chars=parsed_doc["char_count"],
                 truncated=bool(parsed_doc["truncated"]),
@@ -436,7 +589,7 @@ async def _handle_generate_scripts(request: Request, content_type: str) -> JSONR
                 status_code=200,
             )
 
-        result = await generate_scripts_async(fields, files, task_id=task_id)
+        result = await generate_scripts_async(fields, files, task_id=task_id, user_id=user["username"])
     except ValueError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         logger.warning("脚本生成参数校验失败 (%dms): %s", elapsed_ms, exc)
@@ -500,14 +653,20 @@ async def _handle_generate_scripts(request: Request, content_type: str) -> JSONR
 
 @fastapi_app.post("/api/scripts")
 async def api_post_scripts(request: Request):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     content_type = (request.headers.get("Content-Type") or "").lower()
     if "application/json" in content_type:
         return await _handle_export_docx(request)
-    return await _handle_generate_scripts(request, content_type)
+    return await _handle_generate_scripts(request, content_type, user)
 
 
 @fastapi_app.put("/api/scripts")
 async def api_update_script(request: Request):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     try:
@@ -520,13 +679,20 @@ async def api_update_script(request: Request):
         except (TypeError, ValueError) as exc:
             raise ValueError("缺少或无效的脚本 id") from exc
         text = str(body.get("text") or body.get("content") or "")
-        updated = await asyncio.to_thread(update_script_history, script_id, text)
+        updated = await asyncio.to_thread(
+            update_script_history,
+            script_id,
+            text,
+            user["username"],
+            user["role"] == "admin",
+        )
     except (ValueError, json.JSONDecodeError) as exc:
         track_event(
             "script_update",
             status="invalid",
             task_id=task_id,
             duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["id"],
             error_type=type(exc).__name__,
         )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
@@ -537,15 +703,18 @@ async def api_update_script(request: Request):
             status="not_found",
             task_id=task_id,
             duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["id"],
             script_id=script_id,
         )
-        return _json_resp({"ok": False, "error": "未找到对应的历史脚本"}, status_code=404)
-    logger.info("已覆盖保存历史脚本: id=%d chars=%d", script_id, len(text))
+        return _json_resp({"ok": False, "error": "未找到对应的历史脚本或无权修改"}, status_code=404)
+    logger.info("已覆盖保存历史脚本: user=%s id=%d chars=%d", user["username"], script_id, len(text))
     track_event(
         "script_update",
         status="ok",
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
+        user_id=user["id"],
+        username=user["username"],
         script_id=script_id,
         text_chars=len(text),
     )
@@ -554,14 +723,24 @@ async def api_update_script(request: Request):
 
 @fastapi_app.delete("/api/scripts")
 async def api_delete_script(request: Request, id: int = Query(...)):
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
     started = time.perf_counter()
     task_id = _extract_task_id(request)
-    deleted = await asyncio.to_thread(delete_script_history, id)
+    deleted = await asyncio.to_thread(
+        delete_script_history,
+        id,
+        user["username"],
+        user["role"] == "admin",
+    )
     track_event(
         "script_delete",
         status="ok" if deleted else "not_found",
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
+        user_id=user["id"],
+        username=user["username"],
         script_id=id,
         deleted=deleted,
     )
@@ -593,7 +772,7 @@ def run() -> None:
         config.UVICORN_WORKERS,
         config.UVICORN_LIMIT_CONCURRENCY,
     )
-    logger.info("接口列表: GET /api/bootstrap | POST,DELETE /api/rules | GET,POST,PUT,DELETE /api/scripts")
+    logger.info("接口列表: GET,POST /api/auth | GET /api/bootstrap | POST,DELETE /api/rules | GET,POST,PUT,DELETE /api/scripts")
     logger.info("数据库存储: %s", get_store_summary())
     logger.info(
         "日志文件: %s (错误日志: %s | 数据埋点: %s)",

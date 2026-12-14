@@ -41,7 +41,6 @@ FRONTEND_DIR = ROOT_DIR / "geo-app"
 DATA_DIR = _resolve_path(os.getenv("DATA_DIR") or os.getenv("LINGHU_DATA_DIR") or "", "data")
 LOG_DIR = _resolve_path(os.getenv("LOG_DIR") or "", "logs")
 LINGHU_PYTHON = os.getenv("LINGHU_PYTHON", "")
-UI_HIDE_SIDEBAR = _env_bool("UI_HIDE_SIDEBAR", True)
 LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "20"))
 DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "4"))
 PDF_FAST_CONCURRENCY = max(1, int(os.getenv("PDF_FAST_CONCURRENCY") or "4"))
@@ -130,3 +129,9 @@ LINGHU_DB_USER = os.getenv("LINGHU_DB_USER", "")
 LINGHU_DB_PASSWORD = os.getenv("LINGHU_DB_PASSWORD", "")
 LINGHU_DB_NAME = os.getenv("LINGHU_DB_NAME", "")
 DB_PATH = _resolve_path(os.getenv("DB_PATH") or "", "data/geo.db")
+
+# 6. 用户认证与管理员初始化配置
+AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY") or "geo-video-auth-secret-key-2026"
+AUTH_TOKEN_EXPIRE_HOURS = max(1, int(os.getenv("AUTH_TOKEN_EXPIRE_HOURS") or "168"))
+ADMIN_USERNAME = (os.getenv("ADMIN_USERNAME") or "admin").strip() or "admin"
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD") or "123456"
