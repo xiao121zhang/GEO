@@ -96,7 +96,8 @@ def track_event(
 def setup_runtime() -> None:
     """初始化运行目录、分层滚动日志（控制台 + app.log + error.log）与结构化埋点（events.jsonl）。"""
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_dir = config.get_active_log_dir()
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
@@ -113,7 +114,7 @@ def setup_runtime() -> None:
     console_handler.addFilter(req_filter)
 
     app_file_handler = RotatingFileHandler(
-        config.LOG_DIR / "app.log",
+        log_dir / "app.log",
         maxBytes=LOG_MAX_BYTES,
         backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
@@ -123,7 +124,7 @@ def setup_runtime() -> None:
     app_file_handler.addFilter(req_filter)
 
     error_file_handler = RotatingFileHandler(
-        config.LOG_DIR / "error.log",
+        log_dir / "error.log",
         maxBytes=LOG_MAX_BYTES,
         backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
@@ -145,7 +146,7 @@ def setup_runtime() -> None:
     event_logger.handlers.clear()
 
     event_handler = RotatingFileHandler(
-        config.LOG_DIR / "events.jsonl",
+        log_dir / "events.jsonl",
         maxBytes=EVENTS_MAX_BYTES,
         backupCount=EVENTS_BACKUP_COUNT,
         encoding="utf-8",

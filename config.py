@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import sys
 
 ROOT_DIR = Path(__file__).resolve().parent
 
@@ -39,9 +40,31 @@ APP_PORT = int(os.getenv("APP_PORT") or os.getenv("PORT") or "8000")
 
 FRONTEND_DIR = ROOT_DIR / "geo-app"
 DATA_DIR = _resolve_path(os.getenv("DATA_DIR") or os.getenv("LINGHU_DATA_DIR") or "", "data")
-LOG_DIR = _resolve_path(os.getenv("LOG_DIR") or "", "logs")
+APP_ENV = (os.getenv("APP_ENV") or "").strip().lower()
+_DEFAULT_LOG_DIR = _resolve_path(os.getenv("LOG_DIR") or "", "logs")
+TEST_LOG_DIR = _resolve_path(os.getenv("TEST_LOG_DIR") or "", "logs/test")
+
+
+def is_test_runtime() -> bool:
+    """判断当前是否处于自动化测试运行环境（unittest / pytest / APP_ENV=test）。"""
+    return (
+        APP_ENV == "test"
+        or bool(os.getenv("PYTEST_CURRENT_TEST"))
+        or "unittest" in sys.modules
+        or "pytest" in sys.modules
+    )
+
+
+def get_active_log_dir() -> Path:
+    """返回当前生效的日志目录：测试环境写入 logs/test，日常运行写入 logs。"""
+    if is_test_runtime() and LOG_DIR == _DEFAULT_LOG_DIR:
+        return TEST_LOG_DIR
+    return LOG_DIR
+
+
+LOG_DIR = TEST_LOG_DIR if (is_test_runtime() and not os.getenv("LOG_DIR")) else _DEFAULT_LOG_DIR
 LINGHU_PYTHON = os.getenv("LINGHU_PYTHON", "")
-LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "20"))
+LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "30"))
 DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "4"))
 PDF_FAST_CONCURRENCY = max(1, int(os.getenv("PDF_FAST_CONCURRENCY") or "4"))
 PDF_VISION_CONCURRENCY = max(1, int(os.getenv("PDF_VISION_CONCURRENCY") or "15"))
@@ -116,8 +139,15 @@ LLM_MODEL = os.getenv("LLM_MODEL") or (_default_text_chain[0]["model"] if _defau
 # 4. 视频处理与链接解析配置
 VIDEO_ASR_ENABLED = _env_bool("VIDEO_ASR_ENABLED", True)
 VIDEO_WHOLE_FIRST = _env_bool("VIDEO_WHOLE_FIRST", True)
-VIDEO_ENCODE_CONCURRENCY = int(os.getenv("VIDEO_ENCODE_CONCURRENCY", "4"))
+VIDEO_REVIEW_WINDOW_SECONDS = max(3, min(24, int(os.getenv("VIDEO_REVIEW_WINDOW_SECONDS", "10"))))
+VIDEO_REVIEW_FPS = max(0.5, min(4.0, float(os.getenv("VIDEO_REVIEW_FPS", "1.0"))))
+VIDEO_ENCODE_CONCURRENCY = max(1, int(os.getenv("VIDEO_ENCODE_CONCURRENCY", "4")))
+VIDEO_VISION_CONCURRENCY = max(1, int(os.getenv("VIDEO_VISION_CONCURRENCY", "20")))
+VIDEO_AUDIO_CONCURRENCY = max(1, int(os.getenv("VIDEO_AUDIO_CONCURRENCY", "4")))
+VIDEO_MAX_DURATION_SECONDS = max(60, int(os.getenv("VIDEO_MAX_DURATION_SECONDS", "3600")))
+VIDEO_CACHE_DIR = DATA_DIR / "video_cache"
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", "")
+FFPROBE_PATH = os.getenv("FFPROBE_PATH", "")
 VIDEO_LINK_XIAOAPIS_KEY = os.getenv("VIDEO_LINK_XIAOAPIS_KEY", "")
 VIDEO_LINK_XIAOAPIS_PLATFORMS = os.getenv("VIDEO_LINK_XIAOAPIS_PLATFORMS", "all")
 

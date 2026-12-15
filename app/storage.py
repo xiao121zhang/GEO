@@ -313,6 +313,47 @@ def _init_db_once() -> None:
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO脚本生成历史表'
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_script_diagnosis (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名',
+                        task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务ID',
+                        script_text MEDIUMTEXT NOT NULL COMMENT '被诊断脚本原文',
+                        rule_files_json JSON NOT NULL COMMENT '本次依据的规则文件名列表',
+                        model_used VARCHAR(128) NOT NULL DEFAULT '' COMMENT '诊断模型',
+                        summary_json JSON NOT NULL COMMENT '诊断结论与杠杆建议',
+                        items_json JSON NOT NULL COMMENT '逐项诊断明细',
+                        issues_count INT NOT NULL DEFAULT 0 COMMENT '待处理问题数',
+                        created_at DATETIME NOT NULL COMMENT '诊断时间',
+                        PRIMARY KEY (id),
+                        KEY idx_geo_sdiag_user_created (user_id, created_at),
+                        KEY idx_geo_sdiag_task (task_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO脚本诊断记录表'
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_video_diagnosis (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名',
+                        task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务ID',
+                        title VARCHAR(255) NOT NULL DEFAULT '' COMMENT '视频拟发布标题',
+                        filename VARCHAR(255) NOT NULL DEFAULT '' COMMENT '视频文件名',
+                        duration_sec DOUBLE NOT NULL DEFAULT 0 COMMENT '视频时长(秒)',
+                        transcript MEDIUMTEXT NOT NULL COMMENT 'ASR口播转写原文',
+                        rule_files_json JSON NOT NULL COMMENT '本次依据的规则文件名列表',
+                        model_used VARCHAR(128) NOT NULL DEFAULT '' COMMENT '终审模型',
+                        summary_json JSON NOT NULL COMMENT '诊断结论与杠杆建议',
+                        items_json JSON NOT NULL COMMENT '逐项诊断明细',
+                        issues_count INT NOT NULL DEFAULT 0 COMMENT '待处理问题数',
+                        created_at DATETIME NOT NULL COMMENT '诊断时间',
+                        PRIMARY KEY (id),
+                        KEY idx_geo_vdiag_user_created (user_id, created_at),
+                        KEY idx_geo_vdiag_task (task_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO视频诊断记录表'
+                    """
+                )
                 _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
     else:
@@ -354,6 +395,35 @@ def _init_db_once() -> None:
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS geo_script_diagnosis (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'admin',
+                    task_id TEXT NOT NULL DEFAULT 'default',
+                    script_text TEXT NOT NULL,
+                    rule_files_json TEXT NOT NULL,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL,
+                    items_json TEXT NOT NULL,
+                    issues_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS geo_video_diagnosis (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'admin',
+                    task_id TEXT NOT NULL DEFAULT 'default',
+                    title TEXT NOT NULL DEFAULT '',
+                    filename TEXT NOT NULL DEFAULT '',
+                    duration_sec REAL NOT NULL DEFAULT 0,
+                    transcript TEXT NOT NULL DEFAULT '',
+                    rule_files_json TEXT NOT NULL,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    summary_json TEXT NOT NULL,
+                    items_json TEXT NOT NULL,
+                    issues_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -873,3 +943,259 @@ def delete_script_history(
             else:
                 cur = conn.execute("DELETE FROM geo_script_history WHERE id = ?", (int(script_id),))
             return cur.rowcount > 0
+
+
+def save_script_diagnosis(
+    *,
+    script_text: str,
+    rule_files: list[str],
+    model_used: str,
+    summary: dict,
+    items: list[dict],
+    issues_count: int,
+    task_id: str | None = None,
+    user_id: str | None = None,
+) -> int:
+    """持久化一条脚本诊断记录到 geo_script_diagnosis，返回主键 ID。"""
+    init_db()
+    uid = normalize_user_id(user_id)
+    tid = normalize_task_id(task_id)
+    now = _now_str()
+    rf_json = json.dumps(rule_files or [], ensure_ascii=False)
+    sum_json = json.dumps(summary or {}, ensure_ascii=False)
+    items_json = json.dumps(items or [], ensure_ascii=False)
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO geo_script_diagnosis
+                        (user_id, task_id, script_text, rule_files_json, model_used,
+                         summary_json, items_json, issues_count, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (uid, tid, script_text, rf_json, model_used, sum_json, items_json, int(issues_count), now),
+                )
+                return int(cur.lastrowid)
+    with _connect() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO geo_script_diagnosis
+                (user_id, task_id, script_text, rule_files_json, model_used,
+                 summary_json, items_json, issues_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (uid, tid, script_text, rf_json, model_used, sum_json, items_json, int(issues_count), now),
+        )
+        return int(cur.lastrowid)
+
+
+def list_script_diagnosis(
+    limit: int = 50,
+    task_id: str | None = None,
+    user_id: str | None = None,
+) -> list[dict]:
+    """查询脚本诊断历史记录（user_id 为 None 时返回全员记录，供管理员查看）。"""
+    init_db()
+    lim = max(1, min(int(limit or 50), 200))
+    clauses: list[str] = []
+    params: list = []
+    if user_id is not None:
+        clauses.append("user_id = %s" if _use_mysql() else "user_id = ?")
+        params.append(normalize_user_id(user_id))
+    if task_id:
+        clauses.append("task_id = %s" if _use_mysql() else "task_id = ?")
+        params.append(normalize_task_id(task_id))
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(lim)
+
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
+                           summary_json, items_json, issues_count, created_at
+                    FROM geo_script_diagnosis
+                    {where_sql}
+                    ORDER BY id DESC
+                    LIMIT %s
+                    """,
+                    tuple(params),
+                )
+                rows = cur.fetchall()
+    else:
+        with _connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
+                           summary_json, items_json, issues_count, created_at
+                    FROM geo_script_diagnosis
+                    {where_sql}
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+            ]
+    return [
+        {
+            "id": int(r["id"]),
+            "user_id": str(r["user_id"]),
+            "task_id": str(r["task_id"]),
+            "script_text": r["script_text"],
+            "rule_files": _parse_json_field(r["rule_files_json"], []),
+            "model_used": r["model_used"],
+            "summary": _parse_json_field(r["summary_json"], {}),
+            "items": _parse_json_field(r["items_json"], []),
+            "issues_count": int(r["issues_count"]),
+            "created_at": _format_dt(r["created_at"]),
+        }
+        for r in rows
+    ]
+
+
+def save_video_diagnosis(
+    *,
+    title: str,
+    filename: str,
+    duration_sec: float,
+    transcript: str,
+    rule_files: list[str],
+    model_used: str,
+    summary: dict,
+    items: list[dict],
+    issues_count: int,
+    task_id: str | None = None,
+    user_id: str | None = None,
+) -> int:
+    """持久化一条视频诊断记录到 geo_video_diagnosis，返回主键 ID。"""
+    init_db()
+    uid = normalize_user_id(user_id)
+    tid = normalize_task_id(task_id)
+    now = _now_str()
+    rf_json = json.dumps(rule_files or [], ensure_ascii=False)
+    sum_json = json.dumps(summary or {}, ensure_ascii=False)
+    items_json = json.dumps(items or [], ensure_ascii=False)
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO geo_video_diagnosis
+                        (user_id, task_id, title, filename, duration_sec, transcript,
+                         rule_files_json, model_used, summary_json, items_json, issues_count, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        uid,
+                        tid,
+                        (title or "")[:255],
+                        (filename or "")[:255],
+                        float(duration_sec or 0.0),
+                        transcript or "",
+                        rf_json,
+                        model_used,
+                        sum_json,
+                        items_json,
+                        int(issues_count),
+                        now,
+                    ),
+                )
+                return int(cur.lastrowid)
+    with _connect() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO geo_video_diagnosis
+                (user_id, task_id, title, filename, duration_sec, transcript,
+                 rule_files_json, model_used, summary_json, items_json, issues_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid,
+                tid,
+                (title or "")[:255],
+                (filename or "")[:255],
+                float(duration_sec or 0.0),
+                transcript or "",
+                rf_json,
+                model_used,
+                sum_json,
+                items_json,
+                int(issues_count),
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_video_diagnosis(
+    limit: int = 50,
+    task_id: str | None = None,
+    user_id: str | None = None,
+) -> list[dict]:
+    """查询视频诊断历史记录（user_id 为 None 时返回全员记录，供管理员查看）。"""
+    init_db()
+    lim = max(1, min(int(limit or 50), 200))
+    clauses: list[str] = []
+    params: list = []
+    if user_id is not None:
+        clauses.append("user_id = %s" if _use_mysql() else "user_id = ?")
+        params.append(normalize_user_id(user_id))
+    if task_id:
+        clauses.append("task_id = %s" if _use_mysql() else "task_id = ?")
+        params.append(normalize_task_id(task_id))
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(lim)
+
+    if _use_mysql():
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT id, user_id, task_id, title, filename, duration_sec, transcript,
+                           rule_files_json, model_used, summary_json, items_json, issues_count, created_at
+                    FROM geo_video_diagnosis
+                    {where_sql}
+                    ORDER BY id DESC
+                    LIMIT %s
+                    """,
+                    tuple(params),
+                )
+                rows = cur.fetchall()
+    else:
+        with _connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT id, user_id, task_id, title, filename, duration_sec, transcript,
+                           rule_files_json, model_used, summary_json, items_json, issues_count, created_at
+                    FROM geo_video_diagnosis
+                    {where_sql}
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+            ]
+    return [
+        {
+            "id": int(r["id"]),
+            "user_id": str(r["user_id"]),
+            "task_id": str(r["task_id"]),
+            "title": r["title"],
+            "filename": r["filename"],
+            "duration_sec": float(r["duration_sec"] or 0.0),
+            "transcript": r["transcript"],
+            "rule_files": _parse_json_field(r["rule_files_json"], []),
+            "model_used": r["model_used"],
+            "summary": _parse_json_field(r["summary_json"], {}),
+            "items": _parse_json_field(r["items_json"], []),
+            "issues_count": int(r["issues_count"]),
+            "created_at": _format_dt(r["created_at"]),
+        }
+        for r in rows
+    ]

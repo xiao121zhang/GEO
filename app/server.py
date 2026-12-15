@@ -32,6 +32,7 @@ from app.auth import (
     verify_access_token,
     verify_password,
 )
+from app.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
 from app.doc_parser import extract_document_text, parse_rules_from_document
 from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
@@ -46,7 +47,9 @@ from app.storage import (
     get_user_by_username,
     init_db,
     list_rule_files,
+    list_script_diagnosis,
     list_script_history,
+    list_video_diagnosis,
     normalize_task_id,
     save_rule_document,
     update_script_history,
@@ -431,8 +434,8 @@ async def api_list_scripts(
     return _json_resp({"ok": True, "history": history, "scope": "all" if query_uid is None else "mine"})
 
 
-async def _handle_export_docx(request: Request) -> Response:
-    """处理 JSON 动作：将脚本文本导出为 Word (.docx) 文件下载。"""
+async def _handle_json_script_action(request: Request, user: dict) -> Response:
+    """处理 JSON 动作：export_docx（导出 Word 文档）。"""
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     text_chars = 0
@@ -441,8 +444,9 @@ async def _handle_export_docx(request: Request) -> Response:
         if not isinstance(body, dict):
             raise ValueError("JSON 请求体必须是对象")
         action = str(body.get("action") or "").strip().lower()
+        task_id = _extract_task_id(request, str(body.get("task_id") or ""))
         if action != "export_docx":
-            raise ValueError(f"不支持的 action：{action or '(空)'}，目前 JSON 模式仅支持 export_docx")
+            raise ValueError(f"不支持的 action：{action or '(空)'}，目前仅支持 export_docx")
         text = str(body.get("text") or body.get("content") or "").strip()
         if not text:
             raise ValueError("脚本内容为空，无法导出 Word 文档")
@@ -463,7 +467,7 @@ async def _handle_export_docx(request: Request) -> Response:
         )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
-        logger.exception("导出 Word 脚本失败")
+        logger.exception("导出 Word 文档失败")
         track_event(
             "script_export_docx",
             status="error",
@@ -533,9 +537,10 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
                 fields[key] = str(val)
 
         task_id = _extract_task_id(request, fields.get("task_id", ""))
+        form_action = (fields.get("action") or "").strip().lower()
 
-        # 动作分发：仅解析参考资料文件并回显文本（复用 POST /api/scripts，不新增接口）
-        if (fields.get("action") or "").strip().lower() == "parse_reference":
+        # 动作分发：仅解析参考资料文件并回显文本
+        if form_action == "parse_reference":
             ref_file = files.get("reference_file")
             if not ref_file:
                 for val in files.values():
@@ -658,7 +663,7 @@ async def api_post_scripts(request: Request):
         return _unauthorized_resp()
     content_type = (request.headers.get("Content-Type") or "").lower()
     if "application/json" in content_type:
-        return await _handle_export_docx(request)
+        return await _handle_json_script_action(request, user)
     return await _handle_generate_scripts(request, content_type, user)
 
 
@@ -747,6 +752,221 @@ async def api_delete_script(request: Request, id: int = Query(...)):
     return _json_resp({"ok": True, "deleted": deleted})
 
 
+@fastapi_app.get("/api/diagnosis/script")
+async def api_list_script_diagnosis(
+    request: Request,
+    limit: int = Query(default=50),
+    scope: str = Query(default="mine"),
+    task_id: str | None = Query(default=None),
+):
+    """查询脚本诊断历史（管理员传 scope=all 可查全员记录）。"""
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    query_uid = None if (user["role"] == "admin" and scope == "all") else user["username"]
+    records = await asyncio.to_thread(list_script_diagnosis, limit, task_id, query_uid)
+    return _json_resp({"ok": True, "records": records, "scope": "all" if query_uid is None else "mine"})
+
+
+@fastapi_app.post("/api/diagnosis/script")
+async def api_diagnose_script(request: Request):
+    """脚本诊断专属接口（JSON：text / extra_rules / task_id）。"""
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("JSON 请求体必须是对象")
+        task_id = _extract_task_id(request, str(body.get("task_id") or ""))
+        raw_extra = body.get("extra_rules")
+        extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+        res = await diagnose_script_async(
+            script_text=str(body.get("text") or body.get("content") or ""),
+            extra_rules=extra_rules,
+            task_id=task_id,
+            user_id=user["username"],
+        )
+        return _json_resp(res, status_code=200)
+    except (ValueError, json.JSONDecodeError) as exc:
+        logger.warning("脚本诊断参数校验失败 (%dms): %s", int((time.perf_counter() - started) * 1000), exc)
+        track_event(
+            "script_diagnose",
+            status="invalid",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["username"],
+            error_type=type(exc).__name__,
+        )
+        return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("脚本诊断执行异常")
+        track_event(
+            "script_diagnose",
+            status="error",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["username"],
+            error_type=type(exc).__name__,
+        )
+        return _json_resp({"ok": False, "error": "脚本诊断失败，请查看 logs/error.log"}, status_code=500)
+
+
+@fastapi_app.get("/api/diagnosis/video")
+async def api_list_video_diagnosis(
+    request: Request,
+    limit: int = Query(default=50),
+    scope: str = Query(default="mine"),
+    task_id: str | None = Query(default=None),
+):
+    """查询视频诊断历史（管理员传 scope=all 可查全员记录）。"""
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    query_uid = None if (user["role"] == "admin" and scope == "all") else user["username"]
+    records = await asyncio.to_thread(list_video_diagnosis, limit, task_id, query_uid)
+    return _json_resp({"ok": True, "records": records, "scope": "all" if query_uid is None else "mine"})
+
+
+@fastapi_app.post("/api/diagnosis/video")
+async def api_diagnose_video(request: Request):
+    """视频诊断专属接口：支持 multipart/form-data（完整视频双轨取证）与 application/json（抽帧轻量模式）。"""
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
+    content_type = (request.headers.get("content-type") or "").lower()
+    max_video_bytes = 200 * 1024 * 1024
+
+    form = None
+    try:
+        if "application/json" in content_type:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON 请求体必须是对象")
+            task_id = _extract_task_id(request, str(body.get("task_id") or ""))
+            frames = body.get("frames") if isinstance(body.get("frames"), list) else []
+            raw_extra = body.get("extra_rules")
+            extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+            res = await diagnose_video_async(
+                title=str(body.get("title") or ""),
+                filename=str(body.get("filename") or ""),
+                duration_sec=float(body.get("duration") or 60.0),
+                script_text=str(body.get("script_text") or ""),
+                frames=frames,
+                extra_rules=extra_rules,
+                task_id=task_id,
+                user_id=user["username"],
+            )
+            return _json_resp(res, status_code=200)
+
+        if "multipart/form-data" not in content_type:
+            raise ValueError("请求格式必须为 multipart/form-data 或 application/json")
+
+        form = await request.form()
+        fields: dict[str, str] = {}
+        video_file: dict | None = None
+        for key, val in form.multi_items():
+            if isinstance(val, StarletteUploadFile):
+                if val.filename and key in ("video_file", "file"):
+                    data = await val.read()
+                    if len(data) > max_video_bytes:
+                        raise ValueError("上传的视频文件超过 200MB 限制")
+                    video_file = {"filename": val.filename, "content": data}
+            else:
+                fields[key] = str(val)
+
+        if not video_file:
+            raise ValueError("缺少上传视频字段：video_file")
+        task_id = _extract_task_id(request, fields.get("task_id", ""))
+        extra_rules_raw = (fields.get("extra_rules") or "").strip()
+        extra_rules = []
+        if extra_rules_raw:
+            try:
+                parsed_er = json.loads(extra_rules_raw)
+                if isinstance(parsed_er, list):
+                    extra_rules = [str(x).strip() for x in parsed_er if str(x).strip()]
+            except json.JSONDecodeError:
+                extra_rules = [line.strip() for line in extra_rules_raw.splitlines() if line.strip()]
+
+        res = await diagnose_video_async(
+            title=fields.get("title", ""),
+            filename=video_file["filename"],
+            duration_sec=float(fields.get("duration") or 60.0),
+            script_text=fields.get("script_text", ""),
+            video_bytes=video_file["content"],
+            extra_rules=extra_rules,
+            task_id=task_id,
+            user_id=user["username"],
+        )
+        return _json_resp(res, status_code=200)
+    except (ValueError, json.JSONDecodeError) as exc:
+        logger.warning("视频诊断参数校验失败 (%dms): %s", int((time.perf_counter() - started) * 1000), exc)
+        track_event(
+            "video_diagnose",
+            status="invalid",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["username"],
+            error_type=type(exc).__name__,
+        )
+        return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("视频诊断执行异常")
+        track_event(
+            "video_diagnose",
+            status="error",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["username"],
+            error_type=type(exc).__name__,
+        )
+        return _json_resp({"ok": False, "error": f"视频诊断失败：{exc}"}, status_code=500)
+    finally:
+        if form is not None:
+            await form.close()
+
+
+@fastapi_app.post("/api/diagnosis/shooting-sheet")
+async def api_generate_shooting_sheet(request: Request):
+    """基于定稿脚本与规则文档，由 LLM 生成拍摄执行清单。"""
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("JSON 请求体必须是对象")
+        task_id = _extract_task_id(request, str(body.get("task_id") or ""))
+        raw_extra = body.get("extra_rules")
+        extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+        res = await generate_shooting_sheet_async(
+            script_text=str(body.get("script_text") or body.get("text") or ""),
+            extra_rules=extra_rules,
+            task_id=task_id,
+            user_id=user["username"],
+        )
+        return _json_resp(res, status_code=200)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logger.exception("生成拍摄执行清单失败")
+        track_event(
+            "shooting_sheet_generate",
+            status="error",
+            task_id=task_id,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            user_id=user["username"],
+            error_type=type(exc).__name__,
+        )
+        return _json_resp({"ok": False, "error": f"生成拍摄执行清单失败：{exc}"}, status_code=500)
+
+
 # 静态前端页面挂载在最后，确保所有 /api/* 路由优先匹配
 if config.FRONTEND_DIR.exists():
     fastapi_app.mount("/", StaticFiles(directory=str(config.FRONTEND_DIR), html=True), name="frontend")
@@ -772,13 +992,17 @@ def run() -> None:
         config.UVICORN_WORKERS,
         config.UVICORN_LIMIT_CONCURRENCY,
     )
-    logger.info("接口列表: GET,POST /api/auth | GET /api/bootstrap | POST,DELETE /api/rules | GET,POST,PUT,DELETE /api/scripts")
+    logger.info(
+        "接口列表: GET,POST /api/auth | GET /api/bootstrap | POST,DELETE /api/rules | "
+        "GET,POST,PUT,DELETE /api/scripts | GET,POST /api/diagnosis/script | GET,POST /api/diagnosis/video"
+    )
     logger.info("数据库存储: %s", get_store_summary())
+    active_log_dir = config.get_active_log_dir()
     logger.info(
         "日志文件: %s (错误日志: %s | 数据埋点: %s)",
-        config.LOG_DIR / "app.log",
-        config.LOG_DIR / "error.log",
-        config.LOG_DIR / "events.jsonl",
+        active_log_dir / "app.log",
+        active_log_dir / "error.log",
+        active_log_dir / "events.jsonl",
     )
     logger.info("按 Ctrl+C 停止服务")
 
