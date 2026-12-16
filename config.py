@@ -115,7 +115,6 @@ def get_active_log_dir() -> Path:
     return LOG_DIR
 
 
-LINGHU_PYTHON = os.getenv("LINGHU_PYTHON", "")
 LLM_MAX_CONCURRENCY = _env_int("LLM_MAX_CONCURRENCY", 30, min_val=1)
 DOC_PARSE_CONCURRENCY = _env_int("DOC_PARSE_CONCURRENCY", 4, min_val=1)
 PDF_FAST_CONCURRENCY = _env_int("PDF_FAST_CONCURRENCY", 4, min_val=1)
@@ -216,15 +215,8 @@ def get_model_chain(task_type: str = "text") -> list[dict[str, str]]:
     return [c for c in candidates if c["base_url"] and c["api_key"] and c["model"]]
 
 
-# 默认纯文本首选模型（兼容旧引用：优先 DeepSeek，其次千问）
-_default_text_chain = get_model_chain("text")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL") or (_default_text_chain[0]["base_url"] if _default_text_chain else "")
-LLM_API_KEY = os.getenv("LLM_API_KEY") or (_default_text_chain[0]["api_key"] if _default_text_chain else "")
-LLM_MODEL = os.getenv("LLM_MODEL") or (_default_text_chain[0]["model"] if _default_text_chain else "")
-
-# 4. 视频处理与链接解析配置
+# 4. 视频处理配置
 VIDEO_ASR_ENABLED = _env_bool("VIDEO_ASR_ENABLED", True)
-VIDEO_WHOLE_FIRST = _env_bool("VIDEO_WHOLE_FIRST", True)
 VIDEO_REVIEW_WINDOW_SECONDS = _env_int("VIDEO_REVIEW_WINDOW_SECONDS", 10, min_val=3, max_val=24)
 VIDEO_REVIEW_FPS = _env_float("VIDEO_REVIEW_FPS", 1.0, min_val=0.5, max_val=4.0)
 VIDEO_ENCODE_CONCURRENCY = _env_int("VIDEO_ENCODE_CONCURRENCY", 4, min_val=1)
@@ -234,8 +226,6 @@ VIDEO_MAX_DURATION_SECONDS = _env_int("VIDEO_MAX_DURATION_SECONDS", 3600, min_va
 VIDEO_CACHE_DIR = DATA_DIR / "video_cache"
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", "")
 FFPROBE_PATH = os.getenv("FFPROBE_PATH", "")
-VIDEO_LINK_XIAOAPIS_KEY = os.getenv("VIDEO_LINK_XIAOAPIS_KEY", "")
-VIDEO_LINK_XIAOAPIS_PLATFORMS = os.getenv("VIDEO_LINK_XIAOAPIS_PLATFORMS", "all")
 
 # 5. 数据存储与 MySQL 配置
 LINGHU_STORE = os.getenv("LINGHU_STORE", "sqlite")

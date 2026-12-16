@@ -12,7 +12,9 @@ import urllib.request
 import config
 from app.doc_parser import MAX_DOC_CHARS, extract_document_text
 from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
+from app.reference_compiler import compile_reference_async
 from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
+from app.script_quality_guard import review_and_repair_script_async
 from app.storage import (
     list_rule_documents,
     normalize_task_id,
@@ -151,6 +153,35 @@ def _merge_reference(reference_text: str, file_text: str, filename: str) -> tupl
     return merged, truncated
 
 
+def _prepare_llm_request(
+    provider_cfg: dict[str, str],
+    user_prompt: str,
+) -> tuple[str, dict, bool]:
+    """统一构造脚本生成请求的 base_url、OpenAI kwargs 与联网参数标记。"""
+    base_url = provider_cfg["base_url"].rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        base_url = base_url[: -len("/chat/completions")]
+    search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
+    kwargs: dict = {
+        "model": provider_cfg["model"],
+        "messages": [
+            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": 0.7,
+    }
+    if search_tools:
+        kwargs["tools"] = search_tools
+    if search_extra:
+        kwargs["extra_body"] = dict(search_extra)
+    return base_url, kwargs, bool(search_tools or search_extra)
+
+
+def _is_unsupported_search_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(k in msg for k in ("tool", "search", "extra", "unsupported"))
+
+
 def _call_llm_script(
     provider_cfg: dict[str, str],
     target_question: str,
@@ -174,41 +205,24 @@ def _call_llm_script(
         rule_docs=rule_docs,
         script_type=script_type,
     )
+    base_url, kwargs, has_search = _prepare_llm_request(provider_cfg, user_prompt)
 
     try:
         from openai import OpenAI
     except ImportError:
         OpenAI = None
 
-    search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
-
     if OpenAI is not None:
-        base_url = provider_cfg["base_url"].rstrip("/")
-        if base_url.endswith("/chat/completions"):
-            base_url = base_url[: -len("/chat/completions")]
         client = OpenAI(
             api_key=provider_cfg["api_key"],
             base_url=base_url,
             timeout=60.0,
             max_retries=2,
         )
-        kwargs: dict = {
-            "model": provider_cfg["model"],
-            "messages": [
-                {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.7,
-        }
-        if search_tools:
-            kwargs["tools"] = search_tools
-        if search_extra:
-            kwargs["extra_body"] = dict(search_extra)
         try:
             completion = client.chat.completions.create(**kwargs)
         except Exception as exc:
-            msg = str(exc).lower()
-            if (search_tools or search_extra) and any(k in msg for k in ("tool", "search", "extra", "unsupported")):
+            if has_search and _is_unsupported_search_error(exc):
                 logger.warning("模型 %s 暂不支持联网参数，自动回退关闭联网重试: %s", provider_cfg.get("model"), exc)
                 kwargs.pop("tools", None)
                 kwargs.pop("extra_body", None)
@@ -218,22 +232,11 @@ def _call_llm_script(
         return completion.choices[0].message.content or ""
 
     # 兜底：若未安装 openai SDK，退回标准库 urllib
-    base_url = provider_cfg["base_url"].rstrip("/")
-    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
-    payload = {
-        "model": provider_cfg["model"],
-        "messages": [
-            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.7,
-    }
-    if search_tools:
-        payload["tools"] = search_tools
-    if search_extra:
-        payload.update(search_extra)
+    payload = {k: v for k, v in kwargs.items() if k != "extra_body"}
+    if "extra_body" in kwargs:
+        payload.update(kwargs["extra_body"])
     req = urllib.request.Request(
-        endpoint,
+        f"{base_url}/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
@@ -277,22 +280,7 @@ async def _call_llm_script_async(
         AsyncOpenAI = None
 
     if AsyncOpenAI is not None:
-        base_url = provider_cfg["base_url"].rstrip("/")
-        if base_url.endswith("/chat/completions"):
-            base_url = base_url[: -len("/chat/completions")]
-        search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
-        kwargs: dict = {
-            "model": provider_cfg["model"],
-            "messages": [
-                {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.7,
-        }
-        if search_tools:
-            kwargs["tools"] = search_tools
-        if search_extra:
-            kwargs["extra_body"] = dict(search_extra)
+        base_url, kwargs, has_search = _prepare_llm_request(provider_cfg, user_prompt)
         async with AsyncOpenAI(
             api_key=provider_cfg["api_key"],
             base_url=base_url,
@@ -302,8 +290,7 @@ async def _call_llm_script_async(
             try:
                 completion = await client.chat.completions.create(**kwargs)
             except Exception as exc:
-                msg = str(exc).lower()
-                if (search_tools or search_extra) and any(k in msg for k in ("tool", "search", "extra", "unsupported")):
+                if has_search and _is_unsupported_search_error(exc):
                     logger.warning("模型 %s 暂不支持联网参数，自动回退关闭联网重试: %s", provider_cfg.get("model"), exc)
                     kwargs.pop("tools", None)
                     kwargs.pop("extra_body", None)
@@ -325,6 +312,9 @@ async def _call_llm_script_async(
         rule_docs=rule_docs,
         script_type=script_type,
     )
+
+
+_ORIG_CALL_LLM_ASYNC = _call_llm_script_async
 
 
 def _build_mock_script(
@@ -352,16 +342,6 @@ def _build_mock_script(
         f"{body_ref}\n\n"
         f"所以大家在选的时候，直接对照自己的预算和使用习惯来挑，基本就不会踩坑。"
     )
-
-
-def generate_scripts(
-    fields: dict[str, str],
-    files: dict[str, dict],
-    task_id: str | None = None,
-    user_id: str | None = None,
-) -> dict:
-    """同步兼容入口：直接委托异步并发实现，避免同步/异步两套重复逻辑。"""
-    return asyncio.run(generate_scripts_async(fields, files, task_id=task_id, user_id=user_id))
 
 
 async def generate_scripts_async(
@@ -426,10 +406,22 @@ async def generate_scripts_async(
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
 
     model_chain = config.get_model_chain("text")
+    use_live_pipeline = bool(model_chain) and (_call_llm_script_async is _ORIG_CALL_LLM_ASYNC)
+
+    # 1. 长参考资料事实提纯与合规脱敏（带 SHA-256 磁盘缓存，同资料秒级复用）
+    ref_compile_warnings: list[str] = []
+    ref_category = ""
+    effective_reference = merged_reference
+    if use_live_pipeline:
+        compiled_ref = await compile_reference_async(merged_reference)
+        effective_reference = compiled_ref.get("prompt_text") or merged_reference
+        ref_compile_warnings = list(compiled_ref.get("warnings") or [])
+        if isinstance(compiled_ref.get("data"), dict):
+            ref_category = str(compiled_ref["data"].get("category") or "")
 
     logger.info(
         "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s "
-        "count=%d rule_docs=%d extra_rules=%d ref_chars=%d model_chain=%s",
+        "count=%d rule_docs=%d extra_rules=%d ref_chars=%d effective_ref_chars=%d model_chain=%s",
         tid,
         target_question[:40] if target_question else "-",
         duration,
@@ -438,6 +430,7 @@ async def generate_scripts_async(
         len(rule_docs),
         len(rules_list),
         len(merged_reference),
+        len(effective_reference),
         [f"{m['provider']}:{m['model']}" for m in model_chain] or ["mock"],
     )
 
@@ -456,7 +449,7 @@ async def generate_scripts_async(
                     text = await _call_llm_script_async(
                         provider_cfg=provider_cfg,
                         target_question=target_question,
-                        merged_reference=merged_reference,
+                        merged_reference=effective_reference,
                         requirements=requirements,
                         duration=duration,
                         rules_list=rules_list,
@@ -525,6 +518,9 @@ async def generate_scripts_async(
                 )
 
         if item_mode != "llm":
+            # 生产环境配置了真实模型但全部调用失败时，禁止静默降级为拼接原文的模拟稿
+            if model_chain and not config.is_test_runtime():
+                raise RuntimeError("所有脚本生成模型调用失败，请稍后重试或检查模型网关日志")
             text = _build_mock_script(
                 target_question=target_question,
                 merged_reference=merged_reference,
@@ -535,6 +531,25 @@ async def generate_scripts_async(
             )
 
         text = normalize_script_output(text)
+
+        # 2. 入库前质检与最多 1 轮定向修复（仅真实模型输出执行，内部审核不写诊断历史、不透出内部字段）
+        if item_mode == "llm" and use_live_pipeline:
+            guard_res = await review_and_repair_script_async(
+                text,
+                reference_prompt=effective_reference,
+                duration=duration,
+                category=ref_category,
+                base_warnings=ref_compile_warnings,
+                enable_semantic_audit=True,
+            )
+            text = normalize_script_output(guard_res["text"])
+            logger.info(
+                "第 %d/%d 版内部质检完成: status=%s warnings=%d",
+                i + 1,
+                count,
+                guard_res.get("quality_status"),
+                len(guard_res.get("warnings") or []),
+            )
 
         return {
             "target": target_question,

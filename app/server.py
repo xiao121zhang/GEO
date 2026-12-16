@@ -1,14 +1,17 @@
-"""FastAPI + Uvicorn 异步并发 Web 服务：
-对外保持 4 个精简 /api 资源入口，同时托管 geo-app 前端静态页面：
+"""FastAPI + Uvicorn 异步并发 Web 服务，对外提供认证、规则、脚本生成与诊断接口，并托管 geo-app 前端静态页面：
 1. GET/POST /api/auth — 校验当前登录态 / 统一认证动作（action: login | register | logout）
-2. GET  /api/bootstrap — 健康状态 + 前端配置 + 当前已上传规则文件列表
-3. POST/DELETE /api/rules — 上传规则文件 / 按 name 删除或清空全部规则文件
-4. GET/POST/PUT/DELETE /api/scripts — 历史查询 / 异步并发生成脚本或导出 Word(action) / 覆盖保存 / 删除
+2. GET  /api/bootstrap — 健康状态 + 当前用户 + 当前已上传规则文件列表
+3. POST/DELETE /api/rules — 上传并编译规则文件 / 按 name 删除或清空全部规则文件
+4. GET/POST/PUT/DELETE /api/scripts — 历史查询 / 预解析参考资料、异步并发生成脚本或导出 Word / 覆盖保存 / 删除
+5. GET/POST /api/diagnosis/script — 脚本诊断历史查询 / 结构化脚本诊断
+6. GET/POST /api/diagnosis/video — 视频诊断历史查询 / 完整双轨或抽帧视频诊断
+7. POST /api/diagnosis/shooting-sheet — 基于定稿脚本与规则生成拍摄执行清单
 """
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import logging
 import math
@@ -34,10 +37,10 @@ from app.auth import (
     verify_password,
 )
 from app.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
+from app.rule_compiler import compile_rules_async, summarize_compiled_rules
 from app.doc_parser import extract_document_text, parse_rules_from_document
 from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
-from app.services import get_health_status
 from app.storage import (
     clear_custom_rules,
     create_user,
@@ -61,6 +64,27 @@ MAX_VIDEO_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB 分块读取上限
 
 logger = logging.getLogger(__name__)
+
+
+def _get_health_status() -> dict:
+    return {
+        "status": "ok",
+        "service": "geo-video-analysis",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _read_json_object(request: Request) -> dict:
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise ValueError("JSON 请求体必须是对象")
+    return body
+
+
+def _parse_extra_rules(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if str(x).strip()]
 
 
 def _resolve_history_scope(user: dict, scope: str, *, default: str = "mine") -> tuple[str | None, str]:
@@ -218,9 +242,7 @@ async def api_auth_action(request: Request):
     """统一认证入口：通过 JSON 字段 action 分发 login / register / logout。"""
     started = time.perf_counter()
     try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("JSON 请求体必须是对象")
+        body = await _read_json_object(request)
         action = str(body.get("action") or "login").strip().lower()
     except (ValueError, json.JSONDecodeError) as exc:
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
@@ -303,7 +325,7 @@ async def api_bootstrap(request: Request):
         return _unauthorized_resp()
     started = time.perf_counter()
     task_id = _extract_task_id(request)
-    health = get_health_status()
+    health = _get_health_status()
     files = await asyncio.to_thread(list_rule_files, task_id, "rule", user["username"])
     track_event(
         "page_bootstrap",
@@ -356,6 +378,11 @@ async def api_upload_rules(request: Request):
 
         async with get_doc_semaphore():
             parsed = await asyncio.to_thread(parse_rules_from_document, upload.filename, content)
+        compiled = await compile_rules_async(
+            parsed["markdown_text"],
+            filename=parsed["filename"],
+            source_truncated=bool(parsed["truncated"]),
+        )
         res = await asyncio.to_thread(
             save_rule_document,
             parsed["filename"],
@@ -363,6 +390,7 @@ async def api_upload_rules(request: Request):
             task_id,
             "rule",
             user["username"],
+            compiled,
         )
     except ValueError as exc:
         logger.warning("上传规则文件校验失败 (task=%s): %s", task_id, exc)
@@ -393,12 +421,14 @@ async def api_upload_rules(request: Request):
             await form.close()
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+    compiled_summary = summarize_compiled_rules(compiled)
     logger.info(
-        "已从文件解析并保存规则文档: task=%s file=%s parsed=%d md_chars=%d",
+        "已从文件解析并保存规则文档: task=%s file=%s md_chars=%d compile_status=%s compiled_rules=%d",
         task_id,
         parsed["filename"],
-        len(parsed["rules"]),
         len(parsed["markdown_text"]),
+        compiled_summary["status"],
+        compiled_summary["total"],
     )
     track_event(
         "rule_upload",
@@ -407,8 +437,9 @@ async def api_upload_rules(request: Request):
         duration_ms=elapsed_ms,
         file_ext=file_ext,
         file_bytes=file_bytes,
-        parsed_rules=len(parsed["rules"]),
         md_chars=len(parsed["markdown_text"]),
+        compile_status=compiled_summary["status"],
+        compiled_rules=compiled_summary["total"],
         truncated=bool(parsed["truncated"]),
     )
     return _json_resp(
@@ -416,7 +447,8 @@ async def api_upload_rules(request: Request):
             "ok": True,
             "task_id": task_id,
             "filename": parsed["filename"],
-            "truncated": parsed["truncated"],
+            "compile_status": compiled_summary["status"],
+            "compile_error": compiled_summary["error"],
             "files": res["files"],
         }
     )
@@ -485,9 +517,7 @@ async def _handle_json_script_action(request: Request, user: dict) -> Response:
     task_id = _extract_task_id(request)
     text_chars = 0
     try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("JSON 请求体必须是对象")
+        body = await _read_json_object(request)
         action = str(body.get("action") or "").strip().lower()
         task_id = _extract_task_id(request, str(body.get("task_id") or ""))
         if action != "export_docx":
@@ -720,9 +750,7 @@ async def api_update_script(request: Request):
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("JSON 请求体必须是对象")
+        body = await _read_json_object(request)
         raw_id = body.get("id")
         try:
             script_id = int(raw_id)
@@ -822,12 +850,9 @@ async def api_diagnose_script(request: Request):
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("JSON 请求体必须是对象")
+        body = await _read_json_object(request)
         task_id = _extract_task_id(request, str(body.get("task_id") or ""))
-        raw_extra = body.get("extra_rules")
-        extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+        extra_rules = _parse_extra_rules(body.get("extra_rules"))
         res = await diagnose_script_async(
             script_text=str(body.get("text") or ""),
             extra_rules=extra_rules,
@@ -889,13 +914,10 @@ async def api_diagnose_video(request: Request):
     form = None
     try:
         if "application/json" in content_type:
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise ValueError("JSON 请求体必须是对象")
+            body = await _read_json_object(request)
             task_id = _extract_task_id(request, str(body.get("task_id") or ""))
             frames = body.get("frames") if isinstance(body.get("frames"), list) else []
-            raw_extra = body.get("extra_rules")
-            extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+            extra_rules = _parse_extra_rules(body.get("extra_rules"))
             duration_sec = _parse_video_duration(body.get("duration"), 60.0)
             res = await diagnose_video_async(
                 title=str(body.get("title") or ""),
@@ -994,12 +1016,9 @@ async def api_generate_shooting_sheet(request: Request):
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     try:
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise ValueError("JSON 请求体必须是对象")
+        body = await _read_json_object(request)
         task_id = _extract_task_id(request, str(body.get("task_id") or ""))
-        raw_extra = body.get("extra_rules")
-        extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+        extra_rules = _parse_extra_rules(body.get("extra_rules"))
         res = await generate_shooting_sheet_async(
             script_text=str(body.get("script_text") or body.get("text") or ""),
             extra_rules=extra_rules,

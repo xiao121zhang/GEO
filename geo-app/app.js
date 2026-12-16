@@ -2200,6 +2200,47 @@ function onDiagDraftInput(val) {
   }
 }
 
+function renderCompiledRulePreviewHtml(f) {
+  const c = f && f.compiled;
+  if (!c) return '';
+  if (c.status === 'failed') {
+    return `<div class="muted small" style="margin-top:6px;color:#b45309;background:#fffbeb;padding:6px 10px;border-radius:6px;border:1px solid #fde68a">⚠️ ${esc(
+      c.error || '结构化规则提取失败，已自动回退使用原始规则文档'
+    )}</div>`;
+  }
+  if (c.status === 'skipped') {
+    return `<div class="muted small" style="margin-top:4px">规则较短，直接使用原文执行</div>`;
+  }
+  if ((c.status !== 'ok' && c.status !== 'partial') || !Array.isArray(c.rules) || !c.rules.length) {
+    return `<div class="muted small" style="margin-top:4px">旧版上传文档（重新上传可自动提取结构化规则清单）</div>`;
+  }
+  const partialWarn =
+    c.status === 'partial'
+      ? `<div class="muted small" style="margin-top:6px;color:#b45309;background:#fffbeb;padding:6px 10px;border-radius:6px;border:1px solid #fde68a">⚠️ ${esc(
+          c.error || '文档超长已截断，仅提取了前半部分规则，后半部分可能未覆盖'
+        )}</div>`
+      : '';
+  const stageMap = { both: '脚本+视频', script: '仅脚本', video: '仅视频' };
+  const levelMap = { veto: '一票否决', core: '核心', bonus: '建议' };
+  const rowsHtml = c.rules
+    .map(r => {
+      const badgeCls = r.level === 'veto' ? 'orange' : r.level === 'bonus' ? '' : 'green';
+      return `<div style="padding:7px 0;border-top:1px solid #eef2f7">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <span class="tag">${esc(r.id || '')}</span>
+          <span class="tag ${badgeCls}">${esc(levelMap[r.level] || '核心')}</span>
+          <span class="tag">${esc(stageMap[r.stage] || '通用')}</span>
+          <b>${esc(r.name || '')}</b>
+        </div>
+        <div class="small" style="margin-top:4px;color:#334155">${esc(r.requirement || '')}</div>
+        ${r.pass_criteria ? `<div class="muted small" style="margin-top:2px">判定：${esc(r.pass_criteria)}</div>` : ''}
+        ${r.source_text ? `<div class="muted small" style="margin-top:2px;font-style:italic">原文依据：「${esc(r.source_text)}」</div>` : ''}
+      </div>`;
+    })
+    .join('');
+  return `${partialWarn}<details style="margin-top:6px"><summary class="small" style="color:#2463df">已提取 ${c.total} 条诊断规则（点击展开核对原文依据）</summary><div style="max-height:240px;overflow:auto;margin-top:6px;padding:0 6px">${rowsHtml}</div></details>`;
+}
+
 function showActiveRulesModal() {
   const files = getActiveRuleFiles();
   const manuals = Array.isArray(scriptDraft.manualRules) ? scriptDraft.manualRules : [];
@@ -2208,7 +2249,7 @@ function showActiveRulesModal() {
     rows.push(
       `<div class="ruleLine"><div class="row" style="gap:8px;flex-wrap:wrap"><span class="tag uploadTag">上传</span><b>${esc(
         f.filename
-      )}</b><span class="muted small">规则文档</span></div><p>已解析入库，将在脚本生成、拍摄核对及两次诊断中自动对照执行。</p></div>`
+      )}</b><span class="muted small">规则文档</span></div>${renderCompiledRulePreviewHtml(f)}</div>`
     );
   });
   manuals.forEach((r, i) => {
@@ -2233,11 +2274,11 @@ function openDiagRulesModal() {
     ? files
         .map(
           f =>
-            `<div class="ruleLine row between" style="gap:8px"><div class="row" style="gap:8px;min-width:0"><span class="tag uploadTag">上传</span><b style="overflow-wrap:anywhere">${esc(
+            `<div class="ruleLine"><div class="row between" style="gap:8px"><div class="row" style="gap:8px;min-width:0"><span class="tag uploadTag">上传</span><b style="overflow-wrap:anywhere">${esc(
               f.filename
             )}</b></div><button type="button" class="link" style="color:#c93d3d;flex:none" onclick="removeDiagRuleFile('${esc(
               f.filename
-            ).replace(/'/g, '&#39;')}')">移除</button></div>`
+            ).replace(/'/g, '&#39;')}')">移除</button></div>${renderCompiledRulePreviewHtml(f)}</div>`
         )
         .join('')
     : '<p class="muted small" style="margin:6px 0">暂未上传自定义规则文档（将使用内置 GEO 核心维度）</p>';
@@ -2279,7 +2320,7 @@ function openDiagRulesModal() {
 async function uploadDiagRuleFile(file) {
   if (!file) return;
   const tip = $('diagRuleUploadTip');
-  if (tip) tip.textContent = `正在上传并解析 ${file.name}…`;
+  if (tip) tip.textContent = `正在解析文档并提取核心规则：${file.name}…`;
   const formData = new FormData();
   formData.append('rules_file', file);
   try {
@@ -2294,7 +2335,11 @@ async function uploadDiagRuleFile(file) {
     }
     render();
     openDiagRulesModal();
-    toast(`已上传并加载规则文件：${file.name}`);
+    if (data.compile_status === 'failed') {
+      toast(data.compile_error || `已加载规则文件（提取失败，已回退原文）：${file.name}`);
+    } else {
+      toast(`已上传并提取结构化规则：${file.name}`);
+    }
   } catch (err) {
     if (tip) tip.textContent = '点击选择或直接拖拽规则文件到此处';
     toast(err.message || '规则文件解析失败，请检查文件格式');
@@ -2478,6 +2523,24 @@ async function runScriptDiagnosis() {
   }
 }
 
+function extractScriptTitle(scriptText, linkedScript) {
+  const raw = String(scriptText || '');
+  const titleMatch = raw.match(/^\s*标题\s*[：:]\s*(.+)$/m);
+  if (titleMatch && titleMatch[1].trim()) {
+    return titleMatch[1].trim().slice(0, 60);
+  }
+  if (linkedScript && String(linkedScript.target || '').trim()) {
+    return String(linkedScript.target).trim().slice(0, 60);
+  }
+  const firstLine = raw
+    .split('\n')
+    .map(s => s.trim())
+    .find(s => s && !/^(?:发布文案与话题|脚本正文)[：:]?$/.test(s) && !s.startsWith('#'));
+  if (!firstLine) return '';
+  const sent = firstLine.match(/^[^？?。！!]{4,60}[？?。！!]/);
+  return (sent ? sent[0] : firstLine).trim().slice(0, 60);
+}
+
 async function approveDiagScript() {
   if (!diagState.scriptText.trim()) return;
   diagState.scriptApproved = true;
@@ -2494,20 +2557,13 @@ async function approveDiagScript() {
       // 同步失败不阻塞进入视频诊断
     }
   }
-  if (!diagState.videoTitle) {
-    const titleMatch = diagState.scriptText.match(/^\s*标题\s*[：:]\s*(.+)$/m);
-    if (titleMatch && titleMatch[1].trim()) {
-      diagState.videoTitle = titleMatch[1].trim().slice(0, 60);
-    } else {
-      const firstLine = diagState.scriptText
-        .split('\n')
-        .map(s => s.trim())
-        .find(s => s && !/^发布文案与话题[：:]?$/.test(s) && !s.startsWith('#'));
-      if (firstLine) diagState.videoTitle = firstLine.slice(0, 60);
-    }
+  // 编导确认进入视频诊断时，自动同步当前脚本标题至拟发布标题
+  const syncedTitle = extractScriptTitle(diagState.scriptText, linked);
+  if (syncedTitle) {
+    diagState.videoTitle = syncedTitle;
   }
   go(6);
-  toast('编导已确认脚本定稿，可上传成片进行视频诊断');
+  toast('编导已确认脚本定稿，已同步脚本标题至视频诊断');
 }
 
 function unlockDiagScript() {
@@ -2848,9 +2904,9 @@ function renderVideoDiagnosisPage() {
     diagState.videoName
   )}">${esc(diagState.videoName)}</span><span id="videoTimeText">${
     diagState.videoSeconds ? fmtVideoStamp(diagState.videoSeconds) : '读取中…'
-  }</span></div><label for="filmTitleInput">拟发布标题</label><input id="filmTitleInput" value="${esc(
+  }</span></div><label for="filmTitleInput">拟发布标题 <span class="muted small" style="font-weight:400">（选填，留空则仅诊断成片画面与口播）</span></label><input id="filmTitleInput" value="${esc(
     diagState.videoTitle
-  )}" placeholder="请输入视频拟发布标题" oninput="onVideoTitleInput(this.value)" ${
+  )}" placeholder="选填：输入拟发布标题，留空将自动跳过标题类检查" oninput="onVideoTitleInput(this.value)" ${
     diagState.videoApproved ? 'readonly' : ''
   }>${
     !diagState.videoApproved
@@ -2937,17 +2993,20 @@ function pickDiagnosisVideo(file) {
   diagState.videoSeconds = 0;
   diagState.videoApproved = false;
   diagState.videoReview = null;
-  diagState.videoTitle = '';
-  const scriptTitleMatch = String(diagState.scriptText || '').match(/^\s*标题\s*[：:]\s*(.+)$/m);
-  if (scriptTitleMatch && scriptTitleMatch[1].trim()) {
-    diagState.videoTitle = scriptTitleMatch[1].trim();
-  } else {
-    const stem = file.name.replace(/\.[^.]+$/, '').trim();
-    const isHashOrCam =
-      /^[0-9a-f_-]{12,}$/i.test(stem) ||
-      /^(IMG|VID|MOV|CLIP|VIDEO|WX_CAMERA|EXPORT|OUTPUT|FINAL|SCREEN)[_\-\s0-9]*$/i.test(stem);
-    if (stem && !isHashOrCam && /[\u4e00-\u9fff]/.test(stem)) {
-      diagState.videoTitle = stem;
+  // 保留已从脚本同步或用户手填的拟发布标题；仅为空时按「脚本标题 → 有意义的中文文件名」自动补齐
+  if (!String(diagState.videoTitle || '').trim()) {
+    const linked = diagState.scriptIndex >= 0 ? state.scripts[diagState.scriptIndex] : null;
+    const syncedTitle = extractScriptTitle(diagState.scriptText, linked);
+    if (syncedTitle) {
+      diagState.videoTitle = syncedTitle;
+    } else {
+      const stem = file.name.replace(/\.[^.]+$/, '').trim();
+      const isHashOrCam =
+        /^[0-9a-f_-]{12,}$/i.test(stem) ||
+        /^(IMG|VID|MOV|CLIP|VIDEO|WX_CAMERA|EXPORT|OUTPUT|FINAL|SCREEN)[_\-\s0-9]*$/i.test(stem);
+      if (stem && !isHashOrCam && /[\u4e00-\u9fff]/.test(stem)) {
+        diagState.videoTitle = stem;
+      }
     }
   }
   render();
@@ -3032,10 +3091,6 @@ async function captureVideoKeyframes(videoEl, count = 5) {
 async function runVideoDiagnosis() {
   if (diagState.videoBusy) return;
   const title = (diagState.videoTitle || '').trim();
-  if (!title) {
-    toast('请先填写拟发布标题');
-    return;
-  }
   diagState.videoBusy = true;
   if ($('videoReviewPanel')) $('videoReviewPanel').innerHTML = renderVideoReviewPanel();
   document.querySelectorAll('#bottom button').forEach(btn => {

@@ -91,16 +91,60 @@ def _connect():
             conn.close()
 
 
-def _parse_json_list(val) -> list:
-    if val is None:
-        return []
-    if isinstance(val, list):
-        return val
-    try:
-        parsed = json.loads(val)
-        return parsed if isinstance(parsed, list) else []
-    except (TypeError, json.JSONDecodeError):
-        return []
+def _sql(query: str) -> str:
+    """将统一 `?` 占位符 SQL 按当前存储引擎转换为 MySQL `%s` 或保留 SQLite `?`。"""
+    return query.replace("?", "%s") if _use_mysql() else query
+
+
+def _fetch_one(sql: str, params: tuple = ()) -> dict | None:
+    q = _sql(sql)
+    with _connect() as conn:
+        if _use_mysql():
+            with conn.cursor() as cur:
+                cur.execute(q, params)
+                return cur.fetchone()
+        row = conn.execute(q, params).fetchone()
+        return dict(row) if row else None
+
+
+def _fetch_all(sql: str, params: tuple = ()) -> list[dict]:
+    q = _sql(sql)
+    with _connect() as conn:
+        if _use_mysql():
+            with conn.cursor() as cur:
+                cur.execute(q, params)
+                return list(cur.fetchall())
+        return [dict(r) for r in conn.execute(q, params).fetchall()]
+
+
+def _execute(sql: str, params: tuple = ()) -> tuple[int, int]:
+    q = _sql(sql)
+    with _connect() as conn:
+        if _use_mysql():
+            with conn.cursor() as cur:
+                cur.execute(q, params)
+                return int(cur.rowcount), int(cur.lastrowid or 0)
+        cur = conn.execute(q, params)
+        return int(cur.rowcount), int(cur.lastrowid or 0)
+
+
+def _build_scope_where(
+    user_id: str | None,
+    task_id: str | None,
+    *,
+    normalize_task: bool = True,
+) -> tuple[str, list]:
+    clauses: list[str] = []
+    params: list = []
+    if user_id is not None:
+        clauses.append("user_id = ?")
+        params.append(normalize_user_id(user_id))
+    clean_tid = (task_id or "").strip()
+    if clean_tid:
+        clauses.append("task_id = ?")
+        params.append(normalize_task_id(clean_tid) if normalize_task else clean_tid)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
 
 
 def _parse_json_field(val, default):
@@ -296,6 +340,7 @@ def _init_db_once() -> None:
                         doc_type VARCHAR(32) NOT NULL DEFAULT 'rule' COMMENT '文档用途：rule=规则文件 / reference=参考资料',
                         filename VARCHAR(255) NOT NULL COMMENT '上传文件名',
                         markdown_text MEDIUMTEXT NOT NULL COMMENT '解析清洗后的完整Markdown正文',
+                        structured_rules_json MEDIUMTEXT NULL COMMENT 'LLM提取的结构化规则清单JSON(version/status/rules)',
                         created_at DATETIME NOT NULL COMMENT '首次上传时间',
                         updated_at DATETIME NOT NULL COMMENT '最近更新时间',
                         PRIMARY KEY (id),
@@ -366,6 +411,12 @@ def _init_db_once() -> None:
                 )
                 _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
+                cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'structured_rules_json'")
+                if not cur.fetchone():
+                    cur.execute(
+                        "ALTER TABLE geo_rule_documents ADD COLUMN structured_rules_json MEDIUMTEXT NULL "
+                        "COMMENT 'LLM提取的结构化规则清单JSON(version/status/rules)' AFTER markdown_text"
+                    )
                 cur.execute("SHOW COLUMNS FROM geo_script_diagnosis LIKE 'summary_json'")
                 if cur.fetchone():
                     cur.execute("ALTER TABLE geo_script_diagnosis DROP COLUMN summary_json")
@@ -396,6 +447,7 @@ def _init_db_once() -> None:
                     doc_type TEXT NOT NULL DEFAULT 'rule',
                     filename TEXT NOT NULL,
                     markdown_text TEXT NOT NULL,
+                    structured_rules_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(user_id, task_id, doc_type, filename)
@@ -444,6 +496,9 @@ def _init_db_once() -> None:
                 """
             )
             _ensure_default_admin_sqlite(conn)
+            rdoc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_documents)").fetchall()}
+            if "structured_rules_json" not in rdoc_cols:
+                conn.execute("ALTER TABLE geo_rule_documents ADD COLUMN structured_rules_json TEXT")
             sdiag_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_script_diagnosis)").fetchall()}
             if "summary_json" in sdiag_cols:
                 conn.execute("ALTER TABLE geo_script_diagnosis DROP COLUMN summary_json")
@@ -473,42 +528,22 @@ def get_user_by_username(username: str) -> dict | None:
     uname = (username or "").strip()
     if not uname:
         return None
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
-                    "FROM geo_users WHERE username = %s",
-                    (uname,),
-                )
-                return _normalize_user_row(cur.fetchone())
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
-            "FROM geo_users WHERE username = ?",
-            (uname,),
-        ).fetchone()
-        return _normalize_user_row(dict(row) if row else None)
+    row = _fetch_one(
+        "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
+        "FROM geo_users WHERE username = ?",
+        (uname,),
+    )
+    return _normalize_user_row(row)
 
 
 def get_user_by_id(user_id: int) -> dict | None:
     init_db()
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
-                    "FROM geo_users WHERE id = %s",
-                    (int(user_id),),
-                )
-                return _normalize_user_row(cur.fetchone())
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
-            "FROM geo_users WHERE id = ?",
-            (int(user_id),),
-        ).fetchone()
-        return _normalize_user_row(dict(row) if row else None)
+    row = _fetch_one(
+        "SELECT id, username, password_hash, role, is_active, created_at, updated_at "
+        "FROM geo_users WHERE id = ?",
+        (int(user_id),),
+    )
+    return _normalize_user_row(row)
 
 
 def create_user(username: str, password_hash: str, role: str = "user") -> dict:
@@ -519,27 +554,13 @@ def create_user(username: str, password_hash: str, role: str = "user") -> dict:
         raise ValueError("该用户名已被注册，请更换其他用户名")
     now = _now_str()
     user_role = "admin" if role == "admin" else "user"
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
-                    VALUES (%s, %s, %s, 1, %s, %s)
-                    """,
-                    (uname, password_hash, user_role, now, now),
-                )
-                uid = int(cur.lastrowid)
-    else:
-        with _connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
-                VALUES (?, ?, ?, 1, ?, ?)
-                """,
-                (uname, password_hash, user_role, now, now),
-            )
-            uid = int(cur.lastrowid)
+    _, uid = _execute(
+        """
+        INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, 1, ?, ?)
+        """,
+        (uname, password_hash, user_role, now, now),
+    )
     return {
         "id": uid,
         "username": uname,
@@ -556,6 +577,7 @@ def save_rule_document(
     task_id: str | None = None,
     doc_type: str = "rule",
     user_id: str | None = None,
+    structured_rules: dict | None = None,
 ) -> dict:
     """按 (user_id, task_id, doc_type, filename) 保存或更新上传文档（user_id 存用户名）。"""
     init_db()
@@ -563,33 +585,30 @@ def save_rule_document(
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
     now = _now_str()
+    from app.rule_compiler import serialize_structured_rules_for_db
+
+    sr_json = serialize_structured_rules_for_db(structured_rules)
     if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO geo_rule_documents
-                        (user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    ON DUPLICATE KEY UPDATE
-                        markdown_text = VALUES(markdown_text),
-                        updated_at = VALUES(updated_at)
-                    """,
-                    (uid, tid, dtype, filename, markdown_text, now, now),
-                )
+        sql = """
+            INSERT INTO geo_rule_documents
+                (user_id, task_id, doc_type, filename, markdown_text, structured_rules_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                markdown_text = VALUES(markdown_text),
+                structured_rules_json = VALUES(structured_rules_json),
+                updated_at = VALUES(updated_at)
+        """
     else:
-        with _connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO geo_rule_documents
-                    (user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, task_id, doc_type, filename) DO UPDATE SET
-                    markdown_text = excluded.markdown_text,
-                    updated_at = excluded.updated_at
-                """,
-                (uid, tid, dtype, filename, markdown_text, now, now),
-            )
+        sql = """
+            INSERT INTO geo_rule_documents
+                (user_id, task_id, doc_type, filename, markdown_text, structured_rules_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, task_id, doc_type, filename) DO UPDATE SET
+                markdown_text = excluded.markdown_text,
+                structured_rules_json = excluded.structured_rules_json,
+                updated_at = excluded.updated_at
+        """
+    _execute(sql, (uid, tid, dtype, filename, markdown_text, sr_json, now, now))
     return {"files": list_rule_files(task_id=tid, doc_type=dtype, user_id=uid)}
 
 
@@ -602,62 +621,31 @@ def list_rule_documents(
     uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type) if doc_type else None
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                if dtype:
-                    cur.execute(
-                        """
-                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
-                        FROM geo_rule_documents
-                        WHERE user_id = %s AND task_id = %s AND doc_type = %s
-                        ORDER BY id ASC
-                        """,
-                        (uid, tid, dtype),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
-                        FROM geo_rule_documents
-                        WHERE user_id = %s AND task_id = %s
-                        ORDER BY id ASC
-                        """,
-                        (uid, tid),
-                    )
-                rows = cur.fetchall()
+    if dtype:
+        rows = _fetch_all(
+            """
+            SELECT id, user_id, task_id, doc_type, filename, markdown_text, structured_rules_json, created_at, updated_at
+            FROM geo_rule_documents
+            WHERE user_id = ? AND task_id = ? AND doc_type = ?
+            ORDER BY id ASC
+            """,
+            (uid, tid, dtype),
+        )
     else:
-        with _connect() as conn:
-            if dtype:
-                rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
-                        FROM geo_rule_documents
-                        WHERE user_id = ? AND task_id = ? AND doc_type = ?
-                        ORDER BY id ASC
-                        """,
-                        (uid, tid, dtype),
-                    ).fetchall()
-                ]
-            else:
-                rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT id, user_id, task_id, doc_type, filename, markdown_text, created_at, updated_at
-                        FROM geo_rule_documents
-                        WHERE user_id = ? AND task_id = ?
-                        ORDER BY id ASC
-                        """,
-                        (uid, tid),
-                    ).fetchall()
-                ]
+        rows = _fetch_all(
+            """
+            SELECT id, user_id, task_id, doc_type, filename, markdown_text, structured_rules_json, created_at, updated_at
+            FROM geo_rule_documents
+            WHERE user_id = ? AND task_id = ?
+            ORDER BY id ASC
+            """,
+            (uid, tid),
+        )
 
     for r in rows:
         r["created_at"] = _format_dt(r.get("created_at"))
         r["updated_at"] = _format_dt(r.get("updated_at"))
+        r["structured_rules"] = _parse_json_field(r.get("structured_rules_json"), None)
     return rows
 
 
@@ -666,48 +654,36 @@ def list_rule_files(
     doc_type: str = "rule",
     user_id: str | None = None,
 ) -> list[dict]:
-    """返回指定 (user_id, task_id, doc_type) 的上传文件摘要列表。"""
+    """返回指定 (user_id, task_id, doc_type) 的上传文件摘要列表（含编译状态与规则预览）。"""
+    from app.rule_compiler import parse_structured_rules_blob, summarize_compiled_rules
+
     init_db()
     uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id, doc_type, filename, updated_at
-                    FROM geo_rule_documents
-                    WHERE user_id = %s AND task_id = %s AND doc_type = %s
-                    ORDER BY id ASC
-                    """,
-                    (uid, tid, dtype),
-                )
-                rows = cur.fetchall()
-    else:
-        with _connect() as conn:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    """
-                    SELECT id, doc_type, filename, updated_at
-                    FROM geo_rule_documents
-                    WHERE user_id = ? AND task_id = ? AND doc_type = ?
-                    ORDER BY id ASC
-                    """,
-                    (uid, tid, dtype),
-                ).fetchall()
-            ]
+    rows = _fetch_all(
+        """
+        SELECT id, doc_type, filename, structured_rules_json, updated_at
+        FROM geo_rule_documents
+        WHERE user_id = ? AND task_id = ? AND doc_type = ?
+        ORDER BY id ASC
+        """,
+        (uid, tid, dtype),
+    )
 
-    return [
-        {
+    out: list[dict] = []
+    for r in rows:
+        item = {
             "id": int(r["id"]),
             "doc_type": r.get("doc_type") or dtype,
             "filename": r["filename"],
             "updated_at": _format_dt(r.get("updated_at")),
         }
-        for r in rows
-    ]
+        if item["doc_type"] == "rule":
+            blob = parse_structured_rules_blob(r.get("structured_rules_json"))
+            item["compiled"] = summarize_compiled_rules(blob)
+        out.append(item)
+    return out
 
 
 def delete_rules_by_file(
@@ -720,23 +696,12 @@ def delete_rules_by_file(
     uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM geo_rule_documents "
-                    "WHERE user_id = %s AND task_id = %s AND doc_type = %s AND filename = %s",
-                    (uid, tid, dtype, filename),
-                )
-                return int(cur.rowcount)
-    else:
-        with _connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM geo_rule_documents "
-                "WHERE user_id = ? AND task_id = ? AND doc_type = ? AND filename = ?",
-                (uid, tid, dtype, filename),
-            )
-            return int(cur.rowcount)
+    rowcount, _ = _execute(
+        "DELETE FROM geo_rule_documents "
+        "WHERE user_id = ? AND task_id = ? AND doc_type = ? AND filename = ?",
+        (uid, tid, dtype, filename),
+    )
+    return rowcount
 
 
 def clear_custom_rules(
@@ -749,21 +714,11 @@ def clear_custom_rules(
     uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "DELETE FROM geo_rule_documents WHERE user_id = %s AND task_id = %s AND doc_type = %s",
-                    (uid, tid, dtype),
-                )
-                return int(cur.rowcount)
-    else:
-        with _connect() as conn:
-            cur = conn.execute(
-                "DELETE FROM geo_rule_documents WHERE user_id = ? AND task_id = ? AND doc_type = ?",
-                (uid, tid, dtype),
-            )
-            return int(cur.rowcount)
+    rowcount, _ = _execute(
+        "DELETE FROM geo_rule_documents WHERE user_id = ? AND task_id = ? AND doc_type = ?",
+        (uid, tid, dtype),
+    )
+    return rowcount
 
 
 def save_generated_scripts(
@@ -784,58 +739,36 @@ def save_generated_scripts(
     now = _now_str()
     rule_files_json = json.dumps(rule_files or [], ensure_ascii=False)
     extra_rules_json = json.dumps(extra_rules or [], ensure_ascii=False)
+    sql = _sql(
+        """
+        INSERT INTO geo_script_history (
+            user_id, task_id, request_id, duration, rule_files_json, extra_rules_json,
+            reference_filename, requirements, content, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+    )
     ids: list[int] = []
-
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                for item in scripts:
-                    cur.execute(
-                        """
-                        INSERT INTO geo_script_history (
-                            user_id, task_id, request_id, duration, rule_files_json, extra_rules_json,
-                            reference_filename, requirements, content, created_at, updated_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """,
-                        (
-                            uid,
-                            tid,
-                            request_id,
-                            item.get("duration") or duration,
-                            rule_files_json,
-                            extra_rules_json,
-                            reference_filename,
-                            requirements or None,
-                            item.get("text") or "",
-                            now,
-                            now,
-                        ),
-                    )
+    with _connect() as conn:
+        for item in scripts:
+            params = (
+                uid,
+                tid,
+                request_id,
+                item.get("duration") or duration,
+                rule_files_json,
+                extra_rules_json,
+                reference_filename,
+                requirements or None,
+                item.get("text") or "",
+                now,
+                now,
+            )
+            if _use_mysql():
+                with conn.cursor() as cur:
+                    cur.execute(sql, params)
                     ids.append(int(cur.lastrowid))
-    else:
-        with _connect() as conn:
-            for item in scripts:
-                cur = conn.execute(
-                    """
-                    INSERT INTO geo_script_history (
-                        user_id, task_id, request_id, duration, rule_files_json, extra_rules_json,
-                        reference_filename, requirements, content, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        uid,
-                        tid,
-                        request_id,
-                        item.get("duration") or duration,
-                        rule_files_json,
-                        extra_rules_json,
-                        reference_filename,
-                        requirements or None,
-                        item.get("text") or "",
-                        now,
-                        now,
-                    ),
-                )
+            else:
+                cur = conn.execute(sql, params)
                 ids.append(int(cur.lastrowid))
     return ids
 
@@ -847,36 +780,20 @@ def list_script_history(
 ) -> list[dict]:
     """查询历史脚本；传入 user_id（用户名）时仅返回该用户记录，user_id=None 时返回全部用户记录（管理员视图）。"""
     init_db()
-    filter_tid = (task_id or "").strip()
-    conds: list[str] = []
-    params: list = []
-    if user_id is not None:
-        conds.append("user_id = %s" if _use_mysql() else "user_id = ?")
-        params.append(normalize_user_id(user_id))
-    if filter_tid:
-        conds.append("task_id = %s" if _use_mysql() else "task_id = ?")
-        params.append(filter_tid)
-    where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
-    limit_ph = "%s" if _use_mysql() else "?"
-    sql = f"""
+    where_sql, params = _build_scope_where(user_id, task_id, normalize_task=False)
+    params.append(int(limit))
+    rows = _fetch_all(
+        f"""
         SELECT id, user_id, task_id, request_id, duration,
                rule_files_json, extra_rules_json, reference_filename,
                requirements, content, created_at, updated_at
         FROM geo_script_history
         {where_sql}
         ORDER BY id DESC
-        LIMIT {limit_ph}
-    """
-    params.append(int(limit))
-
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                rows = cur.fetchall()
-    else:
-        with _connect() as conn:
-            rows = [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+        LIMIT ?
+        """,
+        tuple(params),
+    )
 
     result = []
     for row in rows:
@@ -889,8 +806,8 @@ def list_script_history(
                 "task_id": row.get("task_id") or DEFAULT_TASK_ID,
                 "request_id": row["request_id"],
                 "duration": row["duration"],
-                "rule_files": _parse_json_list(row.get("rule_files_json")),
-                "extra_rules": _parse_json_list(row.get("extra_rules_json")),
+                "rule_files": _parse_json_field(row.get("rule_files_json"), []),
+                "extra_rules": _parse_json_field(row.get("extra_rules_json"), []),
                 "reference_filename": row.get("reference_filename"),
                 "requirements": row.get("requirements") or "",
                 "content": row.get("content") or "",
@@ -910,33 +827,17 @@ def update_script_history(
     """人工修改并保存脚本时，直接覆盖原记录的 content；非管理员强制校验归属 user_id（用户名）。"""
     init_db()
     now = _now_str()
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                if user_id is not None and not is_admin:
-                    cur.execute(
-                        "UPDATE geo_script_history SET content = %s, updated_at = %s WHERE id = %s AND user_id = %s",
-                        (content, now, int(script_id), normalize_user_id(user_id)),
-                    )
-                else:
-                    cur.execute(
-                        "UPDATE geo_script_history SET content = %s, updated_at = %s WHERE id = %s",
-                        (content, now, int(script_id)),
-                    )
-                return cur.rowcount > 0
+    if user_id is not None and not is_admin:
+        rowcount, _ = _execute(
+            "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (content, now, int(script_id), normalize_user_id(user_id)),
+        )
     else:
-        with _connect() as conn:
-            if user_id is not None and not is_admin:
-                cur = conn.execute(
-                    "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                    (content, now, int(script_id), normalize_user_id(user_id)),
-                )
-            else:
-                cur = conn.execute(
-                    "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ?",
-                    (content, now, int(script_id)),
-                )
-            return cur.rowcount > 0
+        rowcount, _ = _execute(
+            "UPDATE geo_script_history SET content = ?, updated_at = ? WHERE id = ?",
+            (content, now, int(script_id)),
+        )
+    return rowcount > 0
 
 
 def delete_script_history(
@@ -946,27 +847,14 @@ def delete_script_history(
 ) -> bool:
     """删除历史脚本；非管理员强制校验归属 user_id（用户名），防止越权删除。"""
     init_db()
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                if user_id is not None and not is_admin:
-                    cur.execute(
-                        "DELETE FROM geo_script_history WHERE id = %s AND user_id = %s",
-                        (int(script_id), normalize_user_id(user_id)),
-                    )
-                else:
-                    cur.execute("DELETE FROM geo_script_history WHERE id = %s", (int(script_id),))
-                return cur.rowcount > 0
+    if user_id is not None and not is_admin:
+        rowcount, _ = _execute(
+            "DELETE FROM geo_script_history WHERE id = ? AND user_id = ?",
+            (int(script_id), normalize_user_id(user_id)),
+        )
     else:
-        with _connect() as conn:
-            if user_id is not None and not is_admin:
-                cur = conn.execute(
-                    "DELETE FROM geo_script_history WHERE id = ? AND user_id = ?",
-                    (int(script_id), normalize_user_id(user_id)),
-                )
-            else:
-                cur = conn.execute("DELETE FROM geo_script_history WHERE id = ?", (int(script_id),))
-            return cur.rowcount > 0
+        rowcount, _ = _execute("DELETE FROM geo_script_history WHERE id = ?", (int(script_id),))
+    return rowcount > 0
 
 
 def save_script_diagnosis(
@@ -986,30 +874,16 @@ def save_script_diagnosis(
     now = _now_str()
     rf_json = json.dumps(rule_files or [], ensure_ascii=False)
     items_json = json.dumps(items or [], ensure_ascii=False)
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO geo_script_diagnosis
-                        (user_id, task_id, script_text, rule_files_json, model_used,
-                         items_json, issues_count, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (uid, tid, script_text, rf_json, model_used, items_json, int(issues_count), now),
-                )
-                return int(cur.lastrowid)
-    with _connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO geo_script_diagnosis
-                (user_id, task_id, script_text, rule_files_json, model_used,
-                 items_json, issues_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (uid, tid, script_text, rf_json, model_used, items_json, int(issues_count), now),
-        )
-        return int(cur.lastrowid)
+    _, row_id = _execute(
+        """
+        INSERT INTO geo_script_diagnosis
+            (user_id, task_id, script_text, rule_files_json, model_used,
+             items_json, issues_count, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (uid, tid, script_text, rf_json, model_used, items_json, int(issues_count), now),
+    )
+    return row_id
 
 
 def list_script_diagnosis(
@@ -1020,48 +894,19 @@ def list_script_diagnosis(
     """查询脚本诊断历史记录（user_id 为 None 时返回全员记录，供管理员查看）。"""
     init_db()
     lim = max(1, min(int(limit or 50), 200))
-    clauses: list[str] = []
-    params: list = []
-    if user_id is not None:
-        clauses.append("user_id = %s" if _use_mysql() else "user_id = ?")
-        params.append(normalize_user_id(user_id))
-    if task_id:
-        clauses.append("task_id = %s" if _use_mysql() else "task_id = ?")
-        params.append(normalize_task_id(task_id))
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where_sql, params = _build_scope_where(user_id, task_id, normalize_task=True)
     params.append(lim)
-
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
-                           items_json, issues_count, created_at
-                    FROM geo_script_diagnosis
-                    {where_sql}
-                    ORDER BY id DESC
-                    LIMIT %s
-                    """,
-                    tuple(params),
-                )
-                rows = cur.fetchall()
-    else:
-        with _connect() as conn:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
-                           items_json, issues_count, created_at
-                    FROM geo_script_diagnosis
-                    {where_sql}
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    tuple(params),
-                ).fetchall()
-            ]
+    rows = _fetch_all(
+        f"""
+        SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
+               items_json, issues_count, created_at
+        FROM geo_script_diagnosis
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
     return [
         {
             "id": int(r["id"]),
@@ -1097,52 +942,27 @@ def save_video_diagnosis(
     now = _now_str()
     rf_json = json.dumps(rule_files or [], ensure_ascii=False)
     items_json = json.dumps(items or [], ensure_ascii=False)
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO geo_video_diagnosis
-                        (user_id, task_id, title, filename, duration_sec,
-                         rule_files_json, model_used, items_json, issues_count, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        uid,
-                        tid,
-                        (title or "")[:255],
-                        (filename or "")[:255],
-                        float(duration_sec or 0.0),
-                        rf_json,
-                        model_used,
-                        items_json,
-                        int(issues_count),
-                        now,
-                    ),
-                )
-                return int(cur.lastrowid)
-    with _connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO geo_video_diagnosis
-                (user_id, task_id, title, filename, duration_sec,
-                 rule_files_json, model_used, items_json, issues_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                uid,
-                tid,
-                (title or "")[:255],
-                (filename or "")[:255],
-                float(duration_sec or 0.0),
-                rf_json,
-                model_used,
-                items_json,
-                int(issues_count),
-                now,
-            ),
-        )
-        return int(cur.lastrowid)
+    _, row_id = _execute(
+        """
+        INSERT INTO geo_video_diagnosis
+            (user_id, task_id, title, filename, duration_sec,
+             rule_files_json, model_used, items_json, issues_count, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            uid,
+            tid,
+            (title or "")[:255],
+            (filename or "")[:255],
+            float(duration_sec or 0.0),
+            rf_json,
+            model_used,
+            items_json,
+            int(issues_count),
+            now,
+        ),
+    )
+    return row_id
 
 
 def list_video_diagnosis(
@@ -1153,48 +973,19 @@ def list_video_diagnosis(
     """查询视频诊断历史记录（user_id 为 None 时返回全员记录，供管理员查看）。"""
     init_db()
     lim = max(1, min(int(limit or 50), 200))
-    clauses: list[str] = []
-    params: list = []
-    if user_id is not None:
-        clauses.append("user_id = %s" if _use_mysql() else "user_id = ?")
-        params.append(normalize_user_id(user_id))
-    if task_id:
-        clauses.append("task_id = %s" if _use_mysql() else "task_id = ?")
-        params.append(normalize_task_id(task_id))
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    where_sql, params = _build_scope_where(user_id, task_id, normalize_task=True)
     params.append(lim)
-
-    if _use_mysql():
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    SELECT id, user_id, task_id, title, filename, duration_sec,
-                           rule_files_json, model_used, items_json, issues_count, created_at
-                    FROM geo_video_diagnosis
-                    {where_sql}
-                    ORDER BY id DESC
-                    LIMIT %s
-                    """,
-                    tuple(params),
-                )
-                rows = cur.fetchall()
-    else:
-        with _connect() as conn:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT id, user_id, task_id, title, filename, duration_sec,
-                           rule_files_json, model_used, items_json, issues_count, created_at
-                    FROM geo_video_diagnosis
-                    {where_sql}
-                    ORDER BY id DESC
-                    LIMIT ?
-                    """,
-                    tuple(params),
-                ).fetchall()
-            ]
+    rows = _fetch_all(
+        f"""
+        SELECT id, user_id, task_id, title, filename, duration_sec,
+               rule_files_json, model_used, items_json, issues_count, created_at
+        FROM geo_video_diagnosis
+        {where_sql}
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        tuple(params),
+    )
     return [
         {
             "id": int(r["id"]),

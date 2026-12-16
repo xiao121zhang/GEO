@@ -33,7 +33,7 @@ IMAGE_VISION_SYSTEM_PROMPT = (
     "配料/成分表、价格、卖点、图表数据（转为标准 Markdown 表格）、日期与单位。\n"
     "核心防幻觉要求：\n"
     "1. 只提取图片中清晰可见的内容，看不清的细小文字直接跳过，严禁编造人名、编号或数值；\n"
-    "2. 严格保留原始单位与数字（如每盒/每袋、g/mg/ml/亿CFU/Hz 等），不要擅自换算或改词；\n"
+    "2. 严格保留原始数字、规格与计量单位（不要擅自换算、省略口径或改词）；\n"
     "3. 若为纯产品实拍图且文字较少，可简洁客观补充图片中可见的外观/形态特征；\n"
     "4. 禁止输出 ```markdown 代码块包裹、HTML 标签或寒暄解释。"
 )
@@ -423,9 +423,12 @@ def _format_table_row_as_rule(headers: list[str], cells: list[str]) -> str:
     return " | ".join(parts)
 
 
+MAX_RULE_DOC_CHARS = 80000
+
+
 def parse_rules_from_document(filename: str, data: bytes) -> dict:
     """从 .txt / .md / .csv / .json / .pdf / .docx / .xlsx / .xls 文件中提取结构化规则列表与完整 Markdown 正文。"""
-    doc = extract_document_text(filename, data, allow_images=False)
+    doc = extract_document_text(filename, data, max_chars=MAX_RULE_DOC_CHARS, allow_images=False)
     raw = doc["text"].strip()
     ext = doc["ext"]
     rules: list[str] = []
