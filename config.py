@@ -1,8 +1,6 @@
 from pathlib import Path
+import math
 import os
-import sys
-
-ROOT_DIR = Path(__file__).resolve().parent
 
 
 def load_env_file(env_path: Path) -> None:
@@ -22,9 +20,60 @@ def load_env_file(env_path: Path) -> None:
 
 def _env_bool(key: str, default: bool = False) -> bool:
     val = os.getenv(key)
-    if val is None:
+    if val is None or not val.strip():
         return default
     return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(
+    key: str,
+    default: int,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    fallback_keys: tuple[str, ...] = (),
+) -> int:
+    raw = os.getenv(key)
+    if (raw is None or not raw.strip()) and fallback_keys:
+        for fk in fallback_keys:
+            cand = os.getenv(fk)
+            if cand is not None and cand.strip():
+                raw = cand
+                break
+    value = default
+    if raw is not None and raw.strip():
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            value = default
+    if min_val is not None:
+        value = max(min_val, value)
+    if max_val is not None:
+        value = min(max_val, value)
+    return value
+
+
+def _env_float(
+    key: str,
+    default: float,
+    *,
+    min_val: float | None = None,
+    max_val: float | None = None,
+) -> float:
+    raw = os.getenv(key)
+    value = default
+    if raw is not None and raw.strip():
+        try:
+            parsed = float(raw.strip())
+            if math.isfinite(parsed):
+                value = parsed
+        except ValueError:
+            value = default
+    if min_val is not None:
+        value = max(min_val, value)
+    if max_val is not None:
+        value = min(max_val, value)
+    return value
 
 
 def _resolve_path(raw: str, default_rel: str) -> Path:
@@ -32,49 +81,52 @@ def _resolve_path(raw: str, default_rel: str) -> Path:
     return path if path.is_absolute() else (ROOT_DIR / path).resolve()
 
 
+ROOT_DIR = Path(__file__).resolve().parent
 load_env_file(ROOT_DIR / ".env")
 
 # 1. 服务与运行目录
 APP_HOST = os.getenv("APP_HOST") or os.getenv("HOST") or "127.0.0.1"
-APP_PORT = int(os.getenv("APP_PORT") or os.getenv("PORT") or "8000")
+APP_PORT = _env_int("APP_PORT", 8000, min_val=1, max_val=65535, fallback_keys=("PORT",))
 
 FRONTEND_DIR = ROOT_DIR / "geo-app"
 DATA_DIR = _resolve_path(os.getenv("DATA_DIR") or os.getenv("LINGHU_DATA_DIR") or "", "data")
 APP_ENV = (os.getenv("APP_ENV") or "").strip().lower()
 _DEFAULT_LOG_DIR = _resolve_path(os.getenv("LOG_DIR") or "", "logs")
 TEST_LOG_DIR = _resolve_path(os.getenv("TEST_LOG_DIR") or "", "logs/test")
+LOG_DIR = _DEFAULT_LOG_DIR
 
 
 def is_test_runtime() -> bool:
-    """判断当前是否处于自动化测试运行环境（unittest / pytest / APP_ENV=test）。"""
-    return (
-        APP_ENV == "test"
-        or bool(os.getenv("PYTEST_CURRENT_TEST"))
-        or "unittest" in sys.modules
-        or "pytest" in sys.modules
-    )
+    """仅根据显式测试环境变量判断当前是否为测试运行环境，避免第三方依赖间接导入 unittest/pytest 导致生产误判。"""
+    active_env = (os.getenv("APP_ENV") or APP_ENV or "").strip().lower()
+    return active_env == "test" or bool(os.getenv("PYTEST_CURRENT_TEST"))
 
 
 def get_active_log_dir() -> Path:
-    """返回当前生效的日志目录：测试环境写入 logs/test，日常运行写入 logs。"""
-    if is_test_runtime() and LOG_DIR == _DEFAULT_LOG_DIR:
+    """统一返回当前生效的日志目录：
+    1. 若调用方（如单测 setUp）显式改写了 config.LOG_DIR，则优先使用改写值；
+    2. 若处于显式测试环境（APP_ENV=test / PYTEST_CURRENT_TEST）且未指定 LOG_DIR 环境变量，则使用 TEST_LOG_DIR；
+    3. 其余情况使用默认 LOG_DIR（logs/）。
+    """
+    if LOG_DIR != _DEFAULT_LOG_DIR:
+        return LOG_DIR
+    if is_test_runtime() and not (os.getenv("LOG_DIR") or "").strip():
         return TEST_LOG_DIR
     return LOG_DIR
 
 
-LOG_DIR = TEST_LOG_DIR if (is_test_runtime() and not os.getenv("LOG_DIR")) else _DEFAULT_LOG_DIR
 LINGHU_PYTHON = os.getenv("LINGHU_PYTHON", "")
-LLM_MAX_CONCURRENCY = max(1, int(os.getenv("LLM_MAX_CONCURRENCY") or "30"))
-DOC_PARSE_CONCURRENCY = max(1, int(os.getenv("DOC_PARSE_CONCURRENCY") or "4"))
-PDF_FAST_CONCURRENCY = max(1, int(os.getenv("PDF_FAST_CONCURRENCY") or "4"))
-PDF_VISION_CONCURRENCY = max(1, int(os.getenv("PDF_VISION_CONCURRENCY") or "15"))
-PDF_MAX_VISION_PAGES = max(1, int(os.getenv("PDF_MAX_VISION_PAGES") or "40"))
+LLM_MAX_CONCURRENCY = _env_int("LLM_MAX_CONCURRENCY", 30, min_val=1)
+DOC_PARSE_CONCURRENCY = _env_int("DOC_PARSE_CONCURRENCY", 4, min_val=1)
+PDF_FAST_CONCURRENCY = _env_int("PDF_FAST_CONCURRENCY", 4, min_val=1)
+PDF_VISION_CONCURRENCY = _env_int("PDF_VISION_CONCURRENCY", 15, min_val=1)
+PDF_MAX_VISION_PAGES = _env_int("PDF_MAX_VISION_PAGES", 40, min_val=1)
 ASYNC_THREAD_POOL_SIZE = max(
     LLM_MAX_CONCURRENCY + DOC_PARSE_CONCURRENCY + 12,
-    int(os.getenv("ASYNC_THREAD_POOL_SIZE") or "40"),
+    _env_int("ASYNC_THREAD_POOL_SIZE", 40, min_val=1),
 )
-UVICORN_WORKERS = max(1, int(os.getenv("UVICORN_WORKERS") or "1"))
-UVICORN_LIMIT_CONCURRENCY = max(20, int(os.getenv("UVICORN_LIMIT_CONCURRENCY") or "200"))
+UVICORN_WORKERS = _env_int("UVICORN_WORKERS", 1, min_val=1)
+UVICORN_LIMIT_CONCURRENCY = _env_int("UVICORN_LIMIT_CONCURRENCY", 200, min_val=20)
 
 # 2. 阿里百炼 DashScope 配置
 DASHSCOPE_API_BASE = os.getenv("DASHSCOPE_API_BASE", "")
@@ -87,6 +139,40 @@ DASHSCOPE_REVIEW_MODEL = os.getenv("DASHSCOPE_REVIEW_MODEL", "")
 DEEPSEEK_SEARCH_BASE_URL = os.getenv("DEEPSEEK_SEARCH_BASE_URL", "")
 DEEPSEEK_SEARCH_API_KEY = os.getenv("DEEPSEEK_SEARCH_API_KEY", "")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+
+# 3.5 纯文本大模型联网搜索开关（支持总开关 + 分厂商覆写）
+LLM_WEB_SEARCH_ENABLED = _env_bool("LLM_WEB_SEARCH_ENABLED", False)
+DEEPSEEK_WEB_SEARCH_ENABLED = _env_bool("DEEPSEEK_WEB_SEARCH_ENABLED", LLM_WEB_SEARCH_ENABLED)
+DASHSCOPE_WEB_SEARCH_ENABLED = _env_bool("DASHSCOPE_WEB_SEARCH_ENABLED", LLM_WEB_SEARCH_ENABLED)
+
+
+def is_web_search_enabled(provider: str) -> bool:
+    """判断指定模型厂商是否开启联网搜索。"""
+    p = (provider or "").strip().lower()
+    if p == "deepseek":
+        return bool(DEEPSEEK_WEB_SEARCH_ENABLED)
+    if p == "dashscope":
+        return bool(DASHSCOPE_WEB_SEARCH_ENABLED)
+    return False
+
+
+def build_web_search_params(provider: str, *, enabled: bool | None = None) -> tuple[list[dict] | None, dict]:
+    """返回指定厂商的联网搜索请求参数 `(tools, extra_body)`。"""
+    p = (provider or "").strip().lower()
+    active = is_web_search_enabled(p) if enabled is None else bool(enabled)
+    if not active:
+        return None, {}
+    if p == "deepseek":
+        return (
+            [
+                {"type": "deepseek_web_search", "name": "deepseek_web_search"},
+                {"type": "deepseek_read_url", "name": "deepseek_read_url"},
+            ],
+            {},
+        )
+    if p == "dashscope":
+        return None, {"enable_search": True}
+    return None, {}
 
 
 def get_model_chain(task_type: str = "text") -> list[dict[str, str]]:
@@ -139,12 +225,12 @@ LLM_MODEL = os.getenv("LLM_MODEL") or (_default_text_chain[0]["model"] if _defau
 # 4. 视频处理与链接解析配置
 VIDEO_ASR_ENABLED = _env_bool("VIDEO_ASR_ENABLED", True)
 VIDEO_WHOLE_FIRST = _env_bool("VIDEO_WHOLE_FIRST", True)
-VIDEO_REVIEW_WINDOW_SECONDS = max(3, min(24, int(os.getenv("VIDEO_REVIEW_WINDOW_SECONDS", "10"))))
-VIDEO_REVIEW_FPS = max(0.5, min(4.0, float(os.getenv("VIDEO_REVIEW_FPS", "1.0"))))
-VIDEO_ENCODE_CONCURRENCY = max(1, int(os.getenv("VIDEO_ENCODE_CONCURRENCY", "4")))
-VIDEO_VISION_CONCURRENCY = max(1, int(os.getenv("VIDEO_VISION_CONCURRENCY", "20")))
-VIDEO_AUDIO_CONCURRENCY = max(1, int(os.getenv("VIDEO_AUDIO_CONCURRENCY", "4")))
-VIDEO_MAX_DURATION_SECONDS = max(60, int(os.getenv("VIDEO_MAX_DURATION_SECONDS", "3600")))
+VIDEO_REVIEW_WINDOW_SECONDS = _env_int("VIDEO_REVIEW_WINDOW_SECONDS", 10, min_val=3, max_val=24)
+VIDEO_REVIEW_FPS = _env_float("VIDEO_REVIEW_FPS", 1.0, min_val=0.5, max_val=4.0)
+VIDEO_ENCODE_CONCURRENCY = _env_int("VIDEO_ENCODE_CONCURRENCY", 4, min_val=1)
+VIDEO_VISION_CONCURRENCY = _env_int("VIDEO_VISION_CONCURRENCY", 20, min_val=1)
+VIDEO_AUDIO_CONCURRENCY = _env_int("VIDEO_AUDIO_CONCURRENCY", 4, min_val=1)
+VIDEO_MAX_DURATION_SECONDS = _env_int("VIDEO_MAX_DURATION_SECONDS", 3600, min_val=60)
 VIDEO_CACHE_DIR = DATA_DIR / "video_cache"
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", "")
 FFPROBE_PATH = os.getenv("FFPROBE_PATH", "")
@@ -154,7 +240,7 @@ VIDEO_LINK_XIAOAPIS_PLATFORMS = os.getenv("VIDEO_LINK_XIAOAPIS_PLATFORMS", "all"
 # 5. 数据存储与 MySQL 配置
 LINGHU_STORE = os.getenv("LINGHU_STORE", "sqlite")
 LINGHU_DB_HOST = os.getenv("LINGHU_DB_HOST", "")
-LINGHU_DB_PORT = int(os.getenv("LINGHU_DB_PORT", "3306"))
+LINGHU_DB_PORT = _env_int("LINGHU_DB_PORT", 3306, min_val=1, max_val=65535)
 LINGHU_DB_USER = os.getenv("LINGHU_DB_USER", "")
 LINGHU_DB_PASSWORD = os.getenv("LINGHU_DB_PASSWORD", "")
 LINGHU_DB_NAME = os.getenv("LINGHU_DB_NAME", "")
@@ -162,6 +248,6 @@ DB_PATH = _resolve_path(os.getenv("DB_PATH") or "", "data/geo.db")
 
 # 6. 用户认证与管理员初始化配置
 AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY") or "geo-video-auth-secret-key-2026"
-AUTH_TOKEN_EXPIRE_HOURS = max(1, int(os.getenv("AUTH_TOKEN_EXPIRE_HOURS") or "168"))
+AUTH_TOKEN_EXPIRE_HOURS = _env_int("AUTH_TOKEN_EXPIRE_HOURS", 168, min_val=1)
 ADMIN_USERNAME = (os.getenv("ADMIN_USERNAME") or "admin").strip() or "admin"
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD") or "123456"

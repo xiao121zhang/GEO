@@ -180,6 +180,8 @@ def _call_llm_script(
     except ImportError:
         OpenAI = None
 
+    search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
+
     if OpenAI is not None:
         base_url = provider_cfg["base_url"].rstrip("/")
         if base_url.endswith("/chat/completions"):
@@ -190,14 +192,29 @@ def _call_llm_script(
             timeout=60.0,
             max_retries=2,
         )
-        completion = client.chat.completions.create(
-            model=provider_cfg["model"],
-            messages=[
+        kwargs: dict = {
+            "model": provider_cfg["model"],
+            "messages": [
                 {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0.7,
-        )
+            "temperature": 0.7,
+        }
+        if search_tools:
+            kwargs["tools"] = search_tools
+        if search_extra:
+            kwargs["extra_body"] = dict(search_extra)
+        try:
+            completion = client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if (search_tools or search_extra) and any(k in msg for k in ("tool", "search", "extra", "unsupported")):
+                logger.warning("模型 %s 暂不支持联网参数，自动回退关闭联网重试: %s", provider_cfg.get("model"), exc)
+                kwargs.pop("tools", None)
+                kwargs.pop("extra_body", None)
+                completion = client.chat.completions.create(**kwargs)
+            else:
+                raise
         return completion.choices[0].message.content or ""
 
     # 兜底：若未安装 openai SDK，退回标准库 urllib
@@ -211,6 +228,10 @@ def _call_llm_script(
         ],
         "temperature": 0.7,
     }
+    if search_tools:
+        payload["tools"] = search_tools
+    if search_extra:
+        payload.update(search_extra)
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -259,20 +280,36 @@ async def _call_llm_script_async(
         base_url = provider_cfg["base_url"].rstrip("/")
         if base_url.endswith("/chat/completions"):
             base_url = base_url[: -len("/chat/completions")]
+        search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
+        kwargs: dict = {
+            "model": provider_cfg["model"],
+            "messages": [
+                {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.7,
+        }
+        if search_tools:
+            kwargs["tools"] = search_tools
+        if search_extra:
+            kwargs["extra_body"] = dict(search_extra)
         async with AsyncOpenAI(
             api_key=provider_cfg["api_key"],
             base_url=base_url,
             timeout=60.0,
             max_retries=2,
         ) as client:
-            completion = await client.chat.completions.create(
-                model=provider_cfg["model"],
-                messages=[
-                    {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.7,
-            )
+            try:
+                completion = await client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if (search_tools or search_extra) and any(k in msg for k in ("tool", "search", "extra", "unsupported")):
+                    logger.warning("模型 %s 暂不支持联网参数，自动回退关闭联网重试: %s", provider_cfg.get("model"), exc)
+                    kwargs.pop("tools", None)
+                    kwargs.pop("extra_body", None)
+                    completion = await client.chat.completions.create(**kwargs)
+                else:
+                    raise
         return completion.choices[0].message.content or ""
 
     return await asyncio.to_thread(

@@ -238,12 +238,117 @@ def _rect_overlaps_any(
     return False
 
 
+_NEW_LINE_ITEM_RE = re.compile(
+    r"^(?:[•·▪▸\-*]\s+|☐\s*|☑\s*|⚠️|版本[：:]|生效日期[：:]|上一版[：:]|数据基础[：:]|置信度[：:]|产品身份[：:]|合规负责人[：:]|\d+[、.．]\s*)"
+)
+
+
+def _is_callout_fill(fill) -> bool:
+    """判断 PyMuPDF 填充色是否为淡黄/暖色警告框背景。"""
+    if not fill or not isinstance(fill, (list, tuple)) or len(fill) < 3:
+        return False
+    r, g, b = float(fill[0]), float(fill[1]), float(fill[2])
+    return r >= 0.85 and g >= 0.78 and b <= 0.92 and (r - b) >= 0.06
+
+
+def _detect_callout_rects(
+    page,
+    table_rects: list[tuple[float, float, float, float]],
+) -> list[tuple[float, float, float, float]]:
+    """检测页面中的黄色/暖色背景提示框（排除表格内部底色）。"""
+    rects: list[tuple[float, float, float, float]] = []
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:
+        return rects
+    for d in drawings:
+        if not _is_callout_fill(d.get("fill")):
+            continue
+        r = d.get("rect")
+        if not r:
+            continue
+        bbox = (float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+        if (bbox[2] - bbox[0]) < 120 or (bbox[3] - bbox[1]) < 18:
+            continue
+        if _rect_overlaps_any(bbox, table_rects):
+            continue
+        rects.append(bbox)
+    return rects
+
+
+def _is_emphasized_span(span: dict) -> bool:
+    """判断 span 是否为红色重点或加粗强调文本。"""
+    flags = int(span.get("flags") or 0)
+    font = str(span.get("font") or "").lower()
+    is_bold = bool(flags & 16) or ("bold" in font) or ("heavy" in font) or ("semibold" in font)
+    color = int(span.get("color") or 0)
+    r = ((color >> 16) & 0xFF) / 255.0
+    g = ((color >> 8) & 0xFF) / 255.0
+    b = (color & 0xFF) / 255.0
+    is_red = r >= 0.55 and g <= 0.35 and b <= 0.35
+    return is_bold or is_red
+
+
+def _format_dict_line(line: dict, *, apply_inline_emphasis: bool) -> tuple[str, float, bool]:
+    """将 PyMuPDF dict 的单行转为文本，并返回 (文本, 平均字号, 是否整行加粗/重点)。"""
+    spans = line.get("spans") or []
+    parts: list[str] = []
+    sizes: list[float] = []
+    emph_chars = 0
+    total_chars = 0
+    for sp in spans:
+        raw = str(sp.get("text") or "")
+        if not raw:
+            continue
+        sz = float(sp.get("size") or 0.0)
+        stripped = raw.strip()
+        if stripped:
+            if sz > 0:
+                sizes.append(sz)
+            total_chars += len(stripped)
+            emph = _is_emphasized_span(sp)
+            if emph:
+                emph_chars += len(stripped)
+            if apply_inline_emphasis and emph and len(stripped) >= 2 and not re.fullmatch(r"[\W_]+", stripped):
+                lead = raw[: len(raw) - len(raw.lstrip())]
+                trail = raw[len(raw.rstrip()) :]
+                parts.append(f"{lead}**{stripped}**{trail}")
+            else:
+                parts.append(raw)
+        else:
+            parts.append(raw)
+
+    text = "".join(parts).strip()
+    text = re.sub(r"\*\*(\s*)\*\*", r"\1", text)
+    avg_size = (sum(sizes) / len(sizes)) if sizes else 0.0
+    mostly_emph = total_chars > 0 and (emph_chars / total_chars) >= 0.75
+    return text, avg_size, mostly_emph
+
+
+def _join_block_lines(lines: list[str]) -> str:
+    """合并同一文本块内的软换行折行，同时保留独立的列表/键值对/警告行。"""
+    if not lines:
+        return ""
+    merged_lines: list[str] = [lines[0]]
+    for nxt in lines[1:]:
+        prev = merged_lines[-1]
+        if (
+            _NEW_LINE_ITEM_RE.match(nxt)
+            or re.search(r"[。！？!?；;：:]$", prev)
+            or prev.startswith("☐")
+        ):
+            merged_lines.append(nxt)
+        else:
+            merged_lines[-1] = _join_cell_fragments(prev, nxt)
+    return "\n".join(merged_lines)
+
+
 def _extract_page_with_tables(
     mupdf_doc,
     page_idx: int,
     prev_header: list[str] | None,
 ) -> tuple[str, int, list[str] | None]:
-    """使用 pymupdf 检测并按版面纵坐标还原【正文 + Markdown 表格】。"""
+    """使用 pymupdf 检测并按版面纵坐标还原【分级标题 + 警告引用块 + 重点加粗 + Markdown 表格】。"""
     page = mupdf_doc[page_idx]
     finder = page.find_tables()
     tables = list(finder.tables) if finder and finder.tables else []
@@ -251,24 +356,58 @@ def _extract_page_with_tables(
         return "", 0, prev_header
 
     table_rects = [tuple(t.bbox) for t in tables]
+    callout_rects = _detect_callout_rects(page, table_rects)
     elements: list[tuple[float, float, str]] = []
     last_header = prev_header
 
-    # 1. 提取表格外正文块
-    for block in page.get_text("blocks"):
-        if len(block) < 5:
-            continue
-        x0, y0, x1, y1, raw_text = block[0], block[1], block[2], block[3], block[4]
-        block_type = block[6] if len(block) > 6 else 0
-        if block_type != 0:
-            continue
-        if _rect_overlaps_any((x0, y0, x1, y1), table_rects):
-            continue
-        cleaned_lines = [ln.strip() for ln in str(raw_text).splitlines() if ln.strip()]
-        if cleaned_lines:
-            elements.append((y0, x0, "\n".join(cleaned_lines)))
+    # 1. 估算本页正文字号中位数（含表格正文，避免全表页缺少表外正文导致标题字号被误当正文字号）
+    page_dict = page.get_text("dict") or {}
+    text_blocks = [b for b in (page_dict.get("blocks") or []) if b.get("type") == 0]
+    body_sizes: list[float] = []
+    for blk in text_blocks:
+        for ln in blk.get("lines") or []:
+            for sp in ln.get("spans") or []:
+                if str(sp.get("text") or "").strip() and float(sp.get("size") or 0) > 0:
+                    body_sizes.append(float(sp["size"]))
+    body_sizes.sort()
+    median_size = body_sizes[len(body_sizes) // 2] if body_sizes else 10.5
 
-    # 2. 按表格坐标提取并转为 Markdown 表格
+    # 2. 提取表格外正文块（还原标题层级、警告引用块、红色/加粗重点与软换行合并）
+    for blk in text_blocks:
+        bbox = tuple(blk.get("bbox") or (0, 0, 0, 0))
+        if len(bbox) < 4 or _rect_overlaps_any(bbox, table_rects):
+            continue
+        x0, y0 = float(bbox[0]), float(bbox[1])
+        in_callout = _rect_overlaps_any(bbox, callout_rects)
+
+        raw_lines = blk.get("lines") or []
+        plain_meta = [_format_dict_line(ln, apply_inline_emphasis=False) for ln in raw_lines]
+        plain_meta = [m for m in plain_meta if m[0]]
+        if not plain_meta:
+            continue
+
+        avg_blk_size = sum(m[1] for m in plain_meta) / len(plain_meta)
+        all_emph = all(m[2] for m in plain_meta)
+        plain_joined = _join_block_lines([m[0] for m in plain_meta])
+
+        if not in_callout and avg_blk_size >= median_size * 1.55 and len(plain_joined) <= 80:
+            formatted = f"# {plain_joined.replace(chr(10), ' ')}"
+        elif not in_callout and (
+            (avg_blk_size >= median_size * 1.22 and len(plain_joined) <= 90)
+            or (all_emph and avg_blk_size >= median_size * 1.08 and len(plain_joined) <= 60)
+        ):
+            formatted = f"## {plain_joined.replace(chr(10), ' ')}"
+        else:
+            emph_lines = [_format_dict_line(ln, apply_inline_emphasis=True)[0] for ln in raw_lines]
+            emph_lines = [t for t in emph_lines if t]
+            formatted = _join_block_lines(emph_lines)
+            if in_callout:
+                formatted = "\n".join(f"> {ln}" for ln in formatted.splitlines())
+
+        if formatted.strip():
+            elements.append((y0, x0, formatted.strip()))
+
+    # 3. 按表格坐标提取并转为 Markdown 表格
     sorted_tables = sorted(tables, key=lambda t: (t.bbox[1], t.bbox[0]))
     for t in sorted_tables:
         rows = t.extract() or []
@@ -279,6 +418,63 @@ def _extract_page_with_tables(
     elements.sort(key=lambda item: (item[0], item[1]))
     merged = "\n\n".join(item[2] for item in elements).strip()
     return merged, len(tables), last_header
+
+
+_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|$")
+
+
+def _extract_trailing_table_header(text: str) -> str | None:
+    """若页面文本以 Markdown 表格结尾，返回该表格的表头行；否则返回 None。"""
+    lines = [ln.rstrip() for ln in (text or "").strip().splitlines()]
+    if len(lines) < 3 or not lines[-1].startswith("|"):
+        return None
+    i = len(lines) - 1
+    while i >= 0 and lines[i].startswith("|"):
+        i -= 1
+    table_start = i + 1
+    if table_start + 1 < len(lines) and _MD_TABLE_SEP_RE.match(lines[table_start + 1].strip()):
+        return lines[table_start].strip()
+    return None
+
+
+def _split_leading_table(text: str) -> tuple[str | None, list[str], str]:
+    """若页面文本以 Markdown 表格开头，返回 (表头行, 数据行列表, 剩余正文)；否则返回 (None, [], 原文)。"""
+    lines = (text or "").strip().splitlines()
+    if len(lines) < 3 or not lines[0].strip().startswith("|"):
+        return None, [], (text or "").strip()
+    if not _MD_TABLE_SEP_RE.match(lines[1].strip()):
+        return None, [], (text or "").strip()
+    header = lines[0].strip()
+    data_rows: list[str] = []
+    idx = 2
+    while idx < len(lines) and lines[idx].strip().startswith("|"):
+        data_rows.append(lines[idx].strip())
+        idx += 1
+    rest = "\n".join(lines[idx:]).strip()
+    return header, data_rows, rest
+
+
+def _assemble_page_outputs(page_outputs: list[tuple[int, str]]) -> str:
+    """按页码拼接最终 Markdown：自动无缝合并跨页同表头续表，消除重复表头与断表。"""
+    if not page_outputs:
+        return ""
+    if len(page_outputs) == 1:
+        return page_outputs[0][1]
+
+    chunks: list[str] = []
+    for num, content in page_outputs:
+        if not chunks:
+            chunks.append(f"--- 第 {num} 页 ---\n{content}")
+            continue
+        prev_header = _extract_trailing_table_header(chunks[-1])
+        lead_header, lead_rows, rest = _split_leading_table(content)
+        if prev_header and lead_header and prev_header == lead_header and lead_rows:
+            chunks[-1] = chunks[-1].rstrip() + "\n" + "\n".join(lead_rows)
+            if rest:
+                chunks.append(f"--- 第 {num} 页 ---\n{rest}")
+        else:
+            chunks.append(f"--- 第 {num} 页 ---\n{content}")
+    return "\n\n".join(chunks)
 
 
 def _pil_to_data_url(image) -> str:
@@ -598,7 +794,8 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
                 if local_mupdf is not None:
                     try:
                         table_md, table_count, _ = _extract_page_with_tables(local_mupdf, page_idx, None)
-                        if table_count > 0 and _is_text_usable(table_md):
+                        plain_check = re.sub(r"[|*#>-]+", " ", table_md)
+                        if table_count > 0 and _is_text_usable(plain_check):
                             text = table_md
                             source = "pymupdf_table"
                     except Exception as exc:
@@ -651,7 +848,7 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
             table_count = item["table_count"]
             image_count = item["image_count"]
 
-            if _needs_vision(text, image_count):
+            if source != "pymupdf_table" and _needs_vision(text, image_count):
                 if vision_cfg is not None and vision_pages_scheduled < max_vision_pages:
                     if pdfium_doc is None:
                         with _PDFIUM_LOCK:
@@ -748,9 +945,4 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
             f"PDF 文件（{filename}）未提取到有效文字，可能是空白/扫描版 PDF 且视觉识别未命中有效内容"
         )
 
-    final_text = (
-        page_outputs[0][1]
-        if total_pages == 1
-        else "\n\n".join(f"--- 第 {num} 页 ---\n{content}" for num, content in page_outputs)
-    )
-    return final_text
+    return _assemble_page_outputs(page_outputs)

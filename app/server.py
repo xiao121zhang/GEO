@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 import logging
+import math
 from pathlib import Path
 import sys
 import time
@@ -56,8 +57,53 @@ from app.storage import (
 )
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_VIDEO_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB 分块读取上限
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_history_scope(user: dict, scope: str, *, default: str = "mine") -> tuple[str | None, str]:
+    """统一归一化历史查询 scope（管理员支持 all/mine，普通用户固定 mine）。"""
+    norm = (scope or default).strip().lower()
+    if norm not in ("all", "mine"):
+        norm = default
+    if user.get("role") == "admin" and norm == "all":
+        return None, "all"
+    return user["username"], "mine"
+
+
+def _parse_video_duration(raw, default: float = 60.0) -> float:
+    """安全解析视频时长（秒），拒绝非数字、布尔值、NaN/Inf 与非正数，统一抛出 ValueError 返回 400。"""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError("视频时长 duration 必须是大于 0 的有效数字")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return default
+        raw = cleaned
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("视频时长 duration 必须是大于 0 的有效数字") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("视频时长 duration 必须是大于 0 的有限数字")
+    return val
+
+
+async def _read_upload_limited(upload: StarletteUploadFile, max_bytes: int, limit_label: str) -> bytes:
+    """按 1MB 分块流式读取上传文件，超限立即中止，避免超大文件先整块占满内存。"""
+    buf = bytearray()
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            raise ValueError(f"上传的文件超过 {limit_label} 限制")
+        buf.extend(chunk)
+    return bytes(buf)
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
@@ -416,8 +462,7 @@ async def api_list_scripts(
     if not user:
         return _unauthorized_resp()
     started = time.perf_counter()
-    is_admin = user["role"] == "admin"
-    query_uid = None if (is_admin and (scope or "all").strip().lower() != "mine") else user["username"]
+    query_uid, resolved_scope = _resolve_history_scope(user, scope, default="all")
     history = await asyncio.to_thread(list_script_history, limit, task_id or None, query_uid)
     track_event(
         "script_history_view",
@@ -426,12 +471,12 @@ async def api_list_scripts(
         duration_ms=int((time.perf_counter() - started) * 1000),
         user_id=user["id"],
         username=user["username"],
-        scope="all" if query_uid is None else "mine",
+        scope=resolved_scope,
         limit=limit,
         filtered_by_task=bool(task_id),
         returned_count=len(history),
     )
-    return _json_resp({"ok": True, "history": history, "scope": "all" if query_uid is None else "mine"})
+    return _json_resp({"ok": True, "history": history, "scope": resolved_scope})
 
 
 async def _handle_json_script_action(request: Request, user: dict) -> Response:
@@ -763,9 +808,9 @@ async def api_list_script_diagnosis(
     user = await _get_current_user(request)
     if not user:
         return _unauthorized_resp()
-    query_uid = None if (user["role"] == "admin" and scope == "all") else user["username"]
+    query_uid, resolved_scope = _resolve_history_scope(user, scope, default="mine")
     records = await asyncio.to_thread(list_script_diagnosis, limit, task_id, query_uid)
-    return _json_resp({"ok": True, "records": records, "scope": "all" if query_uid is None else "mine"})
+    return _json_resp({"ok": True, "records": records, "scope": resolved_scope})
 
 
 @fastapi_app.post("/api/diagnosis/script")
@@ -784,7 +829,7 @@ async def api_diagnose_script(request: Request):
         raw_extra = body.get("extra_rules")
         extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
         res = await diagnose_script_async(
-            script_text=str(body.get("text") or body.get("content") or ""),
+            script_text=str(body.get("text") or ""),
             extra_rules=extra_rules,
             task_id=task_id,
             user_id=user["username"],
@@ -825,9 +870,9 @@ async def api_list_video_diagnosis(
     user = await _get_current_user(request)
     if not user:
         return _unauthorized_resp()
-    query_uid = None if (user["role"] == "admin" and scope == "all") else user["username"]
+    query_uid, resolved_scope = _resolve_history_scope(user, scope, default="mine")
     records = await asyncio.to_thread(list_video_diagnosis, limit, task_id, query_uid)
-    return _json_resp({"ok": True, "records": records, "scope": "all" if query_uid is None else "mine"})
+    return _json_resp({"ok": True, "records": records, "scope": resolved_scope})
 
 
 @fastapi_app.post("/api/diagnosis/video")
@@ -839,7 +884,7 @@ async def api_diagnose_video(request: Request):
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     content_type = (request.headers.get("content-type") or "").lower()
-    max_video_bytes = 200 * 1024 * 1024
+    max_video_bytes = MAX_VIDEO_UPLOAD_BYTES
 
     form = None
     try:
@@ -851,10 +896,11 @@ async def api_diagnose_video(request: Request):
             frames = body.get("frames") if isinstance(body.get("frames"), list) else []
             raw_extra = body.get("extra_rules")
             extra_rules = [str(x).strip() for x in raw_extra if str(x).strip()] if isinstance(raw_extra, list) else []
+            duration_sec = _parse_video_duration(body.get("duration"), 60.0)
             res = await diagnose_video_async(
                 title=str(body.get("title") or ""),
                 filename=str(body.get("filename") or ""),
-                duration_sec=float(body.get("duration") or 60.0),
+                duration_sec=duration_sec,
                 script_text=str(body.get("script_text") or ""),
                 frames=frames,
                 extra_rules=extra_rules,
@@ -866,15 +912,23 @@ async def api_diagnose_video(request: Request):
         if "multipart/form-data" not in content_type:
             raise ValueError("请求格式必须为 multipart/form-data 或 application/json")
 
+        # 预检 Content-Length，提前拦截明显超限请求，避免 multipart 解析阶段吃满内存
+        raw_cl = (request.headers.get("content-length") or "").strip()
+        if raw_cl:
+            try:
+                if int(raw_cl) > max_video_bytes + 10 * 1024 * 1024:
+                    raise ValueError("上传的视频文件超过 200MB 限制")
+            except ValueError as cl_exc:
+                if "超过" in str(cl_exc):
+                    raise
+
         form = await request.form()
         fields: dict[str, str] = {}
         video_file: dict | None = None
         for key, val in form.multi_items():
             if isinstance(val, StarletteUploadFile):
                 if val.filename and key in ("video_file", "file"):
-                    data = await val.read()
-                    if len(data) > max_video_bytes:
-                        raise ValueError("上传的视频文件超过 200MB 限制")
+                    data = await _read_upload_limited(val, max_video_bytes, "200MB")
                     video_file = {"filename": val.filename, "content": data}
             else:
                 fields[key] = str(val)
@@ -882,6 +936,7 @@ async def api_diagnose_video(request: Request):
         if not video_file:
             raise ValueError("缺少上传视频字段：video_file")
         task_id = _extract_task_id(request, fields.get("task_id", ""))
+        duration_sec = _parse_video_duration(fields.get("duration"), 60.0)
         extra_rules_raw = (fields.get("extra_rules") or "").strip()
         extra_rules = []
         if extra_rules_raw:
@@ -895,7 +950,7 @@ async def api_diagnose_video(request: Request):
         res = await diagnose_video_async(
             title=fields.get("title", ""),
             filename=video_file["filename"],
-            duration_sec=float(fields.get("duration") or 60.0),
+            duration_sec=duration_sec,
             script_text=fields.get("script_text", ""),
             video_bytes=video_file["content"],
             extra_rules=extra_rules,
@@ -924,7 +979,7 @@ async def api_diagnose_video(request: Request):
             user_id=user["username"],
             error_type=type(exc).__name__,
         )
-        return _json_resp({"ok": False, "error": f"视频诊断失败：{exc}"}, status_code=500)
+        return _json_resp({"ok": False, "error": "视频诊断失败，请查看 logs/error.log"}, status_code=500)
     finally:
         if form is not None:
             await form.close()

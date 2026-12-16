@@ -114,6 +114,10 @@ function resetWorkspaceDraft() {
   scriptDraft.materialFile = null;
   scriptDraft.materialFileParsed = false;
   scriptDraft.materialFileParsing = false;
+  scriptDraft.compareMaterial = '';
+  scriptDraft.compareMaterialFile = null;
+  scriptDraft.compareMaterialFileParsed = false;
+  scriptDraft.compareMaterialFileParsing = false;
   scriptDraft.ruleFiles = [];
   scriptDraft.customRuleFiles = [];
   scriptDraft.manualRules = [];
@@ -166,6 +170,10 @@ const scriptDraft = {
   materialFile: null,
   materialFileParsed: false,
   materialFileParsing: false,
+  compareMaterial: '',
+  compareMaterialFile: null,
+  compareMaterialFileParsed: false,
+  compareMaterialFileParsing: false,
   customRuleFiles: [],
   ruleFiles: [],
   manualRules: []
@@ -437,10 +445,11 @@ function render() {
   $('nav').innerHTML = names
     .map((n, i) => {
       const enabled = ENABLED_PAGES.has(i);
+      const dividerCls = i === names.length - 1 ? ' nav-divider' : '';
       if (!enabled) {
-        return `<button type="button" class="nav nav-disabled" disabled title="功能暂未开放">${icon(navIcons[i])}<span>${n}</span></button>`;
+        return `<button type="button" class="nav nav-disabled${dividerCls}" disabled title="功能暂未开放">${icon(navIcons[i])}<span>${n}</span></button>`;
       }
-      return `<button type="button" class="nav ${page === i ? 'active' : ''}" onclick="go(${i})">${icon(navIcons[i])}<span>${n}</span></button>`;
+      return `<button type="button" class="nav${page === i ? ' active' : ''}${dividerCls}" onclick="go(${i})">${icon(navIcons[i])}<span>${n}</span></button>`;
     })
     .join('');
   renderSidefoot();
@@ -513,7 +522,7 @@ function render() {
     const pageHeader = head('脚本生成', '将自定义规则与参考资料结合，生成短视频脚本。', topActions);
     h =
       pageHeader +
-      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等" oninput="onMaterialTextInput(this.value)">${esc(
+      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等（支持直接拖拽文件到此处解析）" oninput="onMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')">${esc(
         scriptDraft.material
       )}</textarea><div class="file-upload-row"><div id="materialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')"><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
         scriptDraft.materialFile ? '' : 'display:none'
@@ -528,7 +537,13 @@ function render() {
           )}</button>`
       ).join('')}</div><p id="scriptTypeHint" class="muted small" style="margin-top:6px;${
         getScriptTypeDesc(scriptDraft.scriptType) ? '' : 'display:none'
-      }">${esc(getScriptTypeDesc(scriptDraft.scriptType))}</p><div class="grid two"><div><label>视频时长</label><select id="duration" onchange="onDurationChange(this.value)">${[
+      }">${esc(getScriptTypeDesc(scriptDraft.scriptType))}</p><div id="compareMaterialWrap" style="margin-top:12px;padding:14px 16px;border:1px solid #d9e6ff;border-radius:10px;background:#f8fbff;${
+        isCompareFramework(scriptDraft.scriptType) ? '' : 'display:none'
+      }"><label style="margin-top:0">对比产品参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（框架一/框架四需额外提供对比产品资料，文本或文件至少提供一项）</span></label><textarea id="compareMaterial" placeholder="粘贴对比产品的品牌信息、核心参数、价格、卖点等（支持直接拖拽文件到此处解析）" oninput="onCompareMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')">${esc(
+        scriptDraft.compareMaterial || ''
+      )}</textarea><div class="file-upload-row"><div id="compareMaterialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')"><input id="compareMaterialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readCompareMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽对比产品资料文件到此处</span></div><button type="button" id="clearCompareMaterialFileBtn" class="btn-clear-file" style="${
+        scriptDraft.compareMaterialFile ? '' : 'display:none'
+      }" onclick="clearCompareMaterialFile()">删除文件</button></div><p id="compareMaterialFileHint" class="muted small" style="margin-bottom:0">${renderCompareMaterialFileHintHtml()}</p></div><div class="grid two"><div><label>视频时长</label><select id="duration" onchange="onDurationChange(this.value)">${[
         { value: '60秒', label: '60秒' },
         { value: '90秒', label: '90秒' },
         { value: '120秒', label: '120秒' },
@@ -712,6 +727,35 @@ function ruleDetail(i) {
   );
 }
 
+function isCompareFramework(scriptType) {
+  return scriptType === 'framework_1' || scriptType === 'framework_4';
+}
+
+function renderCompareMaterialFileHintHtml() {
+  const file = scriptDraft.compareMaterialFile;
+  if (!file) {
+    return '支持上传 .txt / .md / .csv / .pdf / .docx / .xlsx / .xls / 图片（png/jpg/webp/bmp）对比产品资料';
+  }
+  const lower = file.name.toLowerCase();
+  const isImage = /\.(png|jpe?g|webp|bmp)$/.test(lower);
+  if (scriptDraft.compareMaterialFileParsing) {
+    return isImage
+      ? `正在使用视觉模型解析对比产品图片：<b>${esc(file.name)}</b>，请稍候…`
+      : `正在解析对比产品文档：<b>${esc(file.name)}</b>，请稍候…`;
+  }
+  const isRichDoc = /\.(pdf|docx?|xlsx?)$/.test(lower);
+  if (isImage) {
+    return scriptDraft.compareMaterialFileParsed
+      ? `已解析对比产品图片：<b>${esc(file.name)}</b>（内容已填充至上方文本框，可直接预览或修改）`
+      : `已选择对比产品图片附件：<b>${esc(file.name)}</b>`;
+  }
+  return isRichDoc
+    ? scriptDraft.compareMaterialFileParsed
+      ? `已解析对比产品文档：<b>${esc(file.name)}</b>（内容已填充至上方文本框，可直接预览或修改）`
+      : `已选择对比产品文档附件：<b>${esc(file.name)}</b>`
+    : `已加载对比产品文本文件：<b>${esc(file.name)}</b>`;
+}
+
 function renderMaterialFileHintHtml() {
   const file = scriptDraft.materialFile;
   if (!file) {
@@ -796,6 +840,10 @@ function onMaterialTextInput(val) {
 }
 
 function onFileDragOver(event, zone) {
+  if (zone && zone.tagName === 'TEXTAREA') {
+    const types = event.dataTransfer?.types ? Array.from(event.dataTransfer.types) : [];
+    if (!types.includes('Files')) return;
+  }
   event.preventDefault();
   event.stopPropagation();
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
@@ -805,6 +853,9 @@ function onFileDragOver(event, zone) {
 }
 
 function onFileDragLeave(event, zone) {
+  if (zone && zone.tagName === 'TEXTAREA' && !zone.classList.contains('drag-over')) {
+    return;
+  }
   event.preventDefault();
   event.stopPropagation();
   if (zone && (!event.relatedTarget || !zone.contains(event.relatedTarget))) {
@@ -813,19 +864,25 @@ function onFileDragLeave(event, zone) {
 }
 
 async function onFileDrop(event, zone, kind) {
+  const files = event.dataTransfer?.files;
+  if (zone && zone.tagName === 'TEXTAREA' && (!files || !files.length)) {
+    zone.classList.remove('drag-over');
+    return;
+  }
   event.preventDefault();
   event.stopPropagation();
   if (zone) zone.classList.remove('drag-over');
 
-  const files = event.dataTransfer?.files;
   if (!files || !files.length) return;
   const file = files[0];
 
   const isMaterial = kind === 'material';
-  const inputEl = $(isMaterial ? 'materialFile' : 'customRulesFile');
-  const acceptExts = isMaterial
-    ? ['.txt', '.md', '.csv', '.pdf', '.docx', '.xlsx', '.xls', '.png', '.jpg', '.jpeg', '.webp', '.bmp']
-    : ['.txt', '.md', '.json', '.csv', '.pdf', '.docx', '.xlsx', '.xls'];
+  const isCompareMaterial = kind === 'compare_material';
+  const inputEl = $(isMaterial ? 'materialFile' : isCompareMaterial ? 'compareMaterialFile' : 'customRulesFile');
+  const acceptExts =
+    isMaterial || isCompareMaterial
+      ? ['.txt', '.md', '.csv', '.pdf', '.docx', '.xlsx', '.xls', '.png', '.jpg', '.jpeg', '.webp', '.bmp']
+      : ['.txt', '.md', '.json', '.csv', '.pdf', '.docx', '.xlsx', '.xls'];
   const lowerName = (file.name || '').toLowerCase();
   if (!acceptExts.some(ext => lowerName.endsWith(ext))) {
     toast(`不支持的文件格式，支持：${acceptExts.join(' / ')}`);
@@ -846,6 +903,8 @@ async function onFileDrop(event, zone, kind) {
   const target = inputEl && inputEl.files?.[0] ? inputEl : { files: [file], value: '' };
   if (isMaterial) {
     await readMaterial(target);
+  } else if (isCompareMaterial) {
+    await readCompareMaterial(target);
   } else {
     await readCustomRules(target);
   }
@@ -897,6 +956,83 @@ async function readMaterial(e) {
       $('generateBtn').textContent = '生成脚本';
     }
   }
+}
+
+function onCompareMaterialTextInput(val) {
+  scriptDraft.compareMaterial = val;
+}
+
+function updateCompareMaterialFileUI() {
+  const hint = $('compareMaterialFileHint');
+  if (hint) hint.innerHTML = renderCompareMaterialFileHintHtml();
+  const clearBtn = $('clearCompareMaterialFileBtn');
+  if (clearBtn) clearBtn.style.display = scriptDraft.compareMaterialFile ? '' : 'none';
+}
+
+async function readCompareMaterial(e) {
+  const file = e.files?.[0];
+  scriptDraft.compareMaterialFile = file || null;
+  scriptDraft.compareMaterialFileParsed = false;
+  scriptDraft.compareMaterialFileParsing = false;
+  if (!file) {
+    updateCompareMaterialFileUI();
+    return;
+  }
+  // 复用既有 POST /api/scripts (action='parse_reference') 文档预解析接口
+  scriptDraft.compareMaterialFileParsing = true;
+  updateCompareMaterialFileUI();
+  if ($('generateBtn')) {
+    $('generateBtn').disabled = true;
+    $('generateBtn').textContent = '解析对比文档中…';
+  }
+  try {
+    const formData = new FormData();
+    formData.append('action', 'parse_reference');
+    formData.append('reference_file', file);
+    const resp = await apiFetch('/api/scripts', {
+      method: 'POST',
+      body: formData
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
+      throw new Error(`${data.error || `解析失败（HTTP ${resp.status}）`}${reqId ? ` [ID: ${reqId}]` : ''}`);
+    }
+    scriptDraft.compareMaterial = data.text || '';
+    scriptDraft.compareMaterialFileParsed = true;
+    if ($('compareMaterial')) $('compareMaterial').value = scriptDraft.compareMaterial;
+    toast(`已解析对比产品文档：${file.name}（共 ${data.char_count || scriptDraft.compareMaterial.length} 字）`);
+  } catch (err) {
+    scriptDraft.compareMaterialFile = null;
+    scriptDraft.compareMaterialFileParsed = false;
+    if ($('compareMaterialFile')) $('compareMaterialFile').value = '';
+    toast(err.message || '对比产品文档解析失败，请检查文件格式或后端服务');
+  } finally {
+    scriptDraft.compareMaterialFileParsing = false;
+    updateCompareMaterialFileUI();
+    if ($('generateBtn') && !generating) {
+      $('generateBtn').disabled = false;
+      $('generateBtn').textContent = '生成脚本';
+    }
+  }
+}
+
+function clearCompareMaterialFile() {
+  const prev = scriptDraft.compareMaterialFile;
+  const wasParsed = scriptDraft.compareMaterialFileParsed;
+  scriptDraft.compareMaterialFile = null;
+  scriptDraft.compareMaterialFileParsed = false;
+  scriptDraft.compareMaterialFileParsing = false;
+  if ($('compareMaterialFile')) $('compareMaterialFile').value = '';
+  if (prev) {
+    const lower = prev.name.toLowerCase();
+    if (wasParsed || (!lower.endsWith('.pdf') && !lower.endsWith('.docx') && !lower.endsWith('.doc'))) {
+      scriptDraft.compareMaterial = '';
+      if ($('compareMaterial')) $('compareMaterial').value = '';
+    }
+  }
+  updateCompareMaterialFileUI();
+  toast('已删除上传的对比产品参考资料文件');
 }
 
 function clearMaterialFile() {
@@ -1163,6 +1299,10 @@ function toggleScriptType(val) {
     hint.textContent = text;
     hint.style.display = text ? '' : 'none';
   }
+  const cmpWrap = $('compareMaterialWrap');
+  if (cmpWrap) {
+    cmpWrap.style.display = isCompareFramework(scriptDraft.scriptType) ? '' : 'none';
+  }
 }
 
 function onDurationChange(val) {
@@ -1219,9 +1359,29 @@ async function generate() {
     return;
   }
 
+  let finalReferenceText = referenceText;
+  if (isCompareFramework(scriptType)) {
+    const compareText = ($('compareMaterial')?.value || scriptDraft.compareMaterial || '').trim();
+    const compareFile = scriptDraft.compareMaterialFile || $('compareMaterialFile')?.files?.[0] || null;
+    scriptDraft.compareMaterial = compareText;
+    scriptDraft.compareMaterialFile = compareFile;
+    if (scriptDraft.compareMaterialFileParsing) {
+      toast('对比产品资料正在解析中，请稍候片刻再生成');
+      return;
+    }
+    if (!compareText && !compareFile) {
+      toast('选择多产品对比框架时，请先填写或上传对比产品参考资料');
+      if ($('compareMaterial')) $('compareMaterial').focus();
+      return;
+    }
+    if (compareText) {
+      finalReferenceText = `【主推产品参考资料】\n${referenceText || '（见附件）'}\n\n【对比产品参考资料】\n${compareText}`;
+    }
+  }
+
   const formData = new FormData();
   formData.append('target_question', targetQuestion);
-  formData.append('reference_text', referenceText);
+  formData.append('reference_text', finalReferenceText);
   // 若文件已预解析并填入文本框，以用户当前文本框（可能已人工校对）为准，不再重复上传二进制文件
   if (referenceFile && !scriptDraft.materialFileParsed) {
     formData.append('reference_file', referenceFile);
@@ -1336,11 +1496,16 @@ async function startNewScriptTask() {
   scriptDraft.materialFile = null;
   scriptDraft.materialFileParsed = false;
   scriptDraft.materialFileParsing = false;
+  scriptDraft.compareMaterial = '';
+  scriptDraft.compareMaterialFile = null;
+  scriptDraft.compareMaterialFileParsed = false;
+  scriptDraft.compareMaterialFileParsing = false;
   scriptDraft.ruleFiles = [];
   scriptDraft.customRuleFiles = [];
   scriptDraft.manualRules = [];
   state.customRules = [];
   state.scripts = [];
+  resetDiagnosisState();
   render();
   toast('已新建任务，可开始新的脚本创作');
 }
@@ -1511,6 +1676,9 @@ function loadHistoryScript(idx) {
     diagState.scriptVersion = 1;
     diagState.scriptApproved = false;
     diagState.scriptReview = null;
+    diagState.shotItems = [];
+    diagState.shotChecks = {};
+    diagState.videoTitle = '';
     render();
   } else {
     refreshGeneratedScriptsUI();
@@ -1918,12 +2086,11 @@ if (!localStorage.geoV7ChartSeeded) {
 // 脚本诊断（page=5）与视频诊断（page=6）模块
 // ==========================================
 const diagState = {
-  scriptIndex: -1, // -1 表示自由粘贴/独立诊断，>=0 表示关联 state.scripts[i]
+  scriptIndex: null, // null 表示尚未初始化，-1 表示用户主动选择自由粘贴/独立诊断，>=0 表示关联 state.scripts[i]
   scriptText: '',
   scriptVersion: 1,
   scriptApproved: false,
-  scriptReview: null, // [{rule, source, loc, line_start, line_end, ok, manual, evidence, why, advice, fix}]
-  scriptSummary: null, // {verdict, compliance, leverage_suggestions, tips}
+  scriptReview: null, // [{rule, loc, line_start, line_end, ok, why, advice}]
   scriptModel: '',
   scriptBusy: false,
   onlyIssuesScript: false,
@@ -1936,11 +2103,7 @@ const diagState = {
   videoSeconds: 0,
   videoTitle: '',
   videoApproved: false,
-  videoReview: null, // [{rule, source, is_global, start, end, loc, ok, manual, evidence, why, advice, manualVerified}]
-  videoSummary: null,
-  videoScope: '',
-  videoTranscript: '',
-  videoCacheHit: '',
+  videoReview: null, // [{rule, source, start, loc, ok, manual, why, advice, manualVerified}]
   videoModel: '',
   videoBusy: false,
   onlyIssuesVideo: false
@@ -1950,12 +2113,11 @@ function resetDiagnosisState() {
   if (diagState.videoFileUrl) {
     URL.revokeObjectURL(diagState.videoFileUrl);
   }
-  diagState.scriptIndex = -1;
+  diagState.scriptIndex = null;
   diagState.scriptText = '';
   diagState.scriptVersion = 1;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
-  diagState.scriptSummary = null;
   diagState.scriptModel = '';
   diagState.scriptBusy = false;
   diagState.onlyIssuesScript = false;
@@ -1969,10 +2131,6 @@ function resetDiagnosisState() {
   diagState.videoTitle = '';
   diagState.videoApproved = false;
   diagState.videoReview = null;
-  diagState.videoSummary = null;
-  diagState.videoScope = '';
-  diagState.videoTranscript = '';
-  diagState.videoCacheHit = '';
   diagState.videoModel = '';
   diagState.videoBusy = false;
   diagState.onlyIssuesVideo = false;
@@ -1992,19 +2150,28 @@ function openScriptInDiagnosis(idx) {
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
   diagState.onlyIssuesScript = false;
+  diagState.shotItems = [];
+  diagState.shotChecks = {};
+  diagState.videoTitle = '';
   go(5);
 }
 
 function selectDiagnosisScript(val) {
   const idx = Number(val);
-  diagState.scriptIndex = idx;
-  if (idx >= 0 && state.scripts[idx]) {
-    diagState.scriptText = state.scripts[idx].text || '';
+  const prevIdx = diagState.scriptIndex;
+  diagState.scriptIndex = Number.isNaN(idx) ? -1 : idx;
+  if (diagState.scriptIndex >= 0 && state.scripts[diagState.scriptIndex]) {
+    diagState.scriptText = state.scripts[diagState.scriptIndex].text || '';
+  } else if (diagState.scriptIndex === -1 && prevIdx !== null && prevIdx >= 0) {
+    diagState.scriptText = '';
   }
   diagState.scriptVersion = 1;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
   diagState.onlyIssuesScript = false;
+  diagState.shotItems = [];
+  diagState.shotChecks = {};
+  diagState.videoTitle = '';
   render();
 }
 
@@ -2014,12 +2181,23 @@ function onDiagDraftInput(val) {
   if (diagState.scriptIndex >= 0 && state.scripts[diagState.scriptIndex]) {
     state.scripts[diagState.scriptIndex].text = val;
   }
+  let clearedReview = false;
   if (diagState.scriptReview) {
     diagState.scriptVersion += 1;
     diagState.scriptReview = null;
+    clearedReview = true;
   }
   if ($('diagCountText')) $('diagCountText').textContent = val.trim().length + ' 字';
   if ($('diagVersionTag')) $('diagVersionTag').textContent = `V${diagState.scriptVersion} · 待诊断`;
+  if ($('diagApproveBtn')) $('diagApproveBtn').disabled = !val.trim() || diagState.scriptBusy;
+  if (clearedReview) {
+    if ($('reviewPanel')) $('reviewPanel').innerHTML = renderScriptReviewPanel();
+    const runBtn = $('diagRunBtn');
+    if (runBtn) {
+      runBtn.className = 'primary';
+      runBtn.innerHTML = `${icon('refresh')} 开始脚本诊断`;
+    }
+  }
 }
 
 function showActiveRulesModal() {
@@ -2154,8 +2332,8 @@ function removeDiagManualRule(idx) {
 }
 
 function renderScriptDiagnosisPage() {
-  // 若尚未手动选择但当前任务有刚生成的脚本，默认带入第 1 条
-  if (diagState.scriptIndex === -1 && !diagState.scriptText && state.scripts.length) {
+  // 仅在首次未选择（null）且文本框为空时默认带入第 1 条脚本；若用户主动选择自由粘贴（-1），不覆盖
+  if (diagState.scriptIndex === null && !diagState.scriptText && state.scripts.length) {
     diagState.scriptIndex = 0;
     diagState.scriptText = state.scripts[0].text || '';
   }
@@ -2164,11 +2342,11 @@ function renderScriptDiagnosisPage() {
   const totalCustomRules = ruleFileCount + manualRuleCount;
   const topActions = `<button onclick="openDiagRulesModal()">${icon('upload')} ${
     totalCustomRules ? `管理规则（${totalCustomRules}）` : '上传规则文件'
-  }</button><button onclick="openScriptHistory()">从历史脚本载入</button><button class="primary" onclick="go(4)">返回脚本生成</button>`;
+  }</button><button onclick="openScriptDiagHistory()">诊断历史</button><button onclick="openScriptHistory()">从历史脚本载入</button><button class="primary" onclick="go(4)">返回脚本生成</button>`;
   const headerHtml = head('脚本诊断', '对照 GEO 规则与上传规则文档检查脚本问题，获取可执行修改建议并定稿。', topActions);
 
   const scriptOptions = [
-    `<option value="-1" ${diagState.scriptIndex < 0 ? 'selected' : ''}>自由粘贴 / 独立诊断脚本</option>`,
+    `<option value="-1" ${diagState.scriptIndex === null || diagState.scriptIndex < 0 ? 'selected' : ''}>自由粘贴 / 独立诊断脚本</option>`,
     ...state.scripts.map(
       (s, i) => `<option value="${i}" ${diagState.scriptIndex === i ? 'selected' : ''}>本次生成脚本 ${i + 1}（${esc(s.duration || '60秒')}）</option>`
     )
@@ -2196,35 +2374,20 @@ function renderScriptDiagnosisPage() {
   const bottomHtml = `<div id="bottom"><span class="muted small">${
     diagState.scriptApproved
       ? '脚本已确认定稿，可按定稿拍摄并进入「视频诊断」上传成片。'
-      : '诊断建议供编导参考，可直接采纳或手工修订，确认后进入视频诊断。'
+      : '诊断建议供编导参考，可按建议手工修订脚本，确认后进入视频诊断。'
   }</span><div class="row">${
     diagState.scriptApproved
       ? '<button onclick="unlockDiagScript()">修改定稿</button><button class="primary" onclick="go(6)">进入视频诊断 →</button>'
-      : `<button class="${diagState.scriptReview ? '' : 'primary'}" onclick="runScriptDiagnosis()" ${
+      : `<button id="diagRunBtn" class="${diagState.scriptReview ? '' : 'primary'}" onclick="runScriptDiagnosis()" ${
           diagState.scriptBusy ? 'disabled' : ''
         }>${icon('refresh')} ${
           diagState.scriptBusy ? '诊断中…' : diagState.scriptReview ? '重新诊断' : '开始脚本诊断'
-        }</button><button class="primary" onclick="approveDiagScript()" ${
+        }</button><button id="diagApproveBtn" class="primary" onclick="approveDiagScript()" ${
           !diagState.scriptText.trim() || diagState.scriptBusy ? 'disabled' : ''
         }>${icon('check')} 编导确认，进入视频诊断</button>`
   }</div></div>`;
 
   return headerHtml + scopeHtml + `<div class="columns">${leftPanel}${rightPanel}</div>` + bottomHtml;
-}
-
-function renderDiagSummaryBox(summary) {
-  if (!summary || (!summary.verdict && !summary.compliance && !(summary.leverage_suggestions || []).length)) {
-    return '';
-  }
-  const sugs = Array.isArray(summary.leverage_suggestions) ? summary.leverage_suggestions.filter(Boolean) : [];
-  const tips = Array.isArray(summary.tips) ? summary.tips.filter(Boolean) : [];
-  return `<div class="diagSummaryBox">${
-    summary.verdict ? `<div class="diagVerdict"><b>诊断结论：</b>${esc(summary.verdict)}</div>` : ''
-  }${summary.compliance ? `<div class="diagCompliance"><b>合规判定：</b>${esc(summary.compliance)}</div>` : ''}${
-    sugs.length
-      ? `<div class="diagLeverage"><b>优先优化（按提升杠杆）：</b><ul>${sugs.map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>`
-      : ''
-  }${tips.length ? `<div class="diagTips muted small">${tips.map(t => esc(t)).join(' ｜ ')}</div>` : ''}</div>`;
 }
 
 function locateScriptLines(lineStart, lineEnd) {
@@ -2253,39 +2416,30 @@ function renderScriptReviewPanel() {
     return `<div class="blank">${icon('doc')}<h2>脚本待诊断</h2><p class="muted">在左侧确认或粘贴脚本内容后，点击下方「开始脚本诊断」。</p></div>`;
   }
   const issues = rows.filter(r => !r.ok).length;
-  const pending = rows.filter(r => r.manual && !r.ok).length;
   const visible = rows.filter(r => !diagState.onlyIssuesScript || !r.ok);
   return `<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_脚本诊断报告.md', buildDiagMarkdown(false))">${icon(
     'collect'
-  )} 导出 .md</button></div></div>${renderDiagSummaryBox(diagState.scriptSummary)}<div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div><div class="row filtersD"><button class="${
     !diagState.onlyIssuesScript ? 'chosen' : ''
   }" onclick="setDiagFilter(false, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesScript ? 'chosen' : ''
-  }" onclick="setDiagFilter(false, true)"><i class="dot warn"></i>${pending ? '待处理' : '建议修改'} ${issues}</button><span><i class="dot"></i>符合 ${
+  }" onclick="setDiagFilter(false, true)"><i class="dot warn"></i>建议修改 ${issues}</button><span><i class="dot"></i>符合 ${
     rows.length - issues
-  }</span></div><table class="checks"><thead><tr><th>GEO 规则 / 位置</th><th>证据与问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
+  }</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 位置</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
     .map(r => {
-      const origIdx = rows.indexOf(r);
-      const isCustom = r.source && !String(r.source).includes('内置');
-      const dotCls = r.ok ? '' : r.manual ? 'pending' : 'warn';
+      const dotCls = r.ok ? '' : 'warn';
       const locBtn = r.line_start
         ? `<button type="button" class="link loc" onclick="locateScriptLines(${Number(r.line_start) || 1}, ${
             Number(r.line_end) || Number(r.line_start) || 1
           })">${esc(r.loc)}</button>`
         : `<span class="muted loc">${esc(r.loc)}</span>`;
-      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locBtn}${
-        isCustom ? `<span class="customMark">${esc(r.source)}</span>` : ''
-      }</td><td>${r.evidence ? `<div class="evidenceQuote">证据：${esc(r.evidence)}</div>` : ''}${
-        r.manual && !r.ok ? '<span class="manualFlag">待核对</span> ' : ''
-      }${esc(r.why)}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice)}${
-        !r.ok && r.fix && !diagState.scriptApproved
-          ? `<div><button class="link apply" onclick="applyDiagFix(${origIdx})">追加参考句</button></div>`
-          : ''
-      }</td></tr>`;
+      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locBtn}</td><td>${esc(
+        r.why
+      )}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice)}</td></tr>`;
     })
-    .join('')}</tbody></table>${
+    .join('')}</tbody></table></div>${
     diagState.onlyIssuesScript && !issues ? '<p class="empty">没有待修改项，全部符合 GEO 规范！</p>' : ''
   }<div class="footnote">诊断引擎：${esc(diagState.scriptModel || 'GEO 规则引擎')} · 点击位置行号可在左侧高亮原文。</div>`;
 }
@@ -2313,7 +2467,6 @@ async function runScriptDiagnosis() {
       throw new Error(data.error || `诊断失败（HTTP ${resp.status}）`);
     }
     diagState.scriptReview = data.items || [];
-    diagState.scriptSummary = data.summary || null;
     diagState.scriptModel = data.model || '';
     diagState.onlyIssuesScript = false;
     toast(`脚本诊断完成（共检查 ${diagState.scriptReview.length} 项）`);
@@ -2325,27 +2478,33 @@ async function runScriptDiagnosis() {
   }
 }
 
-function applyDiagFix(idx) {
-  const row = diagState.scriptReview?.[idx];
-  if (!row || !row.fix || diagState.scriptApproved) return;
-  diagState.scriptText = (diagState.scriptText || '').trim() + '\n\n' + row.fix;
-  if (diagState.scriptIndex >= 0 && state.scripts[diagState.scriptIndex]) {
-    state.scripts[diagState.scriptIndex].text = diagState.scriptText;
-  }
-  diagState.scriptVersion += 1;
-  render();
-  toast('已将参考优化句追加至脚本末尾，可按需调整位置后重新诊断');
-}
-
-function approveDiagScript() {
+async function approveDiagScript() {
   if (!diagState.scriptText.trim()) return;
   diagState.scriptApproved = true;
+  // 若关联了已入库脚本，同步将诊断页修订后的定稿正文写回数据库，避免刷新丢失
+  const linked = diagState.scriptIndex >= 0 ? state.scripts[diagState.scriptIndex] : null;
+  if (linked && linked.id !== null && linked.id !== undefined) {
+    try {
+      await apiFetch('/api/scripts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: linked.id, text: diagState.scriptText })
+      });
+    } catch (e) {
+      // 同步失败不阻塞进入视频诊断
+    }
+  }
   if (!diagState.videoTitle) {
-    const firstLine = diagState.scriptText
-      .split('\n')
-      .map(s => s.trim())
-      .find(s => s && !/^发布文案与话题[：:]?$/.test(s) && !s.startsWith('#'));
-    if (firstLine) diagState.videoTitle = firstLine.slice(0, 60);
+    const titleMatch = diagState.scriptText.match(/^\s*标题\s*[：:]\s*(.+)$/m);
+    if (titleMatch && titleMatch[1].trim()) {
+      diagState.videoTitle = titleMatch[1].trim().slice(0, 60);
+    } else {
+      const firstLine = diagState.scriptText
+        .split('\n')
+        .map(s => s.trim())
+        .find(s => s && !/^发布文案与话题[：:]?$/.test(s) && !s.startsWith('#'));
+      if (firstLine) diagState.videoTitle = firstLine.slice(0, 60);
+    }
   }
   go(6);
   toast('编导已确认脚本定稿，可上传成片进行视频诊断');
@@ -2367,31 +2526,152 @@ function setDiagFilter(isVideo, onlyIssues) {
 
 function buildDiagMarkdown(isVideo) {
   const rows = (isVideo ? diagState.videoReview : diagState.scriptReview) || [];
-  const summary = isVideo ? diagState.videoSummary : diagState.scriptSummary;
   const clean = t => String(t || '').replaceAll('|', '\\|').replace(/\r?\n/g, ' ');
   const lines = [
     `# GEO ${isVideo ? '视频' : '脚本'}诊断报告`,
     '',
     ...(isVideo ? [`成片：${clean(diagState.videoName)} ｜ 拟发布标题：${clean(diagState.videoTitle)}`, ''] : []),
-    ...(isVideo && diagState.videoScope ? [`> ${clean(diagState.videoScope)}`, ''] : []),
-    ...(summary?.verdict ? [`**总体结论**：${clean(summary.verdict)}`, ''] : []),
-    ...(summary?.compliance ? [`**合规判定**：${clean(summary.compliance)}`, ''] : []),
-    `| GEO 规则 | 来源 | ${isVideo ? '时间段' : '位置'} | 结果 | 证据与说明 | 修改建议 |`,
-    '| --- | --- | --- | --- | --- | --- |',
-    ...rows.map(r => {
-      const statusText = r.ok ? (r.manualVerified ? '符合（编导已核对）' : '符合') : r.manual ? '待核对' : '建议修改';
-      const whyText = r.manualVerified
-        ? '编导回看成片已人工确认符合。'
-        : (r.evidence ? `证据：${r.evidence}；` : '') + (r.why || '');
-      const adviceText = r.ok ? '保留' : r.advice;
-      return `| ${clean(r.rule)} | ${clean(r.source || '内置GEO')} | ${clean(r.loc)} | ${statusText} | ${clean(whyText)} | ${clean(adviceText)} |`;
-    }),
-    ...(Array.isArray(summary?.leverage_suggestions) && summary.leverage_suggestions.length
-      ? ['', '## 优先优化建议（按提升杠杆）', '', ...summary.leverage_suggestions.map(s => `- ${s}`)]
-      : []),
-    ...(isVideo && diagState.videoTranscript ? ['', '## 口播转写原文', '', diagState.videoTranscript] : [])
+    ...(isVideo
+      ? [
+          '| GEO 规则 | 时间段 | 结果 | 问题说明 | 修改建议 |',
+          '| --- | --- | --- | --- | --- |',
+          ...rows.map(r => {
+            const statusText = r.ok ? '符合' : '建议修改';
+            const adviceText = r.ok ? '保留' : r.advice;
+            return `| ${clean(r.rule)} | ${clean(r.loc)} | ${statusText} | ${clean(r.why || '')} | ${clean(adviceText)} |`;
+          })
+        ]
+      : [
+          '| GEO 规则 | 位置 | 结果 | 问题说明 | 修改建议 |',
+          '| --- | --- | --- | --- | --- |',
+          ...rows.map(r => {
+            const statusText = r.ok ? '符合' : '建议修改';
+            const adviceText = r.ok ? '保留' : r.advice;
+            return `| ${clean(r.rule)} | ${clean(r.loc)} | ${statusText} | ${clean(r.why || '')} | ${clean(adviceText)} |`;
+          })
+        ])
   ];
   return lines.join('\n');
+}
+
+let scriptDiagHistoryCache = [];
+let videoDiagHistoryCache = [];
+
+async function openScriptDiagHistory(nextScope) {
+  const isAdmin = currentUser?.role === 'admin';
+  const activeScope = isAdmin ? nextScope || historyScope || 'all' : 'mine';
+  if (isAdmin && nextScope) historyScope = nextScope;
+  try {
+    const resp = await apiFetch(`/api/diagnosis/script?limit=50&scope=${encodeURIComponent(activeScope)}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || `加载失败（HTTP ${resp.status}）`);
+    scriptDiagHistoryCache = Array.isArray(data.records) ? data.records : [];
+    const scopeBar = isAdmin
+      ? `<div class="row" style="gap:8px;margin:10px 0"><button class="${
+          activeScope === 'all' ? 'primary' : ''
+        }" onclick="openScriptDiagHistory('all')">全部用户历史</button><button class="${
+          activeScope === 'mine' ? 'primary' : ''
+        }" onclick="openScriptDiagHistory('mine')">仅看我的历史</button></div>`
+      : '';
+    if (!scriptDiagHistoryCache.length) {
+      modal('脚本诊断历史', scopeBar + '<div class="empty">暂无脚本诊断记录</div>');
+      return;
+    }
+    const listHtml = scriptDiagHistoryCache
+      .map((rec, idx) => {
+        const items = Array.isArray(rec.items) ? rec.items : [];
+        const issues = Number(rec.issues_count ?? items.filter(x => !x.ok).length);
+        const snippet = String(rec.script_text || '').replace(/\s+/g, ' ').slice(0, 90);
+        const ownerTag = isAdmin && rec.user_id ? `<span class="tag">${esc(rec.user_id)}</span>` : '';
+        return `<div class="ruleLine"><div class="row between" style="gap:8px;flex-wrap:wrap"><div class="row" style="gap:6px;flex-wrap:wrap">${ownerTag}<b>#${rec.id}</b><span class="muted small">${esc(
+          rec.created_at || ''
+        )}</span><span class="tag ${issues ? '' : 'green'}">${items.length} 项 · ${
+          issues ? `${issues} 项建议修改` : '全部符合'
+        }</span></div><button type="button" class="link apply" onclick="loadScriptDiagHistory(${idx})">载入查看</button></div><p class="muted small" style="margin:6px 0 0">${esc(
+          snippet
+        )}${String(rec.script_text || '').length > 90 ? '…' : ''}</p></div>`;
+      })
+      .join('');
+    modal('脚本诊断历史', scopeBar + `<div style="max-height:60vh;overflow:auto">${listHtml}</div>`);
+  } catch (err) {
+    toast(err.message || '加载脚本诊断历史失败');
+  }
+}
+
+function loadScriptDiagHistory(idx) {
+  const rec = scriptDiagHistoryCache[idx];
+  if (!rec) return;
+  diagState.scriptIndex = -1;
+  diagState.scriptText = rec.script_text || '';
+  diagState.scriptVersion = 1;
+  diagState.scriptApproved = false;
+  diagState.scriptReview = Array.isArray(rec.items) ? rec.items : [];
+  diagState.scriptModel = rec.model_used || '';
+  diagState.onlyIssuesScript = false;
+  diagState.shotItems = [];
+  diagState.shotChecks = {};
+  diagState.videoTitle = '';
+  closeModal();
+  render();
+  toast(`已载入脚本诊断记录 #${rec.id}`);
+}
+
+async function openVideoDiagHistory(nextScope) {
+  const isAdmin = currentUser?.role === 'admin';
+  const activeScope = isAdmin ? nextScope || historyScope || 'all' : 'mine';
+  if (isAdmin && nextScope) historyScope = nextScope;
+  try {
+    const resp = await apiFetch(`/api/diagnosis/video?limit=50&scope=${encodeURIComponent(activeScope)}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || `加载失败（HTTP ${resp.status}）`);
+    videoDiagHistoryCache = Array.isArray(data.records) ? data.records : [];
+    const scopeBar = isAdmin
+      ? `<div class="row" style="gap:8px;margin:10px 0"><button class="${
+          activeScope === 'all' ? 'primary' : ''
+        }" onclick="openVideoDiagHistory('all')">全部用户历史</button><button class="${
+          activeScope === 'mine' ? 'primary' : ''
+        }" onclick="openVideoDiagHistory('mine')">仅看我的历史</button></div>`
+      : '';
+    if (!videoDiagHistoryCache.length) {
+      modal('视频诊断历史', scopeBar + '<div class="empty">暂无视频诊断记录</div>');
+      return;
+    }
+    const listHtml = videoDiagHistoryCache
+      .map((rec, idx) => {
+        const items = Array.isArray(rec.items) ? rec.items : [];
+        const issues = Number(rec.issues_count ?? items.filter(x => !x.ok).length);
+        const ownerTag = isAdmin && rec.user_id ? `<span class="tag">${esc(rec.user_id)}</span>` : '';
+        return `<div class="ruleLine"><div class="row between" style="gap:8px;flex-wrap:wrap"><div class="row" style="gap:6px;flex-wrap:wrap">${ownerTag}<b>#${rec.id}</b><span class="muted small">${esc(
+          rec.created_at || ''
+        )}</span><span class="tag ${issues ? '' : 'green'}">${items.length} 项 · ${
+          issues ? `${issues} 项建议修改` : '全部符合'
+        }</span></div><button type="button" class="link apply" onclick="viewVideoDiagHistoryDetail(${idx})">查看报告</button></div><p class="muted small" style="margin:6px 0 0">标题：${esc(
+          rec.title || '-'
+        )} ｜ 文件：${esc(rec.filename || '-')}（${fmtVideoStamp(rec.duration_sec || 0)}）</p></div>`;
+      })
+      .join('');
+    modal('视频诊断历史', scopeBar + `<div style="max-height:60vh;overflow:auto">${listHtml}</div>`);
+  } catch (err) {
+    toast(err.message || '加载视频诊断历史失败');
+  }
+}
+
+function viewVideoDiagHistoryDetail(idx) {
+  const rec = videoDiagHistoryCache[idx];
+  if (!rec) return;
+  const items = Array.isArray(rec.items) ? rec.items : [];
+  const rowsHtml = items
+    .map(
+      r =>
+        `<tr><td><div class="ruleTitle"><i class="dot ${r.ok ? '' : 'warn'}"></i>${esc(r.rule)}</div><span class="muted loc">${esc(
+          r.loc || '全片'
+        )}</span></td><td>${esc(r.why || '')}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice || '')}</td></tr>`
+    )
+    .join('');
+  const body = `<div class="row between" style="margin:8px 0 12px;flex-wrap:wrap;gap:8px"><span class="muted small">标题：${esc(
+    rec.title || '-'
+  )} ｜ 文件：${esc(rec.filename || '-')} ｜ ${esc(rec.created_at || '')}</span><button type="button" class="link" onclick="openVideoDiagHistory()">← 返回历史列表</button></div><div class="checksWrap" style="max-height:58vh;overflow:auto"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+  modal(`视频诊断报告 #${rec.id}`, body);
 }
 
 async function generateShootingSheet() {
@@ -2404,8 +2684,10 @@ async function generateShootingSheet() {
     toast('请先在「脚本诊断」确认脚本，或点击右上角上传自定义规则文件');
     return;
   }
+  const isShotModalOpen = () => $('dialog')?.querySelector('.modal h2')?.textContent === '拍摄执行清单';
   diagState.shotBusy = true;
   render();
+  if (isShotModalOpen()) openShootingListModal();
   try {
     const resp = await apiFetch('/api/diagnosis/shooting-sheet', {
       method: 'POST',
@@ -2427,6 +2709,7 @@ async function generateShootingSheet() {
   } finally {
     diagState.shotBusy = false;
     render();
+    if (isShotModalOpen()) openShootingListModal();
   }
 }
 
@@ -2533,31 +2816,13 @@ function openShootingListModal() {
   modal('拍摄执行清单', renderShootingListCard(true));
 }
 
-function toggleVideoManualVerify(idx) {
-  if (diagState.videoApproved) return;
-  const row = diagState.videoReview?.[idx];
-  if (!row) return;
-  if (row.manualVerified) {
-    row.manualVerified = false;
-    row.ok = false;
-  } else {
-    row.manualVerified = true;
-    row.ok = true;
-  }
-  if ($('videoReviewPanel')) {
-    $('videoReviewPanel').innerHTML = renderVideoReviewPanel();
-  } else {
-    render();
-  }
-}
-
 function renderVideoDiagnosisPage() {
   const ruleFileCount = getActiveRuleFiles().length;
   const manualRuleCount = (scriptDraft.manualRules || []).length;
   const totalCustomRules = ruleFileCount + manualRuleCount;
   const topActions = `<button onclick="openDiagRulesModal()">${icon('upload')} ${
     totalCustomRules ? `管理规则（${totalCustomRules}）` : '上传规则文件'
-  }</button><button onclick="openShootingListModal()">${icon('doc')} 查看拍摄清单</button><button onclick="go(5)">查看/编辑脚本</button>`;
+  }</button><button onclick="openVideoDiagHistory()">诊断历史</button><button onclick="openShootingListModal()">${icon('doc')} 查看拍摄清单</button><button onclick="go(5)">查看/编辑脚本</button>`;
   const headerHtml = head('视频诊断', '按拍摄执行清单核对定稿并上传成片，结合拟发布标题、脚本与关键帧画面进行 GEO 诊断。', topActions);
 
   const scriptDetails = diagState.scriptText
@@ -2600,7 +2865,7 @@ function renderVideoDiagnosisPage() {
   const rightPanel = `<section class="card" id="videoReviewPanel">${renderVideoReviewPanel()}</section>`;
 
   const bottomHtml = `<div id="bottom"><span class="muted small">${
-    diagState.videoApproved ? '成片已确认，可准备发布。' : '点击诊断结果中的时间段可直接跳转定位到对应画面，支持编导人工确认核对。'
+    diagState.videoApproved ? '成片已确认，可准备发布。' : '点击诊断结果中的时间段可直接跳转定位到对应画面。'
   }</span><div class="row">${
     diagState.videoApproved
       ? '<button onclick="diagState.videoApproved=false;render()">重新编辑成片</button>'
@@ -2625,60 +2890,34 @@ function renderVideoReviewPanel() {
     return `<div class="blank">${icon('video')}<h2>成片待诊断</h2><p class="muted">填写拟发布标题后，点击下方「开始视频诊断」启动全片抽帧 + 口播转写双轨 GEO 诊断。</p></div>`;
   }
   const issues = rows.filter(r => !r.ok).length;
-  const pending = rows.filter(r => r.manual && !r.ok).length;
   const visible = rows.filter(r => !diagState.onlyIssuesVideo || !r.ok);
-  const scopeHtml = diagState.videoScope
-    ? `<div class="notice" style="margin-bottom:12px;font-size:12px">${esc(diagState.videoScope)}${
-        diagState.videoCacheHit && diagState.videoCacheHit !== 'none'
-          ? ' <span class="tag uploadTag" style="margin-left:6px">命中缓存</span>'
-          : ''
-      }</div>`
-    : '';
-  const transcriptHtml = diagState.videoTranscript
-    ? `<details style="margin:0 0 12px"><summary class="muted small" style="cursor:pointer">查看口播转写原文（ASR · ${diagState.videoTranscript.length} 字）</summary><div class="scriptPreview" style="max-height:180px;overflow:auto">${esc(
-        diagState.videoTranscript
-      )}</div></details>`
-    : '';
 
   return `<div class="panelHead row between"><h2>${icon('doc')} GEO 视频诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(true))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_视频诊断报告.md', buildDiagMarkdown(true))">${icon(
     'collect'
-  )} 导出 .md</button></div></div>${scopeHtml}${renderDiagSummaryBox(diagState.videoSummary)}${transcriptHtml}<div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div><div class="row filtersD"><button class="${
     !diagState.onlyIssuesVideo ? 'chosen' : ''
   }" onclick="setDiagFilter(true, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesVideo ? 'chosen' : ''
-  }" onclick="setDiagFilter(true, true)"><i class="dot warn"></i>${pending ? '待处理' : '建议修改'} ${issues}</button><span><i class="dot"></i>符合 ${
+  }" onclick="setDiagFilter(true, true)"><i class="dot warn"></i>建议修改 ${issues}</button><span><i class="dot"></i>符合 ${
     rows.length - issues
-  }</span></div><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>证据与问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
+  }</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
     .map(r => {
-      const origIdx = rows.indexOf(r);
-      const isCustom = r.source && !String(r.source).includes('内置');
-      const dotCls = r.ok ? '' : r.manual ? 'pending' : 'warn';
-      const locHtml = r.is_global
+      const dotCls = r.ok ? '' : 'warn';
+      const nonSeekable = r.loc === '全片' || r.loc === '拟发布标题';
+      const locHtml = nonSeekable
         ? `<span class="muted loc">${esc(r.loc)}</span>`
         : `<button class="link loc" onclick="seekDiagnosisVideo(${Number(r.start) || 0})">${icon('play')}${esc(
             r.loc
           )}</button>`;
-      const whyHtml =
-        (r.evidence ? `<div class="evidenceQuote">证据：${esc(r.evidence)}</div>` : '') +
-        (r.manualVerified
-          ? '<span class="manualFlag">编导已核对</span> ' + esc(r.why)
-          : r.manual && !r.ok
-          ? '<span class="manualFlag">待核对</span> ' + esc(r.why)
-          : esc(r.why));
-      const verifyBtn = !diagState.videoApproved && (!r.ok || r.manualVerified)
-        ? `<div><button type="button" class="link apply" onclick="toggleVideoManualVerify(${origIdx})">${
-            r.manualVerified ? '撤销核对' : '确认符合'
-          }</button></div>`
-        : '';
-      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locHtml}${
-        isCustom ? `<span class="customMark">${esc(r.source)}</span>` : ''
-      }</td><td>${whyHtml}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice)}${verifyBtn}</td></tr>`;
+      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locHtml}</td><td>${esc(
+        r.why
+      )}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice)}</td></tr>`;
     })
-    .join('')}</tbody></table>${
-    diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待处理项，成片符合 GEO 规范！</p>' : ''
-  }<div class="footnote">终审引擎：${esc(diagState.videoModel || 'GEO 双轨引擎')} · 点击时间段可定位画面，支持编导人工确认符合。</div>`;
+    .join('')}</tbody></table></div>${
+    diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待修改项，成片符合 GEO 规范！</p>' : ''
+  }<div class="footnote">终审引擎：${esc(diagState.videoModel || 'GEO 双轨引擎')} · 点击时间段可定位画面。</div>`;
 }
 
 function pickDiagnosisVideo(file) {
@@ -2698,12 +2937,18 @@ function pickDiagnosisVideo(file) {
   diagState.videoSeconds = 0;
   diagState.videoApproved = false;
   diagState.videoReview = null;
-  diagState.videoSummary = null;
-  diagState.videoScope = '';
-  diagState.videoTranscript = '';
-  diagState.videoCacheHit = '';
-  if (!diagState.videoTitle) {
-    diagState.videoTitle = file.name.replace(/\.[^.]+$/, '');
+  diagState.videoTitle = '';
+  const scriptTitleMatch = String(diagState.scriptText || '').match(/^\s*标题\s*[：:]\s*(.+)$/m);
+  if (scriptTitleMatch && scriptTitleMatch[1].trim()) {
+    diagState.videoTitle = scriptTitleMatch[1].trim();
+  } else {
+    const stem = file.name.replace(/\.[^.]+$/, '').trim();
+    const isHashOrCam =
+      /^[0-9a-f_-]{12,}$/i.test(stem) ||
+      /^(IMG|VID|MOV|CLIP|VIDEO|WX_CAMERA|EXPORT|OUTPUT|FINAL|SCREEN)[_\-\s0-9]*$/i.test(stem);
+    if (stem && !isHashOrCam && /[\u4e00-\u9fff]/.test(stem)) {
+      diagState.videoTitle = stem;
+    }
   }
   render();
 }
@@ -2713,12 +2958,9 @@ function clearDiagnosisVideo() {
   diagState.videoFileObj = null;
   diagState.videoFileUrl = '';
   diagState.videoName = '';
+  diagState.videoTitle = '';
   diagState.videoSeconds = 0;
   diagState.videoReview = null;
-  diagState.videoSummary = null;
-  diagState.videoScope = '';
-  diagState.videoTranscript = '';
-  diagState.videoCacheHit = '';
   diagState.videoApproved = false;
   render();
 }
@@ -2802,16 +3044,20 @@ async function runVideoDiagnosis() {
   try {
     let resp;
     const manualRules = Array.isArray(scriptDraft.manualRules) ? scriptDraft.manualRules : [];
+    const videoEl = $('player');
+    const realDur =
+      videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : diagState.videoSeconds || 60;
     if (diagState.videoFileObj) {
       const fd = new FormData();
       fd.append('video_file', diagState.videoFileObj, diagState.videoName || diagState.videoFileObj.name);
       fd.append('title', title);
-      fd.append('duration', String(diagState.videoSeconds || 60));
+      fd.append('duration', String(realDur));
       fd.append('script_text', diagState.scriptText || '');
       fd.append('extra_rules', JSON.stringify(manualRules));
       resp = await apiFetch('/api/diagnosis/video', { method: 'POST', body: fd });
     } else {
-      const videoEl = $('player');
       let frames = [];
       if (videoEl && videoEl.readyState >= 2) {
         frames = await captureVideoKeyframes(videoEl, 5);
@@ -2822,7 +3068,7 @@ async function runVideoDiagnosis() {
         body: JSON.stringify({
           title,
           filename: diagState.videoName,
-          duration: diagState.videoSeconds || 60,
+          duration: realDur,
           script_text: diagState.scriptText || '',
           extra_rules: manualRules,
           frames
@@ -2834,17 +3080,9 @@ async function runVideoDiagnosis() {
       throw new Error(data.error || `视频诊断失败（HTTP ${resp.status}）`);
     }
     diagState.videoReview = data.items || [];
-    diagState.videoSummary = data.summary || null;
-    diagState.videoScope = data.scope || '';
-    diagState.videoTranscript = data.transcript || '';
-    diagState.videoCacheHit = data.cache_hit || '';
     diagState.videoModel = data.model || '';
     diagState.onlyIssuesVideo = false;
-    toast(
-      `视频诊断完成（${data.cache_hit && data.cache_hit !== 'none' ? '命中缓存，' : ''}检查 ${
-        diagState.videoReview.length
-      } 项）`
-    );
+    toast(`视频诊断完成（共检查 ${diagState.videoReview.length} 项）`);
   } catch (err) {
     toast(err.message || '视频诊断失败，请检查后端服务');
   } finally {

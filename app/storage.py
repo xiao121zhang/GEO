@@ -103,6 +103,19 @@ def _parse_json_list(val) -> list:
         return []
 
 
+def _parse_json_field(val, default):
+    """安全解析数据库中存储的 JSON 字段（支持 dict / list，异常回退 default）。"""
+    if val is None:
+        return default
+    if isinstance(val, type(default)):
+        return val
+    try:
+        parsed = json.loads(val)
+        return parsed if isinstance(parsed, type(default)) else default
+    except (TypeError, json.JSONDecodeError):
+        return default
+
+
 def _format_dt(val) -> str:
     if isinstance(val, datetime):
         return val.strftime("%Y-%m-%d %H:%M:%S")
@@ -322,7 +335,6 @@ def _init_db_once() -> None:
                         script_text MEDIUMTEXT NOT NULL COMMENT '被诊断脚本原文',
                         rule_files_json JSON NOT NULL COMMENT '本次依据的规则文件名列表',
                         model_used VARCHAR(128) NOT NULL DEFAULT '' COMMENT '诊断模型',
-                        summary_json JSON NOT NULL COMMENT '诊断结论与杠杆建议',
                         items_json JSON NOT NULL COMMENT '逐项诊断明细',
                         issues_count INT NOT NULL DEFAULT 0 COMMENT '待处理问题数',
                         created_at DATETIME NOT NULL COMMENT '诊断时间',
@@ -341,10 +353,8 @@ def _init_db_once() -> None:
                         title VARCHAR(255) NOT NULL DEFAULT '' COMMENT '视频拟发布标题',
                         filename VARCHAR(255) NOT NULL DEFAULT '' COMMENT '视频文件名',
                         duration_sec DOUBLE NOT NULL DEFAULT 0 COMMENT '视频时长(秒)',
-                        transcript MEDIUMTEXT NOT NULL COMMENT 'ASR口播转写原文',
                         rule_files_json JSON NOT NULL COMMENT '本次依据的规则文件名列表',
                         model_used VARCHAR(128) NOT NULL DEFAULT '' COMMENT '终审模型',
-                        summary_json JSON NOT NULL COMMENT '诊断结论与杠杆建议',
                         items_json JSON NOT NULL COMMENT '逐项诊断明细',
                         issues_count INT NOT NULL DEFAULT 0 COMMENT '待处理问题数',
                         created_at DATETIME NOT NULL COMMENT '诊断时间',
@@ -356,6 +366,15 @@ def _init_db_once() -> None:
                 )
                 _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
+                cur.execute("SHOW COLUMNS FROM geo_script_diagnosis LIKE 'summary_json'")
+                if cur.fetchone():
+                    cur.execute("ALTER TABLE geo_script_diagnosis DROP COLUMN summary_json")
+                cur.execute("SHOW COLUMNS FROM geo_video_diagnosis LIKE 'summary_json'")
+                if cur.fetchone():
+                    cur.execute("ALTER TABLE geo_video_diagnosis DROP COLUMN summary_json")
+                cur.execute("SHOW COLUMNS FROM geo_video_diagnosis LIKE 'transcript'")
+                if cur.fetchone():
+                    cur.execute("ALTER TABLE geo_video_diagnosis DROP COLUMN transcript")
     else:
         with _connect() as conn:
             conn.executescript(
@@ -404,7 +423,6 @@ def _init_db_once() -> None:
                     script_text TEXT NOT NULL,
                     rule_files_json TEXT NOT NULL,
                     model_used TEXT NOT NULL DEFAULT '',
-                    summary_json TEXT NOT NULL,
                     items_json TEXT NOT NULL,
                     issues_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
@@ -417,10 +435,8 @@ def _init_db_once() -> None:
                     title TEXT NOT NULL DEFAULT '',
                     filename TEXT NOT NULL DEFAULT '',
                     duration_sec REAL NOT NULL DEFAULT 0,
-                    transcript TEXT NOT NULL DEFAULT '',
                     rule_files_json TEXT NOT NULL,
                     model_used TEXT NOT NULL DEFAULT '',
-                    summary_json TEXT NOT NULL,
                     items_json TEXT NOT NULL,
                     issues_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
@@ -428,6 +444,14 @@ def _init_db_once() -> None:
                 """
             )
             _ensure_default_admin_sqlite(conn)
+            sdiag_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_script_diagnosis)").fetchall()}
+            if "summary_json" in sdiag_cols:
+                conn.execute("ALTER TABLE geo_script_diagnosis DROP COLUMN summary_json")
+            vdiag_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_video_diagnosis)").fetchall()}
+            if "summary_json" in vdiag_cols:
+                conn.execute("ALTER TABLE geo_video_diagnosis DROP COLUMN summary_json")
+            if "transcript" in vdiag_cols:
+                conn.execute("ALTER TABLE geo_video_diagnosis DROP COLUMN transcript")
 
 
 def _normalize_user_row(row: dict | None) -> dict | None:
@@ -950,7 +974,6 @@ def save_script_diagnosis(
     script_text: str,
     rule_files: list[str],
     model_used: str,
-    summary: dict,
     items: list[dict],
     issues_count: int,
     task_id: str | None = None,
@@ -962,7 +985,6 @@ def save_script_diagnosis(
     tid = normalize_task_id(task_id)
     now = _now_str()
     rf_json = json.dumps(rule_files or [], ensure_ascii=False)
-    sum_json = json.dumps(summary or {}, ensure_ascii=False)
     items_json = json.dumps(items or [], ensure_ascii=False)
     if _use_mysql():
         with _connect() as conn:
@@ -971,10 +993,10 @@ def save_script_diagnosis(
                     """
                     INSERT INTO geo_script_diagnosis
                         (user_id, task_id, script_text, rule_files_json, model_used,
-                         summary_json, items_json, issues_count, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         items_json, issues_count, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (uid, tid, script_text, rf_json, model_used, sum_json, items_json, int(issues_count), now),
+                    (uid, tid, script_text, rf_json, model_used, items_json, int(issues_count), now),
                 )
                 return int(cur.lastrowid)
     with _connect() as conn:
@@ -982,10 +1004,10 @@ def save_script_diagnosis(
             """
             INSERT INTO geo_script_diagnosis
                 (user_id, task_id, script_text, rule_files_json, model_used,
-                 summary_json, items_json, issues_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 items_json, issues_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (uid, tid, script_text, rf_json, model_used, sum_json, items_json, int(issues_count), now),
+            (uid, tid, script_text, rf_json, model_used, items_json, int(issues_count), now),
         )
         return int(cur.lastrowid)
 
@@ -1015,7 +1037,7 @@ def list_script_diagnosis(
                 cur.execute(
                     f"""
                     SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
-                           summary_json, items_json, issues_count, created_at
+                           items_json, issues_count, created_at
                     FROM geo_script_diagnosis
                     {where_sql}
                     ORDER BY id DESC
@@ -1031,7 +1053,7 @@ def list_script_diagnosis(
                 for r in conn.execute(
                     f"""
                     SELECT id, user_id, task_id, script_text, rule_files_json, model_used,
-                           summary_json, items_json, issues_count, created_at
+                           items_json, issues_count, created_at
                     FROM geo_script_diagnosis
                     {where_sql}
                     ORDER BY id DESC
@@ -1048,7 +1070,6 @@ def list_script_diagnosis(
             "script_text": r["script_text"],
             "rule_files": _parse_json_field(r["rule_files_json"], []),
             "model_used": r["model_used"],
-            "summary": _parse_json_field(r["summary_json"], {}),
             "items": _parse_json_field(r["items_json"], []),
             "issues_count": int(r["issues_count"]),
             "created_at": _format_dt(r["created_at"]),
@@ -1062,10 +1083,8 @@ def save_video_diagnosis(
     title: str,
     filename: str,
     duration_sec: float,
-    transcript: str,
     rule_files: list[str],
     model_used: str,
-    summary: dict,
     items: list[dict],
     issues_count: int,
     task_id: str | None = None,
@@ -1077,7 +1096,6 @@ def save_video_diagnosis(
     tid = normalize_task_id(task_id)
     now = _now_str()
     rf_json = json.dumps(rule_files or [], ensure_ascii=False)
-    sum_json = json.dumps(summary or {}, ensure_ascii=False)
     items_json = json.dumps(items or [], ensure_ascii=False)
     if _use_mysql():
         with _connect() as conn:
@@ -1085,9 +1103,9 @@ def save_video_diagnosis(
                 cur.execute(
                     """
                     INSERT INTO geo_video_diagnosis
-                        (user_id, task_id, title, filename, duration_sec, transcript,
-                         rule_files_json, model_used, summary_json, items_json, issues_count, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        (user_id, task_id, title, filename, duration_sec,
+                         rule_files_json, model_used, items_json, issues_count, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         uid,
@@ -1095,10 +1113,8 @@ def save_video_diagnosis(
                         (title or "")[:255],
                         (filename or "")[:255],
                         float(duration_sec or 0.0),
-                        transcript or "",
                         rf_json,
                         model_used,
-                        sum_json,
                         items_json,
                         int(issues_count),
                         now,
@@ -1109,9 +1125,9 @@ def save_video_diagnosis(
         cur = conn.execute(
             """
             INSERT INTO geo_video_diagnosis
-                (user_id, task_id, title, filename, duration_sec, transcript,
-                 rule_files_json, model_used, summary_json, items_json, issues_count, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (user_id, task_id, title, filename, duration_sec,
+                 rule_files_json, model_used, items_json, issues_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 uid,
@@ -1119,10 +1135,8 @@ def save_video_diagnosis(
                 (title or "")[:255],
                 (filename or "")[:255],
                 float(duration_sec or 0.0),
-                transcript or "",
                 rf_json,
                 model_used,
-                sum_json,
                 items_json,
                 int(issues_count),
                 now,
@@ -1155,8 +1169,8 @@ def list_video_diagnosis(
             with conn.cursor() as cur:
                 cur.execute(
                     f"""
-                    SELECT id, user_id, task_id, title, filename, duration_sec, transcript,
-                           rule_files_json, model_used, summary_json, items_json, issues_count, created_at
+                    SELECT id, user_id, task_id, title, filename, duration_sec,
+                           rule_files_json, model_used, items_json, issues_count, created_at
                     FROM geo_video_diagnosis
                     {where_sql}
                     ORDER BY id DESC
@@ -1171,8 +1185,8 @@ def list_video_diagnosis(
                 dict(r)
                 for r in conn.execute(
                     f"""
-                    SELECT id, user_id, task_id, title, filename, duration_sec, transcript,
-                           rule_files_json, model_used, summary_json, items_json, issues_count, created_at
+                    SELECT id, user_id, task_id, title, filename, duration_sec,
+                           rule_files_json, model_used, items_json, issues_count, created_at
                     FROM geo_video_diagnosis
                     {where_sql}
                     ORDER BY id DESC
@@ -1189,10 +1203,8 @@ def list_video_diagnosis(
             "title": r["title"],
             "filename": r["filename"],
             "duration_sec": float(r["duration_sec"] or 0.0),
-            "transcript": r["transcript"],
             "rule_files": _parse_json_field(r["rule_files_json"], []),
             "model_used": r["model_used"],
-            "summary": _parse_json_field(r["summary_json"], {}),
             "items": _parse_json_field(r["items_json"], []),
             "issues_count": int(r["issues_count"]),
             "created_at": _format_dt(r["created_at"]),
