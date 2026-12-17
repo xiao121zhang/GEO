@@ -1,31 +1,21 @@
-"""GEO 脚本诊断引擎（带行号定位、多篇自动分篇并发、4 级 JSON 自愈、防提示注入）与视频诊断统一入口。"""
+"""GEO 脚本诊断引擎（带行号定位、4 级 JSON 自愈、防提示注入、四态分类）与视频诊断统一入口。"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import time
-import unicodedata
 from typing import Any
 
 from app.audit_client import request_audit_json
 from app.prompts import wrap_xml_block
-from app.rule_compiler import collect_stage_bonus_ids, format_rules_for_stage
+from app.rule_compiler import _SCRIPT_UNCONTROLLABLE_RE, format_rules_for_stage
 from app.runtime import track_event
 from app.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_script_diagnosis
-from app.video_pipeline import diagnose_video_file_async, diagnose_video_frames_fallback_async
+from app.video_pipeline import diagnose_video_file_async
 
 logger = logging.getLogger(__name__)
-
-# 识别多篇脚本分隔标题：第1篇脚本 / 【脚本A】 / 文案二 / 口播稿3 ...
-SCRIPT_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s*)?[【\[（(]?\s*(?:"
-    r"第\s*[\d一二三四五六七八九十]+\s*(?:篇\s*(?:脚本|文案|口播稿)?|(?:段|份|个|条)?\s*(?:脚本|文案|口播稿))"
-    r"|(?:脚本|文案|口播稿)\s*(?:[A-Za-z]|\d+|[一二三四五六七八九十甲乙丙丁]+)"
-    r")\s*(?:[】\]）)]|[：:、.\-\s]|$)"
-)
 
 SCRIPT_DIAG_SYSTEM_PROMPT = (
     "你是一位严格的短视频 GEO 审核专家。请严格对照本次输入的适用规则清单、手动规则以及带行号的短视频原稿，"
@@ -36,9 +26,13 @@ SCRIPT_DIAG_SYSTEM_PROMPT = (
     "3. 严格依据上传规则逐条核查：具体审核标准与宽松度优先以输入规则为准（尊重规则的建议性或强制性语气，不得擅自加严或放水；"
     "对标记为「建议/加分」的规则若未满足，advice 须以「可选优化：」开头，不按强制整改措辞表述）；"
     "凡未达到规则要求的必须判 ok=false 并给出具体到句子或动作的修改建议，ok=false 时严禁写「保留当前表达」或空泛套话。\n"
-    "4. 严控不可控项与标题口径：单篇脚本文本无法判定的账号/发布/成片画面类项禁止判为 ok=true，也不得逐条展开刷屏；\n"
+    "4. 严控不可控项、标题口径与第三方信源认定：单篇脚本文本无法判定的账号/发布/成片画面类项禁止判为 ok=true，也不得逐条展开刷屏；\n"
     "涉及标题类规则（如标题句式匹配度、疑问式标题、标题关键词等）时，**必须仅针对「标题：」段落的内容进行核验，严禁把「发布文案与话题」中的导读文案当成标题来评判**；"
-    "仅当用户手动粘贴的脚本文本确无「标题：」段时，才提示缺少标题或结合开场句核验。\n"
+    "仅当用户手动粘贴的脚本文本确无「标题：」段时，才提示缺少标题或结合开场句核验；\n"
+    "涉及第三方信源数量或第三方背靠度规则时，只要发布或背书主体独立于品牌方（如行业学会/协会共识、独立第三方调研/检测/认证机构、国家/行业标准、权威学术期刊或国家发明专利），"
+    "即属于独立第三方信源，严禁将其一概贬为「纯品牌自述」或以「围绕品牌自有产品或核心技术展开」为由否定其第三方属性；"
+    "当一条规则同时包含「最低合格门槛（如 ≥1 个独立第三方信源）」与「满分进阶标准（如 3 个为满分）」时，达到最低门槛即判 ok=true（可在 why 中客观说明当前数量），"
+    "仅当未达到最低门槛（如 0 个独立第三方信源、通篇纯品牌自述）时才判 ok=false。\n"
     "5. 规则完整覆盖且不矛盾：必须核查全部输入的适用规则（含 [R001] 与手动规则 [M001] 等编号），**未通过的一票否决项与核心规则不得遗漏**，"
     "并在每条结果的 rule_id 字段填回对应规则编号（如 \"R001\" 或 \"M001\"，无编号则填 \"\"）；"
     "同一条规则只输出 1 条最终结论，严禁拆成多条一边判 true 一边判 false；符合项表述保持简洁。\n"
@@ -64,7 +58,7 @@ SCRIPT_DIAG_SYSTEM_PROMPT = (
     "    }\n"
     "  ]\n"
     "}\n"
-    "格式要求：items 为非空数组；JSON 字符串内引用原文请使用中文引号「」或“”，避免未转义英文双引号。"
+    "格式要求：items 为非空数组；全文维度且无明确对应行时 line_start 与 line_end 请填 null，不要强行填 1；JSON 字符串内引用原文请使用中文引号「」或“”，避免未转义英文双引号。"
 )
 
 SHOOTING_SHEET_SYSTEM_PROMPT = (
@@ -89,102 +83,18 @@ SHOOTING_SHEET_SYSTEM_PROMPT = (
     "格式要求：items 为非空数组，按拍摄与剪辑执行顺序排列。"
 )
 
-def split_script_sections(script_text: str) -> list[dict[str, Any]]:
-    """通过标题正则识别单篇或多篇脚本，每篇保留原稿绝对起止行号（1-based）。"""
-    raw_lines = (script_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    starts: list[int] = []
-    for idx, line in enumerate(raw_lines, start=1):
-        norm = unicodedata.normalize("NFKC", line.strip())
-        if norm and SCRIPT_HEADING_RE.match(norm):
-            starts.append(idx)
-
-    # 命中 ≥ 2 个篇标题时拆分为多篇，否则作为独立单篇
-    if len(starts) < 2:
-        return [
-            {
-                "index": 1,
-                "title": "当前脚本",
-                "start": 1,
-                "end": len(raw_lines),
-                "lines": [[i, line] for i, line in enumerate(raw_lines, start=1)],
-                "text": "\n".join(raw_lines).strip(),
-            }
-        ]
-
-    # 若首个标题前有非空正文，从第 1 行起算
-    if starts[0] > 1 and any(l.strip() for l in raw_lines[: starts[0] - 1]):
-        starts.insert(0, 1)
-
-    if len(starts) > 20:
-        raise ValueError(f"单次批量脚本诊断最多支持 20 篇（当前检测到 {len(starts)} 篇），请拆分后分批诊断")
-
-    sections: list[dict[str, Any]] = []
-    for pos, s_line in enumerate(starts):
-        e_line = (starts[pos + 1] - 1) if pos + 1 < len(starts) else len(raw_lines)
-        chunk = raw_lines[s_line - 1 : e_line]
-        if not any(l.strip() for l in chunk):
-            continue
-        first_non_empty = next((l.strip() for l in chunk if l.strip()), f"脚本 {len(sections) + 1}")
-        sections.append(
-            {
-                "index": len(sections) + 1,
-                "title": first_non_empty[:36],
-                "start": s_line,
-                "end": e_line,
-                "lines": [[s_line + i, l] for i, l in enumerate(chunk)],
-                "text": "\n".join(chunk).strip(),
-            }
-        )
-    return sections or [
-        {
-            "index": 1,
-            "title": "当前脚本",
-            "start": 1,
-            "end": len(raw_lines),
-            "lines": [[i, line] for i, line in enumerate(raw_lines, start=1)],
-            "text": "\n".join(raw_lines).strip(),
-        }
-    ]
-
-
-_NOISE_SECTION_HEAD_RE = re.compile(
-    r"^(?:#{1,4}\s*)?(?:"
-    r"[一二三四五六七八九十]+[、.．]\s*(?:无效避坑项|降权诊断对照|实操检查清单|发布前检查清单)"
-    r"|权重核算|待办(?:\s*[（(]|$)|⚠️+\s*权重口径冲突"
-    r")"
-)
-_MAJOR_SECTION_HEAD_RE = re.compile(
-    r"^(?:#{1,4}\s+\S|[一二三四五六七八九十]+(?:附)?[、.．·]\s*\S|本项目专项|权重核算|待办|⚠️+\s*权重口径冲突)"
-)
-
-
 def _clean_rule_doc_for_script(markdown_text: str) -> str:
-    """对上传规则文档做通用降噪：剔除 0 权重避坑项、待办/口径冲突备注与重复检查表，保留核心规则。"""
+    """规则编译失败/跳过时的通用轻量回退清洗：去除未完成待办行并压缩多余空行。"""
     raw = (markdown_text or "").strip()
-    if len(raw) <= 300:
-        return raw[:20000]
-
-    lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    kept: list[str] = []
-    skipping = False
-    for line in lines:
-        s = line.strip()
-        if _NOISE_SECTION_HEAD_RE.match(s):
-            skipping = True
-            continue
-        if skipping and _MAJOR_SECTION_HEAD_RE.match(s):
-            skipping = False
-        if skipping:
-            continue
-        # 跳过单独的未完成待办行或旧口径残留说明行
-        if s.startswith("☐ ") or "changelog.md" in s or "universal_rules.md" in s:
-            continue
-        kept.append(line)
-
-    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
-    if len(cleaned) < 120:
-        return raw[:20000]
-    return cleaned[:20000]
+    if not raw:
+        return ""
+    lines = [
+        ln
+        for ln in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if not ln.strip().startswith("☐ ")
+    ]
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return (cleaned or raw)[:20000]
 
 
 def _extract_item_rule_id(it: dict[str, Any]) -> str:
@@ -241,10 +151,19 @@ _UNVERIFIABLE_WHY_RE = re.compile(
     r"|(?:需|须|待)(?:人工|成片|发布|后期|拍摄|线下|工具)[^，。；]{0,10}(?:核对|核查|核实|确认|检查|检测)"
     r"|仅凭脚本(?:文本)?无法"
 )
-_UNCONTROLLABLE_RULE_RE = re.compile(
-    r"原创门槛|原创度|跨平台(?:信息)?一致|账号垂直|账号资质|企业蓝V|历史内容质量|内容发布时间|账号更新频率|评论区|评论信息补充|SRT字幕|字幕基准度|合集/?主题聚类"
-)
-_TARGET_KEYWORD_OVERLAP_RE = re.compile(r"关键词精准度|关键词与用户(?:真实)?提问.*重合度|提问词变体")
+_STATUS_PRIORITY = {"issue": 3, "unverifiable": 2, "optional": 1, "pass": 0}
+
+
+def _parse_valid_line(val: Any, min_line: int, max_line: int) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    if n < min_line or n > max_line:
+        return None
+    return n
 
 
 def _strip_internal_line_tags(text: str) -> str:
@@ -257,19 +176,14 @@ def _strip_internal_line_tags(text: str) -> str:
 
 def _rule_dedup_key(rule_name: str) -> str:
     """提取规范化规则名，用于拦截同名规则被拆成多条（如既判 true 又判 false）。"""
-    prefix_match = re.match(r"^(\[篇\d+\]\s*)", rule_name)
-    prefix = prefix_match.group(1) if prefix_match else ""
-    body = rule_name[len(prefix) :]
-    body = re.sub(r"[（(][^）)]*[）)]", "", body)
+    body = re.sub(r"[（(][^）)]*[）)]", "", rule_name)
     body = re.split(r"[：:]", body, maxsplit=1)[0]
-    body = re.sub(r"[\s\-_·、，。]+", "", body).lower()
-    return f"{prefix}{body}"
+    return re.sub(r"[\s\-_·、，。]+", "", body).lower()
 
 
 def _normalize_script_items(
     items: list[dict[str, Any]],
     *,
-    section_prefix: str = "",
     min_line: int = 1,
     max_line: int = 1,
     bonus_rule_ids: set[str] | list[str] | None = None,
@@ -282,37 +196,40 @@ def _normalize_script_items(
         why_str = _strip_internal_line_tags(str(item.get("why") or ""))
         advice_str = _strip_internal_line_tags(str(item.get("advice") or ("保留当前表达。" if ok else "")))
         rule_name = re.sub(r"^\[?[RM]\d{3}\]?\s*", "", str(item.get("rule") or f"规则项 {idx + 1}").strip()).strip()
-        if not ok and rule_id and rule_id in bonus_set and advice_str and not advice_str.startswith(("可选优化：", "可选优化:", "建议优化：")):
-            advice_str = f"可选优化：{re.sub(r'^必须(?:立即)?整改[：:]?', '', advice_str).strip()}"
+        status = "pass" if ok else "issue"
 
-        # 确定性兜底 1：说明文字明确指出无法核实/需人工或成片核实时，禁止标为 ok=True
-        if ok and _UNVERIFIABLE_WHY_RE.search(why_str):
-            ok = False
-        # 确定性兜底 2：明确的账号/发布/成片/查重等文本不可控项，严禁标为 ok=True，同时保持 why 与结果一致
-        if ok and _UNCONTROLLABLE_RULE_RE.search(rule_name):
-            ok = False
-            why_str = "该项属于账号、发布或外部查重维度，单篇脚本文本无法客观核验。"
-            if advice_str in ("", "保留当前表达。", "保留当前表达"):
-                advice_str = "该项无法仅凭脚本文本判定，请在拍摄、剪辑或发布前另行核实。"
+        if not ok and rule_id and rule_id in bonus_set:
+            status = "optional"
+            if advice_str and not advice_str.startswith(("可选优化：", "可选优化:", "建议优化：")):
+                advice_str = f"可选优化：{re.sub(r'^必须(?:立即)?整改[：:]?', '', advice_str).strip()}"
 
-        try:
-            ls = int(item.get("line_start") or min_line)
-        except (TypeError, ValueError):
-            ls = min_line
-        try:
-            le = int(item.get("line_end") or ls)
-        except (TypeError, ValueError):
-            le = ls
-        ls = max(min_line, min(max_line, ls))
-        le = max(ls, min(max_line, le))
+        # 确定性兜底 1：说明文字明确指出无法核实/需人工或成片核实时，归类为 unverifiable 且禁止标为 ok=True
+        if _UNVERIFIABLE_WHY_RE.search(why_str):
+            ok = False
+            status = "unverifiable"
+        # 确定性兜底 2：明确的账号/发布/成片/查重等文本不可控项，归类为 unverifiable
+        if _SCRIPT_UNCONTROLLABLE_RE.search(rule_name):
+            if ok:
+                why_str = "该项属于账号、发布或外部查重维度，单篇脚本文本无法客观核验。"
+                if advice_str in ("", "保留当前表达。", "保留当前表达"):
+                    advice_str = "该项无法仅凭脚本文本判定，请在拍摄、剪辑或发布前另行核实。"
+            ok = False
+            status = "unverifiable"
+
+        # 仅当模型返回有效行号时才附带行号定位；无有效行号时保留 None，不强行定位到第 1 行
+        ls = _parse_valid_line(item.get("line_start"), min_line, max_line)
+        le = _parse_valid_line(item.get("line_end"), min_line, max_line) if ls is not None else None
+        if ls is not None:
+            le = max(ls, le) if le is not None else ls
 
         base_loc = str(item.get("loc") or "全文").strip()
-        line_hint = f"第{ls}行" if ls == le else f"第{ls}-{le}行"
-        loc_display = f"{base_loc} · {line_hint}" if "第" not in base_loc else base_loc
-        if section_prefix:
-            rule_name = f"[{section_prefix}] {rule_name}"
+        if ls is not None:
+            line_hint = f"第{ls}行" if ls == le else f"第{ls}-{le}行"
+            loc_display = f"{base_loc} · {line_hint}" if "第" not in base_loc else base_loc
+        else:
+            loc_display = base_loc
 
-        dedup_key = f"{section_prefix}:{rule_id}" if rule_id else _rule_dedup_key(rule_name)
+        dedup_key = rule_id or _rule_dedup_key(rule_name)
         raw_rows.append(
             (
                 dedup_key,
@@ -322,6 +239,7 @@ def _normalize_script_items(
                     "line_start": ls,
                     "line_end": le,
                     "ok": ok,
+                    "status": status,
                     "why": why_str,
                     "advice": advice_str,
                 },
@@ -337,15 +255,25 @@ def _normalize_script_items(
             deduped.append(row)
             continue
         existing = deduped[key_to_idx[key]]
-        if not row["ok"] and existing["ok"]:
+        if _STATUS_PRIORITY.get(row["status"], 0) > _STATUS_PRIORITY.get(existing["status"], 0):
             deduped[key_to_idx[key]] = row
         elif not row["ok"] and not existing["ok"]:
             if row["why"] and row["why"] not in existing["why"]:
                 existing["why"] = f"{existing['why']}；{row['why']}"
             if row["advice"] and row["advice"] not in existing["advice"]:
                 existing["advice"] = f"{existing['advice']}；{row['advice']}"
-            existing["line_start"] = min(existing["line_start"], row["line_start"])
-            existing["line_end"] = max(existing["line_end"], row["line_end"])
+            if row["line_start"] is not None:
+                existing["line_start"] = (
+                    min(existing["line_start"], row["line_start"])
+                    if existing["line_start"] is not None
+                    else row["line_start"]
+                )
+            if row["line_end"] is not None:
+                existing["line_end"] = (
+                    max(existing["line_end"], row["line_end"])
+                    if existing["line_end"] is not None
+                    else row["line_end"]
+                )
     return deduped
 
 
@@ -383,18 +311,24 @@ async def generate_shooting_sheet_async(
     if not clean_script and not rule_docs and not manual_rules:
         raise ValueError("请先提供定稿脚本或上传自定义规则文档，再生成拍摄执行清单")
 
-    rules_payload, active_rule_ids = format_rules_for_stage(
+    stage_rules = format_rules_for_stage(
         rule_docs,
         stage="shooting",
         fallback_cleaner=_clean_rule_doc_for_script,
     )
-    user_payload = {
-        "task": "生成拍摄执行清单",
-        "script": clean_script,
-        "rules": rules_payload,
-        "manual_rules": manual_rules,
-    }
-    user_prompt = json.dumps(user_payload, ensure_ascii=False)
+    rules_payload = stage_rules.payload
+    active_rule_ids = stage_rules.required_ids
+    prompt_parts = [wrap_xml_block("任务", "生成拍摄执行清单")]
+    if clean_script:
+        prompt_parts.append(wrap_xml_block("定稿脚本", clean_script))
+    if rules_payload:
+        for rp in rules_payload:
+            if rp.get("content"):
+                prompt_parts.append(wrap_xml_block("规则", rp["content"], {"文件": rp.get("filename") or "规则文档"}))
+    if manual_rules:
+        prompt_parts.append(wrap_xml_block("手动规则", "\n".join(f"- {r}" for r in manual_rules)))
+    prompt_parts.append("请严格依据上述定稿脚本与规则生成拍摄执行清单，只输出 JSON。")
+    user_prompt = "\n\n".join(prompt_parts)
     logger.info(
         "开始生成拍摄执行清单: user=%s task=%s script_chars=%d rule_docs=%d compiled_ids=%d manual_rules=%d",
         uid,
@@ -462,7 +396,7 @@ async def diagnose_script_async(
     task_id: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """结构化脚本诊断：支持多篇自动分篇并发（并发 3）、带行号输入、4 级 JSON 自愈与横向汇总。"""
+    """结构化单篇脚本诊断：单次规则筛选编号、带行号输入、4 级 JSON 自愈与四态分类。"""
     text = (script_text or "").strip()
     if not text:
         raise ValueError("脚本内容为空，请先输入或选择需要诊断的脚本")
@@ -479,35 +413,16 @@ async def diagnose_script_async(
             raise ValueError(f"第 {idx_m} 条手动补充规则超过 300 字上限，请精简后再试")
 
     raw_rule_chars = sum(len(d.get("markdown_text") or "") for d in rule_docs)
-    rules_payload, active_rule_ids = format_rules_for_stage(
+    stage_rules = format_rules_for_stage(
         rule_docs,
         stage="script",
         fallback_cleaner=_clean_rule_doc_for_script,
+        skip_script_unverifiable=True,
     )
-    bonus_rule_ids = collect_stage_bonus_ids(rule_docs, stage="script")
-
-    # 过滤单篇脚本物理上无法核验的项（如原创度%、无目标提问词时的提问重合度），避免误报或自相矛盾
-    skipped_script_ids: set[str] = set()
-    if rules_payload:
-        filtered_rp: list[dict[str, str]] = []
-        for rp in rules_payload:
-            kept_blocks: list[str] = []
-            for blk in re.split(r"\n{2,}", rp.get("content", "")):
-                first_ln = blk.strip().splitlines()[0] if blk.strip() else ""
-                m_rid = re.match(r"^\s*(?:-\s*)?\[(R\d{3})\](.+)", first_ln)
-                if m_rid and (
-                    _UNCONTROLLABLE_RULE_RE.search(first_ln)
-                    or _TARGET_KEYWORD_OVERLAP_RE.search(first_ln)
-                ):
-                    skipped_script_ids.add(m_rid.group(1))
-                    continue
-                if blk.strip():
-                    kept_blocks.append(blk.strip())
-            if kept_blocks:
-                filtered_rp.append({"filename": rp["filename"], "content": "\n\n".join(kept_blocks)})
-        rules_payload = filtered_rp
-        if skipped_script_ids:
-            active_rule_ids = [rid for rid in active_rule_ids if rid not in skipped_script_ids]
+    rules_payload = stage_rules.payload
+    active_rule_ids = stage_rules.required_ids
+    bonus_rule_ids = stage_rules.bonus_ids
+    skipped_rules = stage_rules.skipped_rules
 
     # 为手动补充规则分配请求内稳定编号 M001/M002... 并纳入必检覆盖校验
     numbered_manual_rules: list[str] = []
@@ -519,121 +434,80 @@ async def diagnose_script_async(
     required_rule_ids = list(active_rule_ids) + manual_rule_ids
     clean_rule_chars = sum(len(r["content"]) for r in rules_payload)
 
-    sections = split_script_sections(text)
-    is_batch = len(sections) >= 2
-    section_sem = asyncio.Semaphore(3)
+    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    total_lines = len(raw_lines)
+    numbered_script = "\n".join(f"L{ln}: {content}" for ln, content in enumerate(raw_lines, start=1))
+
     logger.info(
-        "开始脚本诊断: user=%s task=%s chars=%d sections=%d rule_docs=%d compiled_ids=%d raw_rule_chars=%d clean_rule_chars=%d manual_rules=%d",
+        "开始脚本诊断: user=%s task=%s chars=%d lines=%d rule_docs=%d compiled_ids=%d bonus_ids=%d skipped=%d raw_rule_chars=%d clean_rule_chars=%d manual_rules=%d",
         uid,
         tid,
         len(text),
-        len(sections),
+        total_lines,
         len(rules_payload),
         len(active_rule_ids),
+        len(bonus_rule_ids),
+        len(skipped_rules),
         raw_rule_chars,
         clean_rule_chars,
         len(manual_rules),
     )
 
-    async def _diagnose_one(sec: dict[str, Any]) -> tuple[dict[str, Any] | None, str, str | None]:
-        sec_started = time.perf_counter()
-        numbered_script = "\n".join(f"L{ln}: {content}" for ln, content in sec["lines"])
-        prompt_parts: list[str] = [wrap_xml_block("任务", "脚本诊断")]
-        if rules_payload:
-            for rp in rules_payload:
-                if rp.get("content"):
-                    prompt_parts.append(
-                        wrap_xml_block("规则", rp["content"], {"文件": rp.get("filename") or "规则文档"})
-                    )
-        else:
-            prompt_parts.append(wrap_xml_block("规则", "（无上传规则文档）"))
-        manual_text = "\n\n".join(numbered_manual_rules) if numbered_manual_rules else "（无）"
-        prompt_parts.append(wrap_xml_block("手动规则", manual_text))
-        prompt_parts.append(
-            wrap_xml_block(
-                "脚本",
-                numbered_script,
-                {"行号范围": f"{sec['start']}-{sec['end']}"},
-            )
+    prompt_parts: list[str] = [wrap_xml_block("任务", "脚本诊断")]
+    if rules_payload:
+        for rp in rules_payload:
+            if rp.get("content"):
+                prompt_parts.append(
+                    wrap_xml_block("规则", rp["content"], {"文件": rp.get("filename") or "规则文档"})
+                )
+    else:
+        prompt_parts.append(wrap_xml_block("规则", "（无上传规则文档）"))
+    manual_text = "\n\n".join(numbered_manual_rules) if numbered_manual_rules else "（无）"
+    prompt_parts.append(wrap_xml_block("手动规则", manual_text))
+    prompt_parts.append(
+        wrap_xml_block(
+            "脚本",
+            numbered_script,
+            {"行号范围": f"1-{total_lines}"},
         )
-        prompt_parts.append("请按系统提示词的要求对照上述规则（含手动规则 M001 等编号）逐条审核，只输出 JSON。")
-        user_prompt = "\n\n".join(prompt_parts)
-        async with section_sem:
-            try:
-                obj, model_used = await request_audit_json(
-                    [
-                        {"role": "system", "content": SCRIPT_DIAG_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    validate=lambda obj: _validate_script_review(obj, required_rule_ids),
-                    task_type="text",
-                    long_context=True,
-                    max_repair_rounds=2,
-                    trace_name=f"script_diag_s{sec['index']}",
-                )
-                logger.info(
-                    "脚本诊断第 %d/%d 篇完成 (%dms): model=%s lines=%d-%d items=%d",
-                    sec["index"],
-                    len(sections),
-                    int((time.perf_counter() - sec_started) * 1000),
-                    model_used,
-                    sec["start"],
-                    sec["end"],
-                    len(obj.get("items") or []),
-                )
-                return obj, model_used, None
-            except Exception as exc:
-                logger.warning("第 %d 篇脚本诊断失败: %s", sec["index"], exc)
-                return None, "", str(exc)
+    )
+    prompt_parts.append("请按系统提示词的要求对照上述规则（含手动规则 M001 等编号）逐条审核，只输出 JSON。")
+    user_prompt = "\n\n".join(prompt_parts)
 
-    results = await asyncio.gather(*(_diagnose_one(sec) for sec in sections))
+    try:
+        obj, model_used = await request_audit_json(
+            [
+                {"role": "system", "content": SCRIPT_DIAG_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            validate=lambda obj: _validate_script_review(obj, required_rule_ids),
+            task_type="text",
+            long_context=True,
+            max_repair_rounds=2,
+            trace_name="script_diag",
+        )
+    except Exception as exc:
+        logger.warning("脚本诊断大模型调用失败: %s", exc)
+        raise RuntimeError(f"脚本诊断大模型调用失败：{exc}") from exc
 
-    merged_items: list[dict[str, Any]] = []
-    succeeded_sections = 0
-    model_used = "local-rules"
-
-    for sec, (obj, m_name, err) in zip(sections, results):
-        prefix = f"篇{sec['index']}" if is_batch else ""
-        if obj is not None:
-            succeeded_sections += 1
-            model_used = m_name or model_used
-            merged_items.extend(
-                _normalize_script_items(
-                    obj["items"],
-                    section_prefix=prefix,
-                    min_line=sec["start"],
-                    max_line=sec["end"],
-                    bonus_rule_ids=bonus_rule_ids,
-                )
-            )
-        elif is_batch:
-            merged_items.append(
-                {
-                    "rule": f"[{prefix}] 诊断未完成",
-                    "loc": f"第{sec['start']}-{sec['end']}行",
-                    "line_start": sec["start"],
-                    "line_end": sec["end"],
-                    "ok": False,
-                    "why": f"该篇脚本诊断失败：{err}",
-                    "advice": "可单独复制该篇脚本重试诊断。",
-                }
-            )
-
-    if succeeded_sections == 0:
-        first_err = next((err for _, _, err in results if err), "大模型调用失败")
-        raise RuntimeError(f"脚本诊断大模型调用失败：{first_err}")
+    items = _normalize_script_items(
+        obj["items"],
+        min_line=1,
+        max_line=total_lines,
+        bonus_rule_ids=bonus_rule_ids,
+    )
 
     total_ms = int((time.perf_counter() - started) * 1000)
-    issues_count = sum(1 for r in merged_items if not r["ok"])
+    issues_count = sum(1 for r in items if r.get("status") == "issue")
     logger.info(
-        "脚本诊断完成 (%dms): user=%s task=%s model=%s sections=%d items=%d issues=%d",
+        "脚本诊断完成 (%dms): user=%s task=%s model=%s items=%d issues=%d skipped=%d",
         total_ms,
         uid,
         tid,
         model_used,
-        len(sections),
-        len(merged_items),
+        len(items),
         issues_count,
+        len(skipped_rules),
     )
     track_event(
         "script_diagnose",
@@ -642,7 +516,7 @@ async def diagnose_script_async(
         duration_ms=total_ms,
         user_id=uid,
         model=model_used,
-        items_count=len(merged_items),
+        items_count=len(items),
         issues_count=issues_count,
     )
     record_id: int | None = None
@@ -652,7 +526,7 @@ async def diagnose_script_async(
             script_text=text,
             rule_files=[d["filename"] for d in rule_docs],
             model_used=model_used,
-            items=merged_items,
+            items=items,
             issues_count=issues_count,
             task_id=tid,
             user_id=uid,
@@ -665,7 +539,7 @@ async def diagnose_script_async(
         "record_id": record_id,
         "model": model_used,
         "rule_files": [d["filename"] for d in rule_docs],
-        "items": merged_items,
+        "items": items,
     }
 
 
@@ -675,37 +549,19 @@ async def diagnose_video_async(
     filename: str = "",
     duration_sec: float = 60.0,
     script_text: str = "",
-    frames: list[str] | None = None,
     video_bytes: bytes | None = None,
     extra_rules: list[str] | None = None,
     task_id: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """视频诊断统一入口：传入完整视频文件时走双轨取证+纯文本终审；否则走抽帧轻量兼容模式。"""
-    if video_bytes:
-        try:
-            return await diagnose_video_file_async(
-                video_bytes=video_bytes,
-                filename=filename,
-                title=title,
-                script_text=script_text,
-                extra_rules=extra_rules,
-                task_id=task_id,
-                user_id=user_id,
-            )
-        except RuntimeError as exc:
-            # 若极端环境下缺少 ffmpeg 且客户端提供了抽帧，自动平滑降级
-            if "ffmpeg" in str(exc).lower() and frames:
-                logger.warning("ffmpeg 不可用，平滑降级到浏览器抽帧模式: %s", exc)
-            else:
-                raise
-
-    return await diagnose_video_frames_fallback_async(
-        title=title,
+    """视频诊断统一入口：统一走完整视频双轨取证 + 纯文本终审。"""
+    if not video_bytes:
+        raise ValueError("请先上传完整的视频文件后再进行视频诊断")
+    return await diagnose_video_file_async(
+        video_bytes=video_bytes,
         filename=filename,
-        duration_sec=duration_sec,
+        title=title,
         script_text=script_text,
-        frames=frames,
         extra_rules=extra_rules,
         task_id=task_id,
         user_id=user_id,

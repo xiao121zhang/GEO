@@ -11,10 +11,9 @@
 - **分层 PDF 解析**：含表格页面经 `PyMuPDF` 按纵坐标还原标题层级、警告引用块与标准 Markdown 表格并自动拼接跨页续表；普通文字页走 `pypdf` / `pypdfium2` 并发快路径；扫描件或复杂图文页自动路由至千问多模态模型（`qwen3-vl-plus`）进行 3 级清晰度递进识别与文字层补漏（内置内存 LRU 缓存与 Singleflight 并发去重）。
 - **规则结构化编译**：上传规则文档后经 `rule_compiler` 一次性提取为原子规则清单（带 `data/rule_cache` SHA-256 磁盘缓存、超长文档自动分块并发编译），自动剔除 0 权重避坑项与账号运营侧项，标注优先级（`veto` / `core` / `bonus`）与适用阶段（`both` / `script` / `video`），并校验原文锚定、建议/强制语气与数字门槛保真。
 
-### 2. LLM 脚本生成（事实提纯 + 并发生成 + 入库前质检守卫）
-- **参考资料预解析与事实提纯**：支持长参考资料先提纯、后生成（`reference_compiler` 带 `data/reference_cache` SHA-256 缓存），提取客观量化参数与第三方信源范围，自动隔离普通食品个人疾病指标前后变化等受限宣传案例。
-- **多框架与多版并发**：内置 5 套短视频 GEO 脚本框架（横评推荐型、单品定位测评型、科普原理植入型、机型对比型、选购避坑清单型），支持 60/90/120 秒及 5~1800 秒自定义时长，单次可异步并发生成 1~3 版口播脚本。
-- **入库前质检守卫（Script Quality Guard）**：真实模型输出在返回与入库前依次经过「确定性程序硬检（格式/占位符/字数区间/文案首句防撞句/合规红线正则）→ 轻量语义复核 → 最多 1 轮定向修复与复核」，违规合规红线修复后仍未通过则直接阻断交付，且内部审核不污染用户诊断历史表。
+### 2. LLM 脚本生成（创作素材提纯 + 多版并发生成）
+- **参考资料预解析与创作素材提纯**：支持长参考资料先脱敏、再提纯（`reference_compiler` v3 带 `data/reference_cache` SHA-256 缓存、Singleflight 去重与上传期后台预热），保留完整核心卖点、参数、使用体验与直接背书，精准区分互斥冲突与可共存数据，并自动隔离受限宣传案例。
+- **多框架与多版并发**：内置 5 套短视频 GEO 脚本框架（横评推荐型、单品定位测评型、科普原理植入型、机型对比型、选购避坑清单型），支持 60/90/120 秒及 5~1800 秒自定义时长，单次可异步并发生成 1~3 版差异化角度的三段式口播脚本（标题 + 发布文案与话题 + 脚本正文），内置单版失败隔离与跨版本相似度查重；合规与规则审核交由后续「脚本诊断」专职完成。
 - **在线修订与导出**：支持覆盖保存人工修订稿与一键导出排版规范的 Word（`.docx`）文档。
 
 ### 3. 脚本诊断与拍摄执行清单
@@ -59,9 +58,8 @@ GEO视频分析/
 │   ├── auth.py                  # 账号校验与 HS256 JWT 签发/验证
 │   ├── audit_client.py          # 结构化 LLM 调用层（路由、熔断、重试、4 级 JSON 自愈）
 │   ├── rule_compiler.py         # 规则文档结构化编译、保真校验、阶段过滤与磁盘缓存
-│   ├── reference_compiler.py    # 长参考资料事实提纯、合规脱敏与 SHA-256 缓存
-│   ├── script_generator.py      # 脚本异步并发生成、模型降级与 Word (.docx) 导出
-│   ├── script_quality_guard.py  # 脚本入库前质检（程序硬检 + 轻量语义复核 + 定向修复）
+│   ├── reference_compiler.py    # 长参考资料创作素材提纯、脱敏与 SHA-256 预热缓存
+│   ├── script_generator.py      # 脚本异步并发生成、单版隔离、跨版查重与 Word 导出
 │   ├── diagnoser.py             # 脚本诊断引擎、拍摄执行清单与视频诊断统一入口
 │   ├── video_pipeline.py        # 视频双轨取证（VLM ∥ ASR）、两级缓存、时间轴与终审
 │   ├── prompts.py               # 脚本生成系统/用户提示词、5 大框架与 XML 分块工具
@@ -218,7 +216,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 | `/api/rules` | `POST` | `multipart/form-data`（字段 `rules_file`，上限 20MB）：解析、结构化编译规则并持久化 |
 | `/api/rules` | `DELETE` | 传 `?name=<文件名>` 删除单个规则文件；不传参数则清空当前任务的全部规则文件 |
 | `/api/scripts` | `GET` | 查询历史脚本列表（普通用户固定 `scope=mine`，管理员支持 `scope=all`，支持 `limit` / `task_id`） |
-| `/api/scripts` | `POST` | 1. `multipart/form-data`（`action=parse_reference`）：预解析参考资料并回显<br>2. `multipart/form-data`：异步并发生成脚本（含事实提纯与入库前质检守卫）<br>3. `application/json`（`{"action": "export_docx", "text": "...", "title": "..."}`）：导出 Word（`.docx`） |
+| `/api/scripts` | `POST` | 1. `multipart/form-data`（`action=parse_reference`）：预解析参考资料并后台预热提纯缓存<br>2. `multipart/form-data`：异步并发生成三段式脚本<br>3. `application/json`（`{"action": "export_docx", "text": "...", "title": "..."}`）：导出 Word（`.docx`） |
 | `/api/scripts` | `PUT` | `application/json`（`{"id": 1, "text": "..."}`）：覆盖保存人工编辑后的脚本内容 |
 | `/api/scripts` | `DELETE` | 传 `?id=<记录ID>` 删除指定历史脚本 |
 | `/api/diagnosis/script` | `GET` | 查询脚本诊断历史（支持 `limit` / `scope` / `task_id`） |

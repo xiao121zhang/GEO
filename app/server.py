@@ -39,6 +39,7 @@ from app.auth import (
 from app.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
 from app.rule_compiler import compile_rules_async, summarize_compiled_rules
 from app.doc_parser import extract_document_text, parse_rules_from_document
+from app.reference_compiler import schedule_reference_prewarm
 from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
 from app.storage import (
@@ -635,6 +636,8 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
                 "reference",
                 user["username"],
             )
+            # 后台异步预热参考资料提纯缓存（不阻塞前端回显）
+            schedule_reference_prewarm(parsed_doc["text"])
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             logger.info(
                 "参考文档预解析完成 (%dms): user=%s task=%s file=%s ext=%s chars=%d truncated=%s",
@@ -902,7 +905,7 @@ async def api_list_video_diagnosis(
 
 @fastapi_app.post("/api/diagnosis/video")
 async def api_diagnose_video(request: Request):
-    """视频诊断专属接口：支持 multipart/form-data（完整视频双轨取证）与 application/json（抽帧轻量模式）。"""
+    """视频诊断专属接口：统一接收 multipart/form-data 完整视频文件并执行双轨取证终审。"""
     user = await _get_current_user(request)
     if not user:
         return _unauthorized_resp()
@@ -913,26 +916,8 @@ async def api_diagnose_video(request: Request):
 
     form = None
     try:
-        if "application/json" in content_type:
-            body = await _read_json_object(request)
-            task_id = _extract_task_id(request, str(body.get("task_id") or ""))
-            frames = body.get("frames") if isinstance(body.get("frames"), list) else []
-            extra_rules = _parse_extra_rules(body.get("extra_rules"))
-            duration_sec = _parse_video_duration(body.get("duration"), 60.0)
-            res = await diagnose_video_async(
-                title=str(body.get("title") or ""),
-                filename=str(body.get("filename") or ""),
-                duration_sec=duration_sec,
-                script_text=str(body.get("script_text") or ""),
-                frames=frames,
-                extra_rules=extra_rules,
-                task_id=task_id,
-                user_id=user["username"],
-            )
-            return _json_resp(res, status_code=200)
-
         if "multipart/form-data" not in content_type:
-            raise ValueError("请求格式必须为 multipart/form-data 或 application/json")
+            raise ValueError("视频诊断需上传完整视频文件（multipart/form-data）")
 
         # 预检 Content-Length，提前拦截明显超限请求，避免 multipart 解析阶段吃满内存
         raw_cl = (request.headers.get("content-length") or "").strip()

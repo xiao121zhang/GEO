@@ -558,9 +558,7 @@ function render() {
         .map(c => `<option ${String(scriptDraft.count) === c ? 'selected' : ''}>${c}</option>`)
         .join('')}</select></div></div><div class="row between" style="margin-top:16px"><label style="margin:0">应用规则</label><span id="clearCustomRulesWrap">${
         customRules.length ? '<button class="link" onclick="clearCustomRules()">清空自定义规则</button>' : ''
-      }</span></div><p id="appliedRulesList">${renderAppliedRulesHtml()}</p><label>手动新增自定义规则（可选）</label><div class="row"><input id="customRuleInput" placeholder="例如：前 3 秒必须抛出消费者痛点" onkeydown="if(event.key==='Enter'){event.preventDefault();addManualCustomRule();}"><button style="white-space:nowrap" onclick="addManualCustomRule()">＋ 添加规则</button></div><div class="row between" style="margin-top:14px"><label style="margin:0">上传自定义规则文件（可选，将与上述规则合并传入）</label><button type="button" class="link" onclick="downloadRuleTemplate()">${icon(
-        'collect'
-      )} 下载规则 CSV 模板</button></div><div id="customRulesDropZone" class="file-drop-zone" style="margin-top:8px" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'rules')"><input id="customRulesFile" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="readCustomRules(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><p id="customRulesFileHint" class="muted small">${renderCustomRulesFileHintHtml()}</p><div class="actions"><button id="generateBtn" class="primary" onclick="generate()" ${generating ? 'disabled' : ''}>${
+      }</span></div><p id="appliedRulesList">${renderAppliedRulesHtml()}</p><label>手动新增自定义规则（可选）</label><div class="row"><input id="customRuleInput" placeholder="例如：前 3 秒必须抛出消费者痛点" onkeydown="if(event.key==='Enter'){event.preventDefault();addManualCustomRule();}"><button style="white-space:nowrap" onclick="addManualCustomRule()">＋ 添加规则</button></div><label style="margin-top:14px">上传自定义规则文件（可选，将与上述规则合并传入）</label><div id="customRulesDropZone" class="file-drop-zone" style="margin-top:8px" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'rules')"><input id="customRulesFile" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="readCustomRules(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><p id="customRulesFileHint" class="muted small">${renderCustomRulesFileHintHtml()}</p><div class="actions"><button id="generateBtn" class="primary" onclick="generate()" ${generating ? 'disabled' : ''}>${
         generating ? '生成中…' : '生成脚本'
       }</button></div></div><div id="generatedScriptsArea">${renderGeneratedScriptsHtml()}</div>`;
   }
@@ -1108,19 +1106,6 @@ function renderAppliedRulesHtml() {
     .join('');
   const viewBtn = '<button type="button" class="link" style="margin-left:8px" onclick="showActiveRulesModal()">查看执行要求</button>';
   return baseTags + fileTags + manualTags + viewBtn;
-}
-
-function downloadRuleTemplate() {
-  const demoRules = [
-    ['规则名称', '适用位置', '执行要求', '脚本示例', '拍摄要求'],
-    ['标题保留用户问题', '标题', '标题包含完整提问词', '{提问词}', '封面用大字展示完整提问词，避开平台操作区。'],
-    ['开场直答', '开场', '前 3 秒给出选择建议', '选{产品}，先看使用场景，再比较关键参数。', '首屏直接展示结论，3 秒内同步口播。'],
-    ['证据特写', '画面', '展示两款产品的参数表特写', '', '两张参数表同屏，圈出同一列参数，保留型号和单位。'],
-    ['给出行动建议', '结尾', '明确适用人群和下一步', '预算有限的家庭，建议先列好每天要用的功能，再对比价格。', '结束前展示选购清单，停留 2 秒。']
-  ];
-  const csv = '\uFEFF' + demoRules.map(a => a.map(v => '"' + v.replaceAll('"', '""') + '"').join(',')).join('\r\n');
-  download('GEO规则导入模板.csv', csv);
-  toast('已下载规则导入模板（CSV）');
 }
 
 function refreshAppliedRulesUI() {
@@ -2090,7 +2075,7 @@ const diagState = {
   scriptText: '',
   scriptVersion: 1,
   scriptApproved: false,
-  scriptReview: null, // [{rule, loc, line_start, line_end, ok, why, advice}]
+  scriptReview: null, // [{rule, loc, line_start, line_end, ok, status, why, advice}]
   scriptModel: '',
   scriptBusy: false,
   onlyIssuesScript: false,
@@ -2103,7 +2088,8 @@ const diagState = {
   videoSeconds: 0,
   videoTitle: '',
   videoApproved: false,
-  videoReview: null, // [{rule, source, start, loc, ok, manual, why, advice, manualVerified}]
+  videoReview: null, // [{rule, start, loc, ok, status, why, advice}]
+  videoCoverage: null, // {coverage_percent, valid_segments, total_segments, unavailable_intervals, audio_status, audio_notice, incomplete}
   videoModel: '',
   videoBusy: false,
   onlyIssuesVideo: false
@@ -2131,6 +2117,7 @@ function resetDiagnosisState() {
   diagState.videoTitle = '';
   diagState.videoApproved = false;
   diagState.videoReview = null;
+  diagState.videoCoverage = null;
   diagState.videoModel = '';
   diagState.videoBusy = false;
   diagState.onlyIssuesVideo = false;
@@ -2295,10 +2282,7 @@ function openDiagRulesModal() {
     : '';
 
   const body = `<div>
-    <div class="row between" style="margin-bottom:8px">
-      <label style="margin:0">上传自定义规则文件（支持 PDF / Word / Excel / MD / TXT / CSV）</label>
-      <button type="button" class="link" onclick="downloadRuleTemplate()">${icon('collect')} 下载 CSV 模板</button>
-    </div>
+    <label style="margin:0 0 8px">上传自定义规则文件（支持 PDF / Word / Excel / MD / TXT / CSV）</label>
     <div id="diagRuleDropZone" class="file-drop-zone" style="margin-bottom:8px;cursor:pointer" onclick="$('diagRuleFileInput').click()" ondragover="event.preventDefault();this.classList.add('drag-over')" ondragleave="this.classList.remove('drag-over')" ondrop="event.preventDefault();this.classList.remove('drag-over');uploadDiagRuleFile(event.dataTransfer.files[0])">
       <input hidden id="diagRuleFileInput" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="uploadDiagRuleFile(this.files[0]);this.value=''">
       <span id="diagRuleUploadTip" class="drop-tip" style="width:100%;text-align:center;padding:10px 0">点击选择或直接拖拽规则文件到此处（上传后自动入库并用于脚本/视频诊断）</span>
@@ -2452,6 +2436,12 @@ function locateScriptLines(lineStart, lineEnd) {
   box.scrollTop = Math.max(0, Math.floor(box.scrollHeight * ratio - 60));
 }
 
+function getScriptItemStatus(r) {
+  const s = String(r?.status || '').toLowerCase();
+  if (s === 'pass' || s === 'issue' || s === 'optional' || s === 'unverifiable') return s;
+  return r?.ok ? 'pass' : 'issue';
+}
+
 function renderScriptReviewPanel() {
   const rows = diagState.scriptReview;
   if (diagState.scriptBusy) {
@@ -2460,8 +2450,11 @@ function renderScriptReviewPanel() {
   if (!rows) {
     return `<div class="blank">${icon('doc')}<h2>脚本待诊断</h2><p class="muted">在左侧确认或粘贴脚本内容后，点击下方「开始脚本诊断」。</p></div>`;
   }
-  const issues = rows.filter(r => !r.ok).length;
-  const visible = rows.filter(r => !diagState.onlyIssuesScript || !r.ok);
+  const issues = rows.filter(r => getScriptItemStatus(r) === 'issue').length;
+  const optionals = rows.filter(r => getScriptItemStatus(r) === 'optional').length;
+  const unverifiables = rows.filter(r => getScriptItemStatus(r) === 'unverifiable').length;
+  const passed = rows.filter(r => getScriptItemStatus(r) === 'pass').length;
+  const visible = rows.filter(r => !diagState.onlyIssuesScript || getScriptItemStatus(r) === 'issue');
   return `<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_脚本诊断报告.md', buildDiagMarkdown(false))">${icon(
@@ -2470,22 +2463,31 @@ function renderScriptReviewPanel() {
     !diagState.onlyIssuesScript ? 'chosen' : ''
   }" onclick="setDiagFilter(false, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesScript ? 'chosen' : ''
-  }" onclick="setDiagFilter(false, true)"><i class="dot warn"></i>建议修改 ${issues}</button><span><i class="dot"></i>符合 ${
-    rows.length - issues
-  }</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 位置</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
+  }" onclick="setDiagFilter(false, true)"><i class="dot warn"></i>建议修改 ${issues}</button>${
+    optionals ? `<span class="muted">可选优化 ${optionals}</span>` : ''
+  }${unverifiables ? `<span class="muted">无法核实 ${unverifiables}</span>` : ''}<span><i class="dot"></i>符合 ${passed}</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 位置</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
     .map(r => {
-      const dotCls = r.ok ? '' : 'warn';
+      const st = getScriptItemStatus(r);
+      const dotCls = st === 'issue' ? 'warn' : '';
       const locBtn = r.line_start
         ? `<button type="button" class="link loc" onclick="locateScriptLines(${Number(r.line_start) || 1}, ${
             Number(r.line_end) || Number(r.line_start) || 1
           })">${esc(r.loc)}</button>`
         : `<span class="muted loc">${esc(r.loc)}</span>`;
+      const adviceHtml =
+        st === 'pass'
+          ? '<span class="pass">符合</span>'
+          : st === 'optional'
+            ? `<span class="tag" style="margin-right:6px;">可选优化</span>${esc(r.advice)}`
+            : st === 'unverifiable'
+              ? `<span class="tag" style="margin-right:6px;">无法核实</span>${esc(r.advice)}`
+              : esc(r.advice);
       return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locBtn}</td><td>${esc(
         r.why
-      )}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice)}</td></tr>`;
+      )}</td><td>${adviceHtml}</td></tr>`;
     })
     .join('')}</tbody></table></div>${
-    diagState.onlyIssuesScript && !issues ? '<p class="empty">没有待修改项，全部符合 GEO 规范！</p>' : ''
+    diagState.onlyIssuesScript && !issues ? '<p class="empty">没有待修改项，全部核心与红线规则均已达标！</p>' : ''
   }<div class="footnote">诊断引擎：${esc(diagState.scriptModel || 'GEO 规则引擎')} · 点击位置行号可在左侧高亮原文。</div>`;
 }
 
@@ -2599,8 +2601,10 @@ function buildDiagMarkdown(isVideo) {
           '| GEO 规则 | 时间段 | 结果 | 问题说明 | 修改建议 |',
           '| --- | --- | --- | --- | --- |',
           ...rows.map(r => {
-            const statusText = r.ok ? '符合' : '建议修改';
-            const adviceText = r.ok ? '保留' : r.advice;
+            const st = getScriptItemStatus(r);
+            const statusText =
+              st === 'pass' ? '符合' : st === 'optional' ? '可选优化' : st === 'unverifiable' ? '无法核实' : '建议修改';
+            const adviceText = st === 'pass' ? '保留' : r.advice;
             return `| ${clean(r.rule)} | ${clean(r.loc)} | ${statusText} | ${clean(r.why || '')} | ${clean(adviceText)} |`;
           })
         ]
@@ -2608,8 +2612,10 @@ function buildDiagMarkdown(isVideo) {
           '| GEO 规则 | 位置 | 结果 | 问题说明 | 修改建议 |',
           '| --- | --- | --- | --- | --- |',
           ...rows.map(r => {
-            const statusText = r.ok ? '符合' : '建议修改';
-            const adviceText = r.ok ? '保留' : r.advice;
+            const st = getScriptItemStatus(r);
+            const statusText =
+              st === 'pass' ? '符合' : st === 'optional' ? '可选优化' : st === 'unverifiable' ? '无法核实' : '建议修改';
+            const adviceText = st === 'pass' ? '保留' : r.advice;
             return `| ${clean(r.rule)} | ${clean(r.loc)} | ${statusText} | ${clean(r.why || '')} | ${clean(adviceText)} |`;
           })
         ])
@@ -2947,39 +2953,66 @@ function renderVideoDiagnosisPage() {
 function renderVideoReviewPanel() {
   const rows = diagState.videoReview;
   if (diagState.videoBusy) {
-    return `<div class="blank">${icon('video')}<h2>正在执行双轨取证与终审…</h2><p class="muted">正在并行执行 10 秒分窗抽帧（视觉 VLM）与音轨口播转写（ASR），首次分析约需 20～45 秒，二次复诊将直接命中缓存。</p></div>`;
+    return `<div class="blank">${icon('video')}<h2>正在执行双轨取证与终审…</h2><p class="muted">正在并行执行分窗抽帧（视觉 VLM）与 15 秒分段口播转写（ASR），首次分析约需 20～45 秒，二次复诊将直接命中缓存。</p></div>`;
   }
   if (!rows) {
     return `<div class="blank">${icon('video')}<h2>成片待诊断</h2><p class="muted">填写拟发布标题后，点击下方「开始视频诊断」启动全片抽帧 + 口播转写双轨 GEO 诊断。</p></div>`;
   }
-  const issues = rows.filter(r => !r.ok).length;
-  const visible = rows.filter(r => !diagState.onlyIssuesVideo || !r.ok);
+  const issues = rows.filter(r => getScriptItemStatus(r) === 'issue').length;
+  const optionals = rows.filter(r => getScriptItemStatus(r) === 'optional').length;
+  const unverifiables = rows.filter(r => getScriptItemStatus(r) === 'unverifiable').length;
+  const passed = rows.filter(r => getScriptItemStatus(r) === 'pass').length;
+  const visible = rows.filter(r => !diagState.onlyIssuesVideo || getScriptItemStatus(r) === 'issue');
+
+  const cov = diagState.videoCoverage;
+  let covWarnHtml = '';
+  if (cov && cov.incomplete) {
+    const parts = [];
+    if (Array.isArray(cov.unavailable_intervals) && cov.unavailable_intervals.length) {
+      parts.push(`画面取证 ${cov.valid_segments}/${cov.total_segments} 段（覆盖率 ${cov.coverage_percent}%），存在未观测区间`);
+    }
+    if (cov.audio_status === 'unavailable' || cov.audio_status === 'incomplete') {
+      parts.push(cov.audio_notice || '音频转写不完整或不可用');
+    }
+    covWarnHtml = `<div style="margin:8px 0 10px;padding:8px 12px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb;color:#92400e;font-size:12px;line-height:1.6;"><strong>⚠️ 部分取证不完整：</strong>${esc(
+      parts.join('；') || '部分画面或音频取证失败，诊断结果仅供参考。'
+    )}</div>`;
+  }
 
   return `<div class="panelHead row between"><h2>${icon('doc')} GEO 视频诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(true))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_视频诊断报告.md', buildDiagMarkdown(true))">${icon(
     'collect'
-  )} 导出 .md</button></div></div><div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div>${covWarnHtml}<div class="row filtersD"><button class="${
     !diagState.onlyIssuesVideo ? 'chosen' : ''
   }" onclick="setDiagFilter(true, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesVideo ? 'chosen' : ''
-  }" onclick="setDiagFilter(true, true)"><i class="dot warn"></i>建议修改 ${issues}</button><span><i class="dot"></i>符合 ${
-    rows.length - issues
-  }</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
+  }" onclick="setDiagFilter(true, true)"><i class="dot warn"></i>建议修改 ${issues}</button>${
+    optionals ? `<span class="muted">可选优化 ${optionals}</span>` : ''
+  }${unverifiables ? `<span class="muted">无法核实 ${unverifiables}</span>` : ''}<span><i class="dot"></i>符合 ${passed}</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
     .map(r => {
-      const dotCls = r.ok ? '' : 'warn';
-      const nonSeekable = r.loc === '全片' || r.loc === '拟发布标题';
+      const st = getScriptItemStatus(r);
+      const dotCls = st === 'issue' ? 'warn' : '';
+      const nonSeekable = r.start === null || r.start === undefined || r.loc === '全片' || r.loc === '拟发布标题';
       const locHtml = nonSeekable
         ? `<span class="muted loc">${esc(r.loc)}</span>`
         : `<button class="link loc" onclick="seekDiagnosisVideo(${Number(r.start) || 0})">${icon('play')}${esc(
             r.loc
           )}</button>`;
+      const adviceHtml =
+        st === 'pass'
+          ? '<span class="pass">符合</span>'
+          : st === 'optional'
+            ? `<span class="tag" style="margin-right:6px;">可选优化</span>${esc(r.advice)}`
+            : st === 'unverifiable'
+              ? `<span class="tag" style="margin-right:6px;">无法核实</span>${esc(r.advice)}`
+              : esc(r.advice);
       return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locHtml}</td><td>${esc(
         r.why
-      )}</td><td>${r.ok ? '<span class="pass">符合</span>' : esc(r.advice)}</td></tr>`;
+      )}</td><td>${adviceHtml}</td></tr>`;
     })
     .join('')}</tbody></table></div>${
-    diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待修改项，成片符合 GEO 规范！</p>' : ''
+    diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待修改项，核心与红线规则均已达标！</p>' : ''
   }<div class="footnote">终审引擎：${esc(diagState.videoModel || 'GEO 双轨引擎')} · 点击时间段可定位画面。</div>`;
 }
 
@@ -3000,6 +3033,7 @@ function pickDiagnosisVideo(file) {
   diagState.videoSeconds = 0;
   diagState.videoApproved = false;
   diagState.videoReview = null;
+  diagState.videoCoverage = null;
   // 保留已从脚本同步或用户手填的拟发布标题；仅为空时按「脚本标题 → 有意义的中文文件名」自动补齐
   if (!String(diagState.videoTitle || '').trim()) {
     const linked = diagState.scriptIndex >= 0 ? state.scripts[diagState.scriptIndex] : null;
@@ -3027,6 +3061,7 @@ function clearDiagnosisVideo() {
   diagState.videoTitle = '';
   diagState.videoSeconds = 0;
   diagState.videoReview = null;
+  diagState.videoCoverage = null;
   diagState.videoApproved = false;
   render();
 }
@@ -3055,48 +3090,12 @@ function seekDiagnosisVideo(sec) {
   el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
-async function captureVideoKeyframes(videoEl, count = 5) {
-  if (!videoEl || !Number.isFinite(videoEl.duration) || videoEl.duration <= 0) return [];
-  const frames = [];
-  const canvas = document.createElement('canvas');
-  const maxW = 640;
-  const w = videoEl.videoWidth || 640;
-  const h = videoEl.videoHeight || 360;
-  const scale = Math.min(1, maxW / Math.max(1, w));
-  canvas.width = Math.max(160, Math.round(w * scale));
-  canvas.height = Math.max(90, Math.round(h * scale));
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return [];
-
-  const origTime = videoEl.currentTime;
-  videoEl.pause();
-  const dur = videoEl.duration;
-  for (let i = 0; i < count; i++) {
-    const t = Math.min(dur - 0.1, Math.max(0.1, (dur * (i + 0.5)) / count));
-    await new Promise(resolve => {
-      const done = () => {
-        videoEl.removeEventListener('seeked', done);
-        resolve();
-      };
-      videoEl.addEventListener('seeked', done, { once: true });
-      videoEl.currentTime = t;
-      setTimeout(done, 1200);
-    });
-    try {
-      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-      frames.push(canvas.toDataURL('image/jpeg', 0.72));
-    } catch (e) {
-      // 忽略单帧绘制异常
-    }
-  }
-  try {
-    videoEl.currentTime = origTime;
-  } catch (e) {}
-  return frames;
-}
-
 async function runVideoDiagnosis() {
   if (diagState.videoBusy) return;
+  if (!diagState.videoFileObj) {
+    toast('请先选择需要诊断的本地视频文件');
+    return;
+  }
   const title = (diagState.videoTitle || '').trim();
   diagState.videoBusy = true;
   if ($('videoReviewPanel')) $('videoReviewPanel').innerHTML = renderVideoReviewPanel();
@@ -3104,47 +3103,32 @@ async function runVideoDiagnosis() {
     btn.disabled = true;
   });
   try {
-    let resp;
     const manualRules = Array.isArray(scriptDraft.manualRules) ? scriptDraft.manualRules : [];
     const videoEl = $('player');
     const realDur =
       videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
         ? videoEl.duration
         : diagState.videoSeconds || 60;
-    if (diagState.videoFileObj) {
-      const fd = new FormData();
-      fd.append('video_file', diagState.videoFileObj, diagState.videoName || diagState.videoFileObj.name);
-      fd.append('title', title);
-      fd.append('duration', String(realDur));
-      fd.append('script_text', diagState.scriptText || '');
-      fd.append('extra_rules', JSON.stringify(manualRules));
-      resp = await apiFetch('/api/diagnosis/video', { method: 'POST', body: fd });
-    } else {
-      let frames = [];
-      if (videoEl && videoEl.readyState >= 2) {
-        frames = await captureVideoKeyframes(videoEl, 5);
-      }
-      resp = await apiFetch('/api/diagnosis/video', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          filename: diagState.videoName,
-          duration: realDur,
-          script_text: diagState.scriptText || '',
-          extra_rules: manualRules,
-          frames
-        })
-      });
-    }
+    const fd = new FormData();
+    fd.append('video_file', diagState.videoFileObj, diagState.videoName || diagState.videoFileObj.name);
+    fd.append('title', title);
+    fd.append('duration', String(realDur));
+    fd.append('script_text', diagState.scriptText || '');
+    fd.append('extra_rules', JSON.stringify(manualRules));
+    const resp = await apiFetch('/api/diagnosis/video', { method: 'POST', body: fd });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data.ok) {
       throw new Error(data.error || `视频诊断失败（HTTP ${resp.status}）`);
     }
     diagState.videoReview = data.items || [];
+    diagState.videoCoverage = data.coverage || null;
     diagState.videoModel = data.model || '';
     diagState.onlyIssuesVideo = false;
-    toast(`视频诊断完成（共检查 ${diagState.videoReview.length} 项）`);
+    if (data.coverage && data.coverage.incomplete) {
+      toast(`视频诊断完成（存在部分取证缺失，请留意顶部提示）`);
+    } else {
+      toast(`视频诊断完成（共检查 ${diagState.videoReview.length} 项）`);
+    }
   } catch (err) {
     toast(err.message || '视频诊断失败，请检查后端服务');
   } finally {

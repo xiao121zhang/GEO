@@ -1,6 +1,8 @@
 """04 脚本生成业务逻辑：FormData 解析、多格式文档提取、模型降级调用与历史持久化。"""
 
 import asyncio
+from difflib import SequenceMatcher
+import hashlib
 import io
 import json
 import logging
@@ -10,11 +12,12 @@ import urllib.error
 import urllib.request
 
 import config
+from app.audit_client import AuditModelError, complete_model_async
 from app.doc_parser import MAX_DOC_CHARS, extract_document_text
 from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
 from app.reference_compiler import compile_reference_async
+from app.rule_compiler import format_rules_for_stage
 from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
-from app.script_quality_guard import review_and_repair_script_async
 from app.storage import (
     list_rule_documents,
     normalize_task_id,
@@ -29,6 +32,10 @@ ALLOWED_DURATIONS = ("60秒", "90秒", "120秒")
 MIN_CUSTOM_DURATION_SEC = 5
 MAX_CUSTOM_DURATION_SEC = 1800
 ALLOWED_COUNTS = (1, 2, 3)
+SCRIPT_GENERATION_DEADLINE_SEC = 120.0
+
+# 进程级脚本生成幂等去重表（防止同一用户短时间重复连点同一套输入）
+_SCRIPT_GEN_INFLIGHT: dict[str, asyncio.Task[dict]] = {}
 
 
 def normalize_duration(raw: str) -> str:
@@ -352,13 +359,35 @@ def _build_mock_script(
     )
 
 
+def _extract_spoken_body(text: str) -> str:
+    raw = (text or "").strip()
+    m = re.search(r"脚本正文[：:]\s*(.+)", raw, re.S)
+    return m.group(1).strip() if m else raw
+
+
+def _check_cross_version_similarity(scripts: list[dict]) -> list[tuple[int, int, float]]:
+    """跨版本查重（<5ms）：检测多版口播正文是否高度雷同，返回相似度 > 0.80 的版本对。"""
+    if len(scripts) < 2:
+        return []
+    bodies = [_extract_spoken_body(s.get("text") or "") for s in scripts]
+    overlaps: list[tuple[int, int, float]] = []
+    for i in range(len(bodies)):
+        for j in range(i + 1, len(bodies)):
+            if not bodies[i] or not bodies[j]:
+                continue
+            sim = SequenceMatcher(None, bodies[i][:1200], bodies[j][:1200]).ratio()
+            if sim > 0.80:
+                overlaps.append((i + 1, j + 1, round(sim, 3)))
+    return overlaps
+
+
 async def generate_scripts_async(
     fields: dict[str, str],
     files: dict[str, dict],
     task_id: str | None = None,
     user_id: str | None = None,
 ) -> dict:
-    """异步并发版脚本生成：文档解析与 LLM 调用受全局信号量限流，规则与历史按 (user_id, task_id) 双重隔离。"""
+    """异步并发版脚本生成：幂等防重、统一规则预处理、无条件脱敏+预热提纯、单版隔离与跨版本查重。"""
     uid = normalize_user_id(user_id)
     tid = normalize_task_id(task_id or fields.get("task_id"))
     target_question = (fields.get("target_question") or "").strip()
@@ -416,203 +445,339 @@ async def generate_scripts_async(
     model_chain = config.get_model_chain("text")
     use_live_pipeline = bool(model_chain) and (_call_llm_script_async is _ORIG_CALL_LLM_ASYNC)
 
-    # 1. 长参考资料事实提纯与合规脱敏（带 SHA-256 磁盘缓存，同资料秒级复用）
-    ref_compile_warnings: list[str] = []
-    ref_category = ""
-    effective_reference = merged_reference
+    # 进程级幂等防重（仅真实生产链路启用，避免连点重复跑整批 LLM）
+    inflight_key = ""
     if use_live_pipeline:
-        compiled_ref = await compile_reference_async(merged_reference)
-        effective_reference = compiled_ref.get("prompt_text") or merged_reference
-        ref_compile_warnings = list(compiled_ref.get("warnings") or [])
-        if isinstance(compiled_ref.get("data"), dict):
-            ref_category = str(compiled_ref["data"].get("category") or "")
+        sig = hashlib.sha256(
+            json.dumps(
+                [
+                    uid,
+                    tid,
+                    target_question,
+                    merged_reference[:4000],
+                    len(merged_reference),
+                    requirements,
+                    duration,
+                    script_type,
+                    count,
+                    rules_list,
+                    [d["filename"] for d in rule_docs],
+                ],
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()[:24]
+        inflight_key = f"{uid}:{tid}:{sig}"
+        existing_task = _SCRIPT_GEN_INFLIGHT.get(inflight_key)
+        if existing_task is not None and not existing_task.done():
+            logger.info("脚本生成命中幂等防重，等待已有请求完成: key=%s", inflight_key)
+            return dict(await asyncio.shield(existing_task))
 
-    logger.info(
-        "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s "
-        "count=%d rule_docs=%d extra_rules=%d ref_chars=%d effective_ref_chars=%d model_chain=%s",
-        tid,
-        target_question[:40] if target_question else "-",
-        duration,
-        script_type or "-",
-        count,
-        len(rule_docs),
-        len(rules_list),
-        len(merged_reference),
-        len(effective_reference),
-        [f"{m['provider']}:{m['model']}" for m in model_chain] or ["mock"],
-    )
+    async def _execute_batch() -> dict:
+        deadline_monotonic = time.monotonic() + SCRIPT_GENERATION_DEADLINE_SEC
 
-    llm_sem = get_llm_semaphore()
+        # 1. 整个请求只做一次素材与规则准备
+        preformatted_rules = format_rules_for_stage(rule_docs, stage="script").payload if rule_docs else []
 
-    async def _generate_one(i: int) -> dict:
-        text = ""
-        item_mode = "mock"
-        item_provider = "mock"
-        item_model = "mock"
+        ref_compile_status = "skipped"
+        effective_reference = merged_reference
+        if use_live_pipeline:
+            compiled_ref = await compile_reference_async(merged_reference)
+            effective_reference = compiled_ref.get("prompt_text") or merged_reference
+            ref_compile_status = str(compiled_ref.get("status") or "skipped")
 
-        for idx, provider_cfg in enumerate(model_chain):
-            llm_started = time.perf_counter()
-            try:
-                async with llm_sem:
-                    text = await _call_llm_script_async(
-                        provider_cfg=provider_cfg,
-                        target_question=target_question,
-                        merged_reference=effective_reference,
-                        requirements=requirements,
-                        duration=duration,
-                        rules_list=rules_list,
-                        index=i,
-                        total=count,
-                        rule_docs=rule_docs,
-                        script_type=script_type,
+        logger.info(
+            "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s "
+            "count=%d rule_docs=%d extra_rules=%d ref_chars=%d effective_ref_chars=%d ref_status=%s model_chain=%s",
+            tid,
+            target_question[:40] if target_question else "-",
+            duration,
+            script_type or "-",
+            count,
+            len(rule_docs),
+            len(rules_list),
+            len(merged_reference),
+            len(effective_reference),
+            ref_compile_status,
+            [f"{m['provider']}:{m['model']}" for m in model_chain] or ["mock"],
+        )
+
+        llm_sem = get_llm_semaphore()
+
+        async def _generate_one(i: int) -> dict:
+            text = ""
+            item_mode = "mock"
+            item_provider = "mock"
+            item_model = "mock"
+
+            if use_live_pipeline:
+                # 统一经 audit_client 调用：共享 DeepSeek 60s 熔断、llm_semaphore 限流与剩余 deadline
+                user_prompt = build_script_user_prompt(
+                    target_question=target_question,
+                    merged_reference=effective_reference,
+                    requirements=requirements,
+                    duration=duration,
+                    rules_list=rules_list,
+                    index=i,
+                    total=count,
+                    preformatted_rules=preformatted_rules,
+                    script_type=script_type,
+                )
+                remaining = max(5.0, min(60.0, deadline_monotonic - time.monotonic()))
+                llm_started = time.perf_counter()
+                try:
+                    text, model_tag = await complete_model_async(
+                        [
+                            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        task_type="text",
+                        json_mode=False,
+                        long_context=False,
+                        temperature=0.7,
+                        timeout_sec=remaining,
                     )
-                item_mode = "llm"
-                item_provider = provider_cfg["provider"]
-                item_model = provider_cfg["model"]
-                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                logger.info(
-                    "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
-                    i + 1,
-                    count,
-                    llm_elapsed_ms,
-                    item_provider,
-                    item_model,
-                    len(text),
-                )
-                track_event(
-                    "llm_call",
-                    status="ok",
-                    task_id=tid,
-                    duration_ms=llm_elapsed_ms,
-                    provider=item_provider,
-                    model=item_model,
-                    script_index=i + 1,
-                    attempt=idx + 1,
-                    is_fallback=idx > 0,
-                    output_chars=len(text),
-                )
-                break
-            except Exception as exc:
-                next_cfg = model_chain[idx + 1] if idx + 1 < len(model_chain) else None
-                fallback_hint = (
-                    f"降级至 {next_cfg['provider']}:{next_cfg['model']}"
-                    if next_cfg
-                    else "全部模型均失败，降级为本地模拟脚本"
-                )
-                llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                logger.error(
-                    "第 %d/%d 版调用 %s:%s 失败 (%dms)，%s: %s",
-                    i + 1,
-                    count,
-                    provider_cfg["provider"],
-                    provider_cfg["model"],
-                    llm_elapsed_ms,
-                    fallback_hint,
-                    exc,
-                    exc_info=True,
-                )
-                track_event(
-                    "llm_call",
-                    status="error",
-                    task_id=tid,
-                    duration_ms=llm_elapsed_ms,
-                    provider=provider_cfg["provider"],
-                    model=provider_cfg["model"],
-                    script_index=i + 1,
-                    attempt=idx + 1,
-                    is_fallback=idx > 0,
-                    will_fallback=bool(next_cfg),
-                    error_type=type(exc).__name__,
+                    item_mode = "llm"
+                    if ":" in model_tag:
+                        item_provider, item_model = model_tag.split(":", 1)
+                    else:
+                        item_provider, item_model = "llm", model_tag
+                    llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
+                    logger.info(
+                        "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
+                        i + 1,
+                        count,
+                        llm_elapsed_ms,
+                        item_provider,
+                        item_model,
+                        len(text),
+                    )
+                    track_event(
+                        "llm_call",
+                        status="ok",
+                        task_id=tid,
+                        duration_ms=llm_elapsed_ms,
+                        provider=item_provider,
+                        model=item_model,
+                        script_index=i + 1,
+                        attempt=1,
+                        is_fallback=False,
+                        output_chars=len(text),
+                    )
+                except Exception as exc:
+                    llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
+                    logger.error("第 %d/%d 版脚本模型调用失败 (%dms): %s", i + 1, count, llm_elapsed_ms, exc)
+                    track_event(
+                        "llm_call",
+                        status="error",
+                        task_id=tid,
+                        duration_ms=llm_elapsed_ms,
+                        provider="chain",
+                        model="text",
+                        script_index=i + 1,
+                        error_type=type(exc).__name__,
+                    )
+                    if not config.is_test_runtime():
+                        err_kind = "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or (
+                            isinstance(exc, AuditModelError) and exc.code == "MODEL_TIMEOUT"
+                        ) else "model"
+                        return {
+                            "status": "failed",
+                            "error_kind": err_kind,
+                            "error": f"第 {i + 1} 版生成失败：{exc}",
+                            "index": i + 1,
+                        }
+            else:
+                # 兼容测试 monkeypatch _call_llm_script_async 或无真实模型配置路径
+                for idx, provider_cfg in enumerate(model_chain):
+                    llm_started = time.perf_counter()
+                    try:
+                        async with llm_sem:
+                            text = await _call_llm_script_async(
+                                provider_cfg=provider_cfg,
+                                target_question=target_question,
+                                merged_reference=effective_reference,
+                                requirements=requirements,
+                                duration=duration,
+                                rules_list=rules_list,
+                                index=i,
+                                total=count,
+                                rule_docs=rule_docs,
+                                script_type=script_type,
+                            )
+                        item_mode = "llm"
+                        item_provider = provider_cfg["provider"]
+                        item_model = provider_cfg["model"]
+                        llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
+                        logger.info(
+                            "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
+                            i + 1,
+                            count,
+                            llm_elapsed_ms,
+                            item_provider,
+                            item_model,
+                            len(text),
+                        )
+                        track_event(
+                            "llm_call",
+                            status="ok",
+                            task_id=tid,
+                            duration_ms=llm_elapsed_ms,
+                            provider=item_provider,
+                            model=item_model,
+                            script_index=i + 1,
+                            attempt=idx + 1,
+                            is_fallback=idx > 0,
+                            output_chars=len(text),
+                        )
+                        break
+                    except Exception as exc:
+                        next_cfg = model_chain[idx + 1] if idx + 1 < len(model_chain) else None
+                        fallback_hint = (
+                            f"降级至 {next_cfg['provider']}:{next_cfg['model']}"
+                            if next_cfg
+                            else "全部模型均失败，降级为本地模拟脚本"
+                        )
+                        llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
+                        logger.error(
+                            "第 %d/%d 版调用 %s:%s 失败 (%dms)，%s: %s",
+                            i + 1,
+                            count,
+                            provider_cfg["provider"],
+                            provider_cfg["model"],
+                            llm_elapsed_ms,
+                            fallback_hint,
+                            exc,
+                            exc_info=True,
+                        )
+                        track_event(
+                            "llm_call",
+                            status="error",
+                            task_id=tid,
+                            duration_ms=llm_elapsed_ms,
+                            provider=provider_cfg["provider"],
+                            model=provider_cfg["model"],
+                            script_index=i + 1,
+                            attempt=idx + 1,
+                            is_fallback=idx > 0,
+                            will_fallback=bool(next_cfg),
+                            error_type=type(exc).__name__,
+                        )
+
+            if item_mode != "llm":
+                if model_chain and not config.is_test_runtime():
+                    return {
+                        "status": "failed",
+                        "error_kind": "model",
+                        "error": f"第 {i + 1} 版所有脚本生成模型调用失败",
+                        "index": i + 1,
+                    }
+                text = _build_mock_script(
+                    target_question=target_question,
+                    merged_reference=merged_reference,
+                    requirements=requirements,
+                    duration=duration,
+                    rules_list=rules_list,
+                    index=i,
                 )
 
-        if item_mode != "llm":
-            # 生产环境配置了真实模型但全部调用失败时，禁止静默降级为拼接原文的模拟稿
-            if model_chain and not config.is_test_runtime():
-                raise RuntimeError("所有脚本生成模型调用失败，请稍后重试或检查模型网关日志")
-            text = _build_mock_script(
-                target_question=target_question,
-                merged_reference=merged_reference,
-                requirements=requirements,
-                duration=duration,
-                rules_list=rules_list,
-                index=i,
-            )
+            text = normalize_script_output(text)
 
-        text = normalize_script_output(text)
+            return {
+                "status": "passed",
+                "target": target_question,
+                "duration": duration,
+                "text": text,
+                "rules_used": rules_list,
+                "mode": item_mode,
+                "provider": item_provider,
+                "model": item_model,
+            }
 
-        # 2. 入库前质检与最多 1 轮定向修复（仅真实模型输出执行，内部审核不写诊断历史、不透出内部字段）
-        if item_mode == "llm" and use_live_pipeline:
-            guard_res = await review_and_repair_script_async(
-                text,
-                reference_prompt=effective_reference,
-                duration=duration,
-                category=ref_category,
-                base_warnings=ref_compile_warnings,
-                enable_semantic_audit=True,
-            )
-            text = normalize_script_output(guard_res["text"])
-            logger.info(
-                "第 %d/%d 版内部质检完成: status=%s warnings=%d",
-                i + 1,
-                count,
-                guard_res.get("quality_status"),
-                len(guard_res.get("warnings") or []),
-            )
+        raw_outcomes = await asyncio.gather(*(_generate_one(i) for i in range(count)), return_exceptions=True)
+
+        scripts: list[dict] = []
+        failed_items: list[dict] = []
+        for idx, outcome in enumerate(raw_outcomes):
+            if isinstance(outcome, Exception):
+                logger.warning("第 %d/%d 版脚本生成异常: %s", idx + 1, count, outcome)
+                failed_items.append(
+                    {
+                        "index": idx + 1,
+                        "error_kind": "compliance" if isinstance(outcome, ValueError) else "model",
+                        "error": str(outcome),
+                    }
+                )
+            elif outcome.get("status") == "failed":
+                failed_items.append(outcome)
+            else:
+                outcome.pop("status", None)
+                scripts.append(outcome)
+
+        # 仅当全部版本均失败时才抛错；有部分成功则正常交付成功版本
+        if not scripts:
+            first_fail = failed_items[0] if failed_items else {"error_kind": "model", "error": "脚本生成失败"}
+            if first_fail.get("error_kind") == "compliance":
+                raise ValueError(first_fail["error"])
+            raise RuntimeError(first_fail["error"])
+
+        # 跨版本查重（<5ms）
+        overlaps = _check_cross_version_similarity(scripts)
+        if overlaps:
+            logger.warning("检测到多版本脚本正文高度雷同: task=%s overlaps=%s", tid, overlaps)
+
+        overall_mode = "llm" if scripts and all(s["mode"] == "llm" for s in scripts) else "mock"
+        used_providers: list[str] = []
+        for s in scripts:
+            tag = f"{s['provider']}:{s['model']}"
+            if tag not in used_providers:
+                used_providers.append(tag)
+
+        req_id = get_request_id()
+        saved_ids = await asyncio.to_thread(
+            save_generated_scripts,
+            request_id=req_id,
+            duration=duration,
+            rule_files=[d["filename"] for d in rule_docs],
+            extra_rules=rules_list,
+            reference_filename=merged_reference or None,
+            requirements=requirements,
+            scripts=scripts,
+            task_id=tid,
+            user_id=uid,
+        )
+        for item, sid in zip(scripts, saved_ids):
+            item["id"] = sid
 
         return {
-            "target": target_question,
-            "duration": duration,
-            "text": text,
-            "rules_used": rules_list,
-            "mode": item_mode,
-            "provider": item_provider,
-            "model": item_model,
+            "ok": True,
+            "task_id": tid,
+            "mode": overall_mode,
+            "models_used": used_providers,
+            "saved_ids": saved_ids,
+            "received": {
+                "target_question": target_question,
+                "has_reference_file": bool(ref_file),
+                "reference_filename": parsed_doc["filename"] if parsed_doc else None,
+                "reference_truncated": reference_truncated,
+                "duration": duration,
+                "script_type": script_type,
+                "count": count,
+                "rules_count": len(rules_list),
+                "rule_files_count": len(rule_docs),
+            },
+            "scripts": scripts,
         }
 
-    scripts = list(await asyncio.gather(*(_generate_one(i) for i in range(count))))
+    if inflight_key:
+        task = asyncio.create_task(_execute_batch())
+        _SCRIPT_GEN_INFLIGHT[inflight_key] = task
+        try:
+            return dict(await task)
+        finally:
+            if _SCRIPT_GEN_INFLIGHT.get(inflight_key) is task:
+                _SCRIPT_GEN_INFLIGHT.pop(inflight_key, None)
 
-    overall_mode = "llm" if scripts and all(s["mode"] == "llm" for s in scripts) else "mock"
-    used_providers: list[str] = []
-    for s in scripts:
-        tag = f"{s['provider']}:{s['model']}"
-        if tag not in used_providers:
-            used_providers.append(tag)
-
-    req_id = get_request_id()
-    saved_ids = await asyncio.to_thread(
-        save_generated_scripts,
-        request_id=req_id,
-        duration=duration,
-        rule_files=[d["filename"] for d in rule_docs],
-        extra_rules=rules_list,
-        reference_filename=merged_reference or None,
-        requirements=requirements,
-        scripts=scripts,
-        task_id=tid,
-        user_id=uid,
-    )
-    for item, sid in zip(scripts, saved_ids):
-        item["id"] = sid
-
-    return {
-        "ok": True,
-        "task_id": tid,
-        "mode": overall_mode,
-        "models_used": used_providers,
-        "saved_ids": saved_ids,
-        "received": {
-            "target_question": target_question,
-            "has_reference_file": bool(ref_file),
-            "reference_filename": parsed_doc["filename"] if parsed_doc else None,
-            "reference_truncated": reference_truncated,
-            "duration": duration,
-            "script_type": script_type,
-            "count": count,
-            "rules_count": len(rules_list),
-            "rule_files_count": len(rule_docs),
-        },
-        "scripts": scripts,
-    }
+    return await _execute_batch()
 
 
 def build_script_docx_bytes(text: str, title: str = "") -> bytes:

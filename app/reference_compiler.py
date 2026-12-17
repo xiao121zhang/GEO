@@ -1,6 +1,10 @@
-"""参考资料事实提纯与合规脱敏模块（Reference Compiler）：
-在脚本生成前对长参考资料做一次性结构化提炼，提取可用事实、量化参数、信源核实状态与口径冲突，
-同时隔离受限宣传案例（如普通食品的个人疾病指标前后对比数值），带 SHA-256 磁盘缓存与超时降级。
+"""参考资料创作素材提纯与合规脱敏模块（Reference Compiler v4）：
+面向全品类短视频脚本创作，对用户上传的长参考资料做去噪保真提炼：
+- 条件化确定性脱敏：对非监测器械类文档先剔除明显的个人疾病指标前后变化行；
+- 面向创作的素材包：充分保留核心卖点、工艺细节、完整参数、使用体感与痛点场景，不把素材压成干瘪的审核报告；
+- 精准冲突界定：区分「互斥矛盾」与「可同时成立（如下限标注与实测具体值）」，字段级分流不误杀整条事实；
+- 精简背书：丢弃无关背景文献，仅保留可直接安全引用的权威背书；
+- 带 SHA-256 磁盘缓存、Singleflight 并发去重与后台异步预热。
 """
 
 from __future__ import annotations
@@ -19,8 +23,8 @@ from app.audit_client import request_audit_json
 
 logger = logging.getLogger(__name__)
 
-REFERENCE_COMPILER_VERSION = 2
-REFERENCE_COMPILE_TIMEOUT_SEC = 35.0
+REFERENCE_COMPILER_VERSION = 4
+REFERENCE_COMPILE_TIMEOUT_SEC = 40.0
 MIN_REFERENCE_COMPILE_CHARS = 350
 MAX_REFERENCE_COMPILE_CHARS = 24000
 
@@ -29,33 +33,50 @@ _RESTRICTED_LINE_RE = re.compile(
     r"|mmol/L|mg/dL|食用前[^\n]{0,16}食用后",
     re.IGNORECASE,
 )
+_MEASUREMENT_DEVICE_HINT_RE = re.compile(r"体脂秤|血压计|血糖仪|智能手表|智能手环|监测仪|医疗器械|器械注册证|心电图")
+_INLINE_CONFLICT_LEAK_RE = re.compile(r"部分页面表述为|另一页(?:写|标注)|不同页面.*?(?:不一致|冲突)")
+_IRRELEVANT_SOURCE_RE = re.compile(r"与本品无直接关联|与本产品无直接关联|无直接关联")
+
+# 进程级参考资料提纯 Singleflight 去重表（预热任务与生成请求共享同一次 LLM 提纯）
+_REF_COMPILE_INFLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
 REFERENCE_COMPILE_SYSTEM_PROMPT = (
-    "你是一位资深的短视频内容合规与事实提纯专家。请从用户提供的产品参考资料中，提取可供短视频脚本安全使用的客观事实，并彻底隔离高危违规宣传案例。\n"
-    "【核心提取原则】\n"
-    "1. 先准确判断产品品类（如：普通食品 / 膳食补充剂 / 保健食品 / 3C数码 / 家电 / 美妆护肤 / 服饰箱包 / 其他）。\n"
-    "2. 若资料包含多款产品（例如标注了【主推产品参考资料】和【对比产品参考资料】），必须分别保留各款产品的名称、规格、客观参数与差异，不得遗漏对比产品。\n"
-    "3. 客观量化参数（product_facts）必须原样保留数值、单位和计量口径（区分总量与单份量、标称值与实测值）；若不同页面出现规格或数值冲突，写入 conflicts 标记待核实，不得擅自二选一。\n"
-    "4. 第三方信源（third_party_sources）须注明名称、核实状态（已附完整出处 / 待核实）及支持范围（例如「仅针对单一原料或实验室机制研究，不直接等同成品实际效果」）。\n"
-    "5. 主观体验（user_experience）只保留有出处的客观形态、工艺或使用方式描述，绝不虚构主播亲测。\n"
-    "6. 受限宣传信息（restricted_claims）：凡涉及普通食品/膳食补充剂的「个人疾病指标前后变化（如血糖/血脂/甘油三酯/体重下降案例）」「疾病治疗功效暗示」「极限词」「单方面竞品倍数拉踩话术」，**严禁把具体案例或数值写入 product_facts 或 user_experience**，仅将风险类别名称记入 restricted_claims（例如：\"个人血糖/血脂前后变化案例\"）。\n"
+    "你是一位资深的短视频编导与产品素材整理专家。你的任务是将用户上传的原始产品资料（可能含重复页面、目录装饰语、无关背景文献与高危违规案例）"
+    "整理成一份**去噪保真、信息饱满、可直接用于写短视频脚本的《产品创作素材包》JSON**。\n"
+    "【核心原则：服务创作，不要写成干瘪的法务审核报告】\n"
+    "1. **充分保留创作干货（不刻意压缩字数）**：完整提取产品的核心卖点、差异化亮点、研发/工艺背景、全部无冲突的量化参数与配料/配置细节、"
+    "包装标注、真实使用方式/便携性/口感或操作体验，以及具体的目标人群痛点场景；若资料包含多款产品（如主推产品与对比产品），须分别完整保留各自参数与差异。\n"
+    "2. **精准界定「真冲突」vs「可同时成立」**：\n"
+    "   - 只有两处表述**互相排斥、不可能同时成立**时才写入 `conflicts`（例如同一款产品同一规格在不同页面标注了互斥的规格数量或参数值）；\n"
+    "   - **严禁把可同时成立的数据误判为冲突**！例如：包装标注的保底下限（「≥X」）与内页实测或具体添加值（「Y」，且 Y≥X 完全成立）、"
+    "整装总量与单份量、不同系列/SKU 规格，均属于正常共存事实，必须直接保留在 `product_facts` 中。\n"
+    "3. **字段级分流，绝不因局部小争议丢弃整条核心卖点**：\n"
+    "   - 真正互斥的规格数值**只写入 `conflicts`，严禁写进 `product_facts`**（也不要在 `product_facts` 中用括号写「部分页面表述为…」）；\n"
+    "   - 若某条事实含多个要素、仅其中一个局部名称存在口径差异，则在 `product_facts` 中保留无争议主体并对差异词做中性概括，"
+    "同时把命名差异记入 `conflicts`。\n"
+    "4. **第三方背书做减法（只留对写稿有直接价值的）**：\n"
+    "   - **直接丢弃**与本产品无直接关联的背景科普论文、无关期刊文章或无法引用的杂项文献；\n"
+    "   - `third_party_sources` 仅保留 **0～4 条与本品直接相关的权威背书**（如市场地位认证、核心专利/期刊、权威机构实测），每条用一句短话写明安全引用口径。\n"
+    "5. **隔离高危受限宣传**：凡涉及非医疗品类的「个人疾病指标前后变化案例」「疾病治疗功效断言」「与药物类比」，以及各品类通用的「极限词」「无依据单方面竞品倍数拉踩」，"
+    "**严禁把具体违规案例或数值写入任何素材字段**，仅在 `restricted_claims` 中用极简短词组列出禁区类别（不超过 5 项）。\n"
     "【严格输出 JSON 格式】\n"
     "只返回一个合法 JSON 对象：\n"
     "{\n"
     '  "product_name": "产品全称（多款产品用「 / 」分隔）",\n'
-    '  "category": "产品品类（如 普通食品 / 3C数码 / 家电 等）",\n'
-    '  "positioning": "一句话客观定位与适用边界",\n'
+    '  "category": "产品品类（如 普通食品 / 3C数码 / 家电 / 美妆护肤 等）",\n'
+    '  "positioning": "一句话清晰定位与边界",\n'
+    '  "core_selling_points": ["核心卖点与差异化亮点（保留工艺、研发背景与消费者易懂的使用价值，可写 4～10 条）"],\n'
     '  "product_facts": [\n'
-    '    {"fact": "客观事实或量化参数（含单位与计量口径）", "source": "出处页码或章节（无则写资料原文）"}\n'
+    '    {"fact": "完整无冲突的客观事实、规格、配料/配置、包装标注或研发事实（保留单位与计量口径）", "source": "出处页码或章节（无则写资料原文）"}\n'
     "  ],\n"
     '  "third_party_sources": [\n'
-    '    {"name": "机构/期刊/专利/认证名称", "verification_status": "已附完整出处 或 待核实", "scope": "实际支持范围说明"}\n'
+    '    {"name": "与本品直接相关的权威背书名称", "safe_usage": "一句话安全引用口径（如仅作原料/技术背景，不等同成品实际效果）"}\n'
     "  ],\n"
-    '  "user_experience": ["有出处的客观使用体验、形态/工艺或操作方式描述"],\n'
-    '  "suitable_for": ["适用人群或场景"],\n'
-    '  "not_suitable_for": ["不适用人群或局限短板"],\n'
-    '  "conflicts": ["资料内部口径冲突说明，无则空数组"],\n'
-    '  "restricted_claims": ["被隔离的受限宣传类别名称（不含具体违规数值），无则空数组"]\n'
+    '  "user_experience": ["有出处的包装形态、使用方式、便携性、口感/体感或实操场景细节"],\n'
+    '  "suitable_for": ["具体适用人群与典型痛点场景"],\n'
+    '  "not_suitable_for": ["不适用人群、使用禁忌或客观短板"],\n'
+    '  "conflicts": ["仅真正互斥的规格/名称冲突，无则空数组"],\n'
+    '  "restricted_claims": ["极简禁区短标签（如 个人健康指标前后对比案例），无则空数组"]\n'
     "}\n"
     "格式要求：JSON 字符串内引号请用中文「」或“”，避免未转义英文双引号。"
 )
@@ -80,23 +101,35 @@ def _validate_compiled_reference(obj: dict[str, Any]) -> list[str]:
         issues.append("product_facts 必须为非空数组")
     else:
         cat = str(obj.get("category") or "")
-        is_food = any(k in cat for k in ("食品", "膳食", "营养", "益生菌", "奶粉", "饮料"))
+        is_food = any(k in cat for k in ("食品", "膳食", "营养", "保健", "奶粉", "饮料", "饮品"))
+        for idx, f in enumerate(facts):
+            ftext = str(f.get("fact") if isinstance(f, dict) else f)
+            if is_food and _RESTRICTED_LINE_RE.search(ftext):
+                issues.append(
+                    f"product_facts[{idx}] 混入了受限的个人疾病指标变化案例「{ftext[:35]}」，请移除并仅在 restricted_claims 中记录类别"
+                )
+                break
+            if _INLINE_CONFLICT_LEAK_RE.search(ftext):
+                issues.append(
+                    f"product_facts[{idx}] 夹带了未核实的口径冲突表述「{ftext[:35]}」，互斥冲突项应仅放在 conflicts 中，不要写入 product_facts"
+                )
+                break
         if is_food:
-            for idx, f in enumerate(facts):
-                ftext = str(f.get("fact") if isinstance(f, dict) else f)
-                if _RESTRICTED_LINE_RE.search(ftext):
-                    issues.append(
-                        f"product_facts[{idx}] 混入了受限的个人疾病指标变化案例「{ftext[:35]}」，请移除并仅在 restricted_claims 中记录类别"
-                    )
+            for sp in obj.get("core_selling_points") or []:
+                if _RESTRICTED_LINE_RE.search(str(sp)):
+                    issues.append("core_selling_points 混入了受限的个人疾病指标变化案例，请移除")
                     break
     return issues
 
 
-def _sanitize_raw_reference_fallback(raw_text: str) -> str:
-    """编译超时或失败时的确定性脱敏兜底：剔除明显的个人疾病指标变化行，防止高危案例直接污染生成。"""
+def sanitize_reference_text(raw_text: str, *, max_chars: int = 30000) -> tuple[str, int]:
+    """条件化确定性脱敏：对非监测器械类文档先剔除明显的个人疾病指标变化行，防止高危案例污染生成。"""
+    text = raw_text or ""
+    if _MEASUREMENT_DEVICE_HINT_RE.search(text[:2000]):
+        return text.strip()[:max_chars], 0
     kept: list[str] = []
     skipped = 0
-    for line in (raw_text or "").splitlines():
+    for line in text.splitlines():
         if _RESTRICTED_LINE_RE.search(line):
             skipped += 1
             continue
@@ -104,7 +137,34 @@ def _sanitize_raw_reference_fallback(raw_text: str) -> str:
     cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
     if skipped:
         cleaned += f"\n\n[系统合规提示：原资料中有 {skipped} 行涉及个人指标前后变化表述已自动脱敏过滤，创作时严禁引用具体疾病指标升降数值]"
-    return cleaned[:12000]
+    return cleaned[:max_chars], skipped
+
+
+def _sanitize_raw_reference_fallback(raw_text: str) -> str:
+    """编译超时或失败时的确定性脱敏兜底（兼容旧调用签名）。"""
+    cleaned, _ = sanitize_reference_text(raw_text, max_chars=12000)
+    return cleaned
+
+
+def schedule_reference_prewarm(reference_text: str) -> None:
+    """在参考文档预解析完成后后台异步预热提纯缓存，不阻塞前端回显。"""
+    raw = (reference_text or "").strip()
+    if len(raw) < MIN_REFERENCE_COMPILE_CHARS:
+        return
+    if config.is_test_runtime() or not config.get_model_chain("text"):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _bg() -> None:
+        try:
+            await compile_reference_async(raw)
+        except Exception as exc:
+            logger.debug("参考资料后台预热异常（已忽略）: %s", exc)
+
+    loop.create_task(_bg())
 
 
 async def compile_reference_async(
@@ -112,8 +172,9 @@ async def compile_reference_async(
     *,
     timeout_sec: float = REFERENCE_COMPILE_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """对参考资料进行事实提纯与合规脱敏，返回 `{status, version, model, data, warnings, prompt_text}`。"""
+    """对参考资料进行无条件确定性脱敏 + 可选 LLM 创作素材提纯（带 SHA-256 缓存与 Singleflight 去重）。"""
     raw = (reference_text or "").strip()
+    sanitized_raw, _ = sanitize_reference_text(raw, max_chars=MAX_REFERENCE_COMPILE_CHARS + 6000)
     if len(raw) < MIN_REFERENCE_COMPILE_CHARS:
         return {
             "status": "skipped",
@@ -121,11 +182,11 @@ async def compile_reference_async(
             "model": "",
             "data": None,
             "warnings": [],
-            "prompt_text": raw,
+            "prompt_text": sanitized_raw,
         }
 
-    is_truncated = len(raw) > MAX_REFERENCE_COMPILE_CHARS
-    compile_input = raw[:MAX_REFERENCE_COMPILE_CHARS]
+    is_truncated = len(sanitized_raw) > MAX_REFERENCE_COMPILE_CHARS
+    compile_input = sanitized_raw[:MAX_REFERENCE_COMPILE_CHARS]
     text_chain = config.get_model_chain("text")
     primary_model = f"{text_chain[0]['provider']}:{text_chain[0]['model']}" if text_chain else "none"
     cache_key = hashlib.sha256(
@@ -146,112 +207,101 @@ async def compile_reference_async(
         except Exception:
             pass
 
-    started = time.perf_counter()
-    try:
-        obj, model_used = await asyncio.wait_for(
-            request_audit_json(
-                [
-                    {"role": "system", "content": REFERENCE_COMPILE_SYSTEM_PROMPT},
-                    {"role": "user", "content": f"【原始参考资料】\n{compile_input}"},
-                ],
-                validate=_validate_compiled_reference,
-                task_type="text",
-                long_context=True,
-                max_repair_rounds=1,
-                trace_name="reference_compile",
-            ),
-            timeout=timeout_sec,
-        )
-        warnings: list[str] = []
-        if is_truncated:
-            warnings.append(f"参考资料超过 {MAX_REFERENCE_COMPILE_CHARS} 字，已仅对前 {MAX_REFERENCE_COMPILE_CHARS} 字提纯")
-        for c in obj.get("conflicts") or []:
-            cs = str(c).strip()
-            if cs:
-                warnings.append(f"资料口径冲突（请人工核实）：{cs}")
-        unverified_srcs = [
-            s.get("name", "")
-            for s in (obj.get("third_party_sources") or [])
-            if isinstance(s, dict) and "待核实" in str(s.get("verification_status") or "")
-        ]
-        if unverified_srcs:
-            warnings.append(f"以下信源缺少完整可查证出处，建议补充：{'、'.join(unverified_srcs[:4])}")
-        elif not (obj.get("third_party_sources") or []):
-            warnings.append("参考资料未提供独立第三方信源，如需满足高信源权重建议补充权威出处")
+    existing_task = _REF_COMPILE_INFLIGHT.get(cache_key)
+    if existing_task is not None and not existing_task.done():
+        logger.info("参考资料提纯命中 Singleflight 并发去重，等待复用: key=%s", cache_key)
+        return dict(await asyncio.shield(existing_task))
 
-        prompt_text = format_compiled_reference_for_prompt(obj)
-        result = {
-            "status": "partial" if is_truncated else "ok",
-            "version": REFERENCE_COMPILER_VERSION,
-            "model": model_used,
-            "data": obj,
-            "warnings": warnings,
-            "prompt_text": prompt_text,
-        }
+    async def _run_compile() -> dict[str, Any]:
+        started = time.perf_counter()
         try:
-            cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
-        logger.info(
-            "参考资料提纯完成 (%dms): model=%s category=%s raw_chars=%d -> prompt_chars=%d facts=%d restricted=%d conflicts=%d",
-            int((time.perf_counter() - started) * 1000),
-            model_used,
-            obj.get("category", ""),
-            len(raw),
-            len(prompt_text),
-            len(obj.get("product_facts") or []),
-            len(obj.get("restricted_claims") or []),
-            len(obj.get("conflicts") or []),
-        )
-        return result
-    except Exception as exc:
-        logger.warning("参考资料提纯失败或超时，启用确定性脱敏兜底: %s", exc)
-        return {
-            "status": "failed",
-            "version": REFERENCE_COMPILER_VERSION,
-            "model": "",
-            "data": None,
-            "warnings": ["参考资料自动提纯未完成，已启用合规脱敏兜底，请重点核对参数与合规表达"],
-            "prompt_text": _sanitize_raw_reference_fallback(raw),
-        }
+            obj, model_used = await asyncio.wait_for(
+                request_audit_json(
+                    [
+                        {"role": "system", "content": REFERENCE_COMPILE_SYSTEM_PROMPT},
+                        {"role": "user", "content": f"【原始参考资料】\n{compile_input}"},
+                    ],
+                    validate=_validate_compiled_reference,
+                    task_type="text",
+                    long_context=True,
+                    max_repair_rounds=1,
+                    trace_name="reference_compile",
+                ),
+                timeout=timeout_sec,
+            )
+            warnings: list[str] = []
+            if is_truncated:
+                warnings.append(f"参考资料超过 {MAX_REFERENCE_COMPILE_CHARS} 字，已仅对前 {MAX_REFERENCE_COMPILE_CHARS} 字提纯")
+            for c in obj.get("conflicts") or []:
+                cs = str(c).strip()
+                if cs:
+                    warnings.append(f"资料口径冲突：{cs}")
 
+            prompt_text = format_compiled_reference_for_prompt(obj)
+            result = {
+                "status": "partial" if is_truncated else "ok",
+                "version": REFERENCE_COMPILER_VERSION,
+                "model": model_used,
+                "data": obj,
+                "warnings": warnings,
+                "prompt_text": prompt_text,
+            }
+            try:
+                cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+            logger.info(
+                "参考资料提纯完成 (%dms): model=%s category=%s raw_chars=%d -> prompt_chars=%d points=%d facts=%d sources=%d conflicts=%d",
+                int((time.perf_counter() - started) * 1000),
+                model_used,
+                obj.get("category", ""),
+                len(raw),
+                len(prompt_text),
+                len(obj.get("core_selling_points") or []),
+                len(obj.get("product_facts") or []),
+                len(obj.get("third_party_sources") or []),
+                len(obj.get("conflicts") or []),
+            )
+            return result
+        except Exception as exc:
+            logger.warning("参考资料提纯失败或超时，降级使用确定性脱敏原文 (status=degraded): %s", exc)
+            return {
+                "status": "degraded",
+                "version": REFERENCE_COMPILER_VERSION,
+                "model": "",
+                "data": None,
+                "warnings": ["参考资料自动提纯未完成，已降级使用合规脱敏原文"],
+                "prompt_text": _sanitize_raw_reference_fallback(sanitized_raw),
+            }
 
-def _extract_conflict_tokens(conflicts: list[str]) -> list[str]:
-    """从冲突说明中提取争议字段/数值关键词，用于将争议条目从「可用客观事实」中剔除。"""
-    tokens: list[str] = []
-    for c in conflicts:
-        s = str(c or "").strip()
-        if not s:
-            continue
-        # 1. 引号内的争议取值（如「30g（1.5g×20）」「10000亿CFU/盒」「苦瓜肽」）
-        for q in re.findall(r"[「“\"]([^」”\"\n]{2,30})[」”\"]", s):
-            tokens.append(q.strip())
-        # 2. 冒号前的冲突主题词（如「净含量/规格冲突」「益生菌添加量冲突」）
-        head = re.split(r"[：:]", s, maxsplit=1)[0]
-        head = re.sub(r"冲突|口径|不一致|差异|问题", "", head).strip()
-        for part in re.split(r"[/、，,\s]+", head):
-            p = part.strip()
-            if len(p) >= 2:
-                tokens.append(p)
-    return list(dict.fromkeys(tokens))
+    task = asyncio.create_task(_run_compile())
+    _REF_COMPILE_INFLIGHT[cache_key] = task
+    try:
+        return dict(await task)
+    finally:
+        if _REF_COMPILE_INFLIGHT.get(cache_key) is task:
+            _REF_COMPILE_INFLIGHT.pop(cache_key, None)
 
 
 def format_compiled_reference_for_prompt(obj: dict[str, Any]) -> str:
-    """将结构化参考事实转为精简纯文本供脚本生成模型使用（大幅节省 Token 且隔离高危案例与口径冲突项）。"""
+    """将结构化创作素材包渲染为清晰饱满的纯文本供脚本生成模型使用（不整行误杀事实、不堆砌无关审校废话）。"""
     lines: list[str] = []
     if obj.get("product_name"):
         lines.append(f"产品名称：{obj['product_name']}")
     if obj.get("category"):
         lines.append(f"产品品类：{obj['category']}")
     if obj.get("positioning"):
-        lines.append(f"客观定位与边界：{obj['positioning']}")
+        lines.append(f"产品定位：{obj['positioning']}")
 
-    conflicts = [str(x).strip() for x in (obj.get("conflicts") or []) if str(x).strip()]
-    conflict_tokens = _extract_conflict_tokens(conflicts)
+    selling_points = [str(x).strip() for x in (obj.get("core_selling_points") or []) if str(x).strip()]
+    if selling_points:
+        lines.append("【核心卖点与差异化亮点】")
+        for sp in selling_points[:12]:
+            lines.append(f"- {sp}")
 
     facts = obj.get("product_facts") or []
     clean_facts: list[str] = []
-    for f in facts[:24]:
+    for f in facts[:35]:
         if isinstance(f, dict):
             ft = str(f.get("fact") or "").strip()
             src = str(f.get("source") or "").strip()
@@ -259,50 +309,49 @@ def format_compiled_reference_for_prompt(obj: dict[str, Any]) -> str:
         else:
             ft = str(f).strip()
             line = f"- {ft}" if ft else ""
-        if not ft:
-            continue
-        # 若该事实命中已识别的口径冲突项，移出「可用客观事实」防止模型当成确定事实写入脚本
-        if conflict_tokens and any(tok in ft for tok in conflict_tokens):
+        if not ft or _INLINE_CONFLICT_LEAK_RE.search(ft):
             continue
         clean_facts.append(line)
-
     if clean_facts:
-        lines.append("【可用客观事实与量化参数】")
-        lines.extend(clean_facts[:20])
-    elif conflicts:
-        lines.append("【可用客观事实与量化参数】\n- 部分参数存在资料口径冲突已剔除，请勿自行猜测或挑值补齐，改用中性表达（如「具体规格以官方包装标注为准」）。")
-
-    sources = obj.get("third_party_sources") or []
-    if sources:
-        lines.append("【第三方信源与支持范围】")
-        for s in sources[:8]:
-            if isinstance(s, dict):
-                name = str(s.get("name") or "").strip()
-                st_str = str(s.get("verification_status") or "").strip()
-                scope = str(s.get("scope") or "").strip()
-                if name:
-                    lines.append(f"- {name}（状态：{st_str or '待核实'}；支持范围：{scope or '仅作背景参考'}）")
+        lines.append("【产品规格、参数与客观事实】")
+        lines.extend(clean_facts)
 
     exp = [str(x).strip() for x in (obj.get("user_experience") or []) if str(x).strip()]
     if exp:
-        lines.append("【有出处的客观体验/使用方式】")
-        for e in exp[:6]:
+        lines.append("【使用方式与真实体验细节】")
+        for e in exp[:10]:
             lines.append(f"- {e}")
+
+    # 仅保留与本品直接相关的权威背书（最多 4 条），过滤无关背景文献
+    usable_sources: list[str] = []
+    for s in obj.get("third_party_sources") or []:
+        if not isinstance(s, dict):
+            continue
+        name = str(s.get("name") or "").strip()
+        usage = str(s.get("safe_usage") or s.get("scope") or "").strip()
+        if not name or _IRRELEVANT_SOURCE_RE.search(f"{name} {usage}"):
+            continue
+        usable_sources.append(f"- {name}" + (f"（引用口径：{usage}）" if usage else ""))
+        if len(usable_sources) >= 4:
+            break
+    if usable_sources:
+        lines.append("【可安全引用的直接背书】")
+        lines.extend(usable_sources)
 
     suit = [str(x).strip() for x in (obj.get("suitable_for") or []) if str(x).strip()]
     if suit:
-        lines.append("【适用人群/场景】" + "；".join(suit[:6]))
+        lines.append("【适用人群与痛点场景】" + "；".join(suit[:8]))
 
     not_suit = [str(x).strip() for x in (obj.get("not_suitable_for") or []) if str(x).strip()]
     if not_suit:
-        lines.append("【不适用人群/局限短板】" + "；".join(not_suit[:6]))
+        lines.append("【不适用人群与客观短板】" + "；".join(not_suit[:8]))
 
     conflicts = [str(x).strip() for x in (obj.get("conflicts") or []) if str(x).strip()]
     if conflicts:
-        lines.append("【资料口径冲突（未核实前禁止写死具体冲突数值）】" + "；".join(conflicts[:4]))
+        lines.append("【资料互斥冲突（写稿时勿写死以下争议数值）】" + "；".join(conflicts[:4]))
 
     restricted = [str(x).strip() for x in (obj.get("restricted_claims") or []) if str(x).strip()]
     if restricted:
-        lines.append("【禁用宣传类别（严禁写入标题、文案、话题或脚本正文）】" + "；".join(restricted[:6]))
+        lines.append("【合规禁区（严禁提及）】" + "、".join(restricted[:5]))
 
     return "\n".join(lines).strip()

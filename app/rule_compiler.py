@@ -12,14 +12,14 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import config
 from app.audit_client import request_audit_json
 
 logger = logging.getLogger(__name__)
 
-RULE_COMPILER_VERSION = 5
+RULE_COMPILER_VERSION = 6
 RULE_COMPILE_TIMEOUT_SEC = 45.0
 MIN_COMPILE_CHARS = 180
 MAX_SINGLE_CHUNK_CHARS = 15000
@@ -34,8 +34,27 @@ _ZERO_WEIGHT_PITFALL_RE = re.compile(r"不优化$|无效避坑项|0\s*权重|不
 _OPS_RULE_RE = re.compile(
     r"账号资质|企业蓝\s*V|更新频率|垂直匹配度|历史内容质量|内容发布时间|跨平台.*一致|合集.*聚类|评论区回复|发布描述文案"
 )
+_VIDEO_ONLY_STAGE_RE = re.compile(
+    r"结构呈现形式|非纯口播|数字卡片|大字卡片|高亮弹窗|画面信息强化"
+)
+_SCRIPT_UNCONTROLLABLE_RE = re.compile(
+    r"原创门槛|原创度|跨平台(?:信息)?一致|账号垂直|账号资质|企业蓝V|历史内容质量|内容发布时间|账号更新频率|评论区|评论信息补充|SRT字幕|字幕基准度|合集/?主题聚类"
+)
+_SCRIPT_TARGET_OVERLAP_RE = re.compile(r"关键词精准度|关键词与用户(?:真实)?提问.*重合度|提问词变体")
+_VIDEO_OUT_OF_SCOPE_RE = re.compile(
+    r"原创门槛|原创度|跨平台(?:信息)?一致|账号垂直|账号资质|企业蓝V|历史内容质量"
+    r"|内容发布时间|账号更新频率|评论区|评论信息补充|合集/?主题聚类|描述结构完整度|描述文案"
+)
+_VIDEO_TITLE_ONLY_RE = re.compile(r"标题|疑问式标题")
+
+
+class StageRulesBundle(NamedTuple):
+    payload: list[dict[str, str]]
+    required_ids: list[str]
+    bonus_ids: list[str]
+    skipped_rules: list[dict[str, str]]
 _NUM_UNIT_RE = re.compile(
-    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:%|％|秒|s|分钟|小时|天|个月|年|个|条|次|倍|亿|万|CFU|cfu|g|克|袋|盒|ml|元|字|分)"
+    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:%|％|秒|s|分钟|小时|天|个月|年|个|条|次|倍|亿|万|W|w|kW|dB|Hz|mAh|GB|TB|mm|cm|L|升|级|CFU|cfu|g|kg|克|千克|mg|袋|盒|瓶|ml|mL|元|字|分)"
 )
 _TABLE_OR_LIST_RULE_LINE_RE = re.compile(r"^(?:\|[^|\n]+\|[^|\n]+\||\d+[、.．]\s*\S|[-*•]\s*\S|#{3,4}\s+\S|\*\*[^*\n]{2,20}\*\*[：:])")
 _NOISE_CANDIDATE_RE = re.compile(r"权重核算|待办|修订记录|changelog|universal_rules|维度\s*\||变量名称\s*\||序号\s*\|")
@@ -50,7 +69,7 @@ RULE_COMPILE_SYSTEM_PROMPT = (
     "   - 所有「0 权重无效避坑项 / 不优化项」（如封面不优化、背景音乐不优化、主播颜值不优化、AI数字人不优化、视频时长不优化、播放量不优化等）；\n"
     "   - 所有账号/发布/运营侧规则（如企业蓝V/账号资质、账号更新频率、账号垂直匹配度、历史内容质量、发布时间、跨平台一致性、合集/主题聚类、评论区回复、发布描述文案、账号原创度百分比等单条脚本/视频无法观测的项）。\n"
     "1.5 同类/同义规则必须合并去重：凡是描述同一核查维度的「门槛条款」与「评分/进阶条款」、或前文主规则与后文《实操检查清单》中的重复项"
-    "（例如「最低信源门槛」与「独立第三方信源数量」、「结构化信息门槛」与「结构呈现形式」、「关键词精准度」与「关键词变体覆盖」、「标题句式匹配度」与「疑问式标题优先」、「结论前置性」与「前15秒结论句检查」、「画面信息强化」与「关键数据大字卡片」），"
+    "（例如「最低信源门槛」与「独立第三方信源数量」、「关键词精准度」与「关键词变体覆盖」、「标题句式匹配度」与「疑问式标题优先」、「结论前置性」与「前15秒结论句检查」、「画面信息强化」与「关键数据大字卡片」），"
     "**必须合并为 1 条信息最完整的原子规则**（在 requirement 与 pass_criteria 中同时写清最低门槛与理想/满分标准，level 取较高等级），严禁拆成多条类同规则重复输出。\n"
     "2. 忠于原文语气，严禁擅自升级规则强度：若原文写「建议 / 优先 / 鼓励 / 可」，提取后的 requirement 与 pass_criteria "
     "必须保留建议性语气，严禁擅自改写成「必须 / 严禁 / 不得 / 否则不符合」，也严禁将建议项标为 level='veto'。\n"
@@ -59,9 +78,9 @@ RULE_COMPILE_SYSTEM_PROMPT = (
     "4. 混合规则拆分：若一条规则同时包含「脚本文本/口播」要求和「成片画面/字幕呈现」要求，必须拆分为两条独立的原子规则，"
     "分别标记 stage='script'（或 'both'）与 stage='video'。\n"
     "5. 准确标记 stage（适用阶段，仅允许以下 3 种）：\n"
-    "   - 'both'：脚本与视频成片都可直接核查的内容规则（如合规红线、开头前15秒给结论、数据化程度、第三方信源、结构分点、标题要求等）；\n"
+    "   - 'both'：脚本与视频成片都可直接核查的内容规则（如合规红线、开头前15秒给结论、数据化程度、第三方信源、结构化信息门槛、标题要求等）；\n"
     "   - 'script'：仅在脚本阶段核查的规则；\n"
-    "   - 'video'：仅在视频成片画面/字幕/音画阶段核查的规则（如大字卡片、高亮弹窗、字幕高亮/同步、镜头展示）。\n"
+    "   - 'video'：仅在视频成片画面/字幕/音画阶段核查的规则（如大字卡片、高亮弹窗、字幕高亮/同步、镜头展示，以及要求「对比表格 / 数字卡片 / 画面分点 / 非纯口播」的视觉呈现类规则如「结构呈现形式」）。\n"
     "6. 准确标记 level（优先级）：'veto'（明确为一票否决或合规红线）、'core'（核心必检规则）、'bonus'（加分项/建议优化项）。\n"
     "7. 原文锚定：每条规则必须填 source_text，原样摘录输入文档中对应的核心原句（15～120字），不得编造。\n"
     "【严格输出 JSON 格式】\n"
@@ -214,6 +233,7 @@ def _normalize_compiled_rules(raw_rules: list[dict[str, Any]]) -> list[dict[str,
             continue
         if stage not in VALID_STAGES:
             stage = "both"
+        stage = _resolve_effective_stage(stage, name, req)
         level = str(r.get("level") or "core").strip().lower()
         if level not in VALID_LEVELS:
             level = "core"
@@ -598,8 +618,16 @@ def summarize_compiled_rules(blob: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _stage_matches(rule_stage: str, target_stage: str) -> bool:
-    rs = (rule_stage or "both").lower()
+def _resolve_effective_stage(stage: str, name: str = "", requirement: str = "") -> str:
+    """确定性阶段纠偏：要求对比表格/数字卡片/非纯口播等画面呈现形式的规则强制归入 video 阶段。"""
+    rs = (stage or "both").strip().lower()
+    if rs in ("both", "script") and _VIDEO_ONLY_STAGE_RE.search(f"{name} {requirement}"):
+        return "video"
+    return rs
+
+
+def _stage_matches(rule_stage: str, target_stage: str, *, name: str = "", requirement: str = "") -> bool:
+    rs = _resolve_effective_stage(rule_stage, name, requirement)
     ts = (target_stage or "both").lower()
     if rs == "ops":
         return False
@@ -617,18 +645,25 @@ def format_rules_for_stage(
     *,
     stage: str,
     fallback_cleaner: Any = None,
-) -> tuple[list[dict[str, str]], list[str]]:
-    """按目标阶段（script / video / shooting）将规则文档转换为精简规则文本（不含 source_text 省 Token）。
+    skip_script_unverifiable: bool = False,
+    skip_video_out_of_scope: bool = False,
+    skip_video_title_rules: bool = False,
+) -> StageRulesBundle:
+    """按目标阶段（script / video / shooting）单次遍历将规则文档转换为精简规则文本。
 
     多份规则文件自动按请求级全局递增编号（R001, R002...）防止跨文件 ID 冲突。
+    在结构化对象层一次完成阶段筛选、单篇不可核验项过滤、编号、bonus_ids 收集与 skipped_rules 记录。
     降级语义（严格区分）：
     - status in ('ok', 'partial')：仅输出匹配当前 stage 的精简规则文本；若当前 stage 无适用规则，直接跳过该文档，绝不回退原文！
     - status in ('failed', 'skipped', None/'legacy')：回退使用 fallback_cleaner(markdown_text) 或原文。
 
-    返回 `(payload_list, required_rule_ids)`，其中 `required_rule_ids` 为所有 `veto`/`core` 级适用规则的全局唯一 ID（用于诊断漏审校验）。
+    返回 `StageRulesBundle(payload, required_ids, bonus_ids, skipped_rules)`。
     """
     payload: list[dict[str, str]] = []
     required_ids: list[str] = []
+    bonus_ids: list[str] = []
+    skipped_rules: list[dict[str, str]] = []
+    ts = (stage or "both").lower()
     global_seq = 0
 
     for doc in rule_docs or []:
@@ -637,9 +672,72 @@ def format_rules_for_stage(
         blob = parse_structured_rules_blob(doc.get("structured_rules") or doc.get("structured_rules_json"))
 
         if blob and blob.get("status") in ("ok", "partial") and isinstance(blob.get("rules"), list):
-            matched = [r for r in blob["rules"] if _stage_matches(str(r.get("stage") or "both"), stage)]
+            matched: list[dict[str, Any]] = []
+            for r in blob["rules"]:
+                if not isinstance(r, dict):
+                    continue
+                r_name = str(r.get("name") or "").strip() or "未命名规则"
+                r_req = str(r.get("requirement") or "").strip()
+                raw_stage = str(r.get("stage") or "both").strip().lower()
+                eff_stage = _resolve_effective_stage(raw_stage, r_name, r_req)
+
+                if not _stage_matches(raw_stage, ts, name=r_name, requirement=r_req):
+                    if eff_stage == "ops":
+                        reason = "账号/运营维度，非本阶段核查范围"
+                    elif ts == "script" and eff_stage == "video":
+                        reason = "仅视频成片阶段核查（画面/字幕呈现类）"
+                    elif ts == "video" and eff_stage == "script":
+                        reason = "仅脚本阶段核查"
+                    else:
+                        reason = f"不适用于当前阶段（{eff_stage}）"
+                    skipped_rules.append({"name": r_name, "reason": reason, "filename": fname})
+                    continue
+
+                if ts == "script" and skip_script_unverifiable:
+                    check_text = f"{r_name}：{r_req}"
+                    if _SCRIPT_UNCONTROLLABLE_RE.search(check_text):
+                        skipped_rules.append(
+                            {
+                                "name": r_name,
+                                "reason": "账号、发布或外部查重维度，单篇脚本文本无法核验",
+                                "filename": fname,
+                            }
+                        )
+                        continue
+                    if _SCRIPT_TARGET_OVERLAP_RE.search(check_text):
+                        skipped_rules.append(
+                            {
+                                "name": r_name,
+                                "reason": "脚本诊断未提供目标提问词，无法核验提问词重合度",
+                                "filename": fname,
+                            }
+                        )
+                        continue
+
+                if ts == "video":
+                    check_text = f"{r_name}：{r_req}"
+                    if skip_video_out_of_scope and _VIDEO_OUT_OF_SCOPE_RE.search(check_text):
+                        skipped_rules.append(
+                            {
+                                "name": r_name,
+                                "reason": "账号、发布或运营侧维度，无法从成片证据观测",
+                                "filename": fname,
+                            }
+                        )
+                        continue
+                    if skip_video_title_rules and _VIDEO_TITLE_ONLY_RE.search(r_name):
+                        skipped_rules.append(
+                            {
+                                "name": r_name,
+                                "reason": "未提供有效拟发布标题，已跳过标题类检查",
+                                "filename": fname,
+                            }
+                        )
+                        continue
+
+                matched.append(r)
+
             if not matched:
-                # 编译成功但本阶段无适用规则：直接跳过，禁止回退原文
                 logger.info("规则文档 %s 在阶段 %s 无适用规则，已自动跳过", fname, stage)
                 continue
             matched.sort(key=lambda r: (_LEVEL_ORDER.get(str(r.get("level") or "core"), 1), str(r.get("id") or "")))
@@ -650,6 +748,8 @@ def format_rules_for_stage(
                 lvl_key = str(r.get("level") or "core")
                 if lvl_key in ("veto", "core"):
                     required_ids.append(rid)
+                elif lvl_key == "bonus":
+                    bonus_ids.append(rid)
                 lvl = _LEVEL_LABEL.get(lvl_key, "核心规则")
                 name = str(r.get("name") or "").strip()
                 req = str(r.get("requirement") or "").strip()
@@ -668,22 +768,4 @@ def format_rules_for_stage(
             if cleaned.strip():
                 payload.append({"filename": fname, "content": cleaned})
 
-    return payload, required_ids
-
-
-def collect_stage_bonus_ids(rule_docs: list[dict[str, Any]], *, stage: str) -> list[str]:
-    """按与 format_rules_for_stage() 完全一致的全局编号顺序，返回本阶段所有 bonus 级规则的全局 ID。"""
-    bonus_ids: list[str] = []
-    global_seq = 0
-    for doc in rule_docs or []:
-        blob = parse_structured_rules_blob(doc.get("structured_rules") or doc.get("structured_rules_json"))
-        if blob and blob.get("status") in ("ok", "partial") and isinstance(blob.get("rules"), list):
-            matched = [r for r in blob["rules"] if _stage_matches(str(r.get("stage") or "both"), stage)]
-            if not matched:
-                continue
-            matched.sort(key=lambda r: (_LEVEL_ORDER.get(str(r.get("level") or "core"), 1), str(r.get("id") or "")))
-            for r in matched:
-                global_seq += 1
-                if str(r.get("level") or "core") == "bonus":
-                    bonus_ids.append(f"R{global_seq:03d}")
-    return bonus_ids
+    return StageRulesBundle(payload, required_ids, bonus_ids, skipped_rules)

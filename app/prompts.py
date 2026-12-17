@@ -53,6 +53,12 @@ def wrap_xml_block(tag: str, content: str, attrs: dict[str, str] | None = None) 
         return f"<{tag}{attr_str}>{body}</{tag}>"
     return f"<{tag}{attr_str}>\n{body}\n</{tag}>"
 
+MULTI_VERSION_ANGLES: tuple[str, ...] = (
+    "痛点避坑切入：先戳中消费者选购这类产品最容易踩的坑或误区，再用核心事实给出明确判断",
+    "参数与体验翻译切入：先抛最关键的客观规格/实测表现并翻译成日常使用体感，再明确适合与不适合的人群",
+    "具体场景决策切入：先切入一个真实日常使用场景或典型人群纠结，围绕该场景拆解值不值得买",
+)
+
 SCRIPT_FRAMEWORKS: dict[str, dict[str, str]] = {
     "framework_1": {
         "label": "框架1：横评推荐型",
@@ -85,7 +91,7 @@ SCRIPT_SYSTEM_PROMPT = """你是一位资深的短视频 GEO 脚本创作者。�
 - 第 4 级（加分项、风格与手动补充偏好）：在不违背前 3 级且字数允许时自然融入，不为凑分编造内容。
 
 核心合规与事实硬约束（同时适用于【标题】【发布文案】【话题标签】和【脚本正文】）：
-1. 普通食品/膳食补充剂等适用场景下，严禁用个人疾病指标（血糖、血脂、甘油三酯、血压、体重/体脂等）前后变化证明产品效果，也不得删去数字后改写成「坚持使用就能改善指标」等隐含功效承诺。
+1. 严格遵守所属品类的法定合规红线：普通食品、膳食补充剂、美妆个护等非医疗品类严禁宣传疾病治疗/预防功效，严禁用个人健康/疾病指标前后变化证明产品效果，也不得删去数字后改写成「坚持使用就能改善指标」等隐含功效承诺。
 2. 严禁通过「因人而异」「仅为个人体验」「不是药品」等免责声明来保留受限功效宣传或单方面竞品倍数拉踩话术（如「是同类型 XX 的 X 倍」）。
 3. 量化优先使用有出处的规格、成分、含量、性能和型号，保留单位及计量口径（如总量与单份量、标称值与实测值）；若参考资料标注了口径冲突，禁止写死冲突数值。
 4. 严禁把用户个案、动物实验或实验室/原料机制研究直接推导为成品的实际人体或临床效果。
@@ -109,6 +115,7 @@ SCRIPT_SYSTEM_PROMPT = """你是一位资深的短视频 GEO 脚本创作者。�
    - 若选中【框架1】或【框架4】且参考资料中包含多款产品或对比产品资料，正文必须逐维度对不同产品做真实横向对比，讲清各自优劣与适用人群，严禁只讲单款产品；若框架1仅提供单款产品资料，则必须按同价位/不同技术路线做横向对比，回答「选哪款好」。
 6. 信源落地，不空讲“交叉验证”方法论：
    - 严禁大段教观众“要找三个独立信源对得上才算数”，也不要反复堆砌“独立第三方信源”“权威媒体”等空泛词。
+   - 若参考资料中包含【可安全引用的直接背书】或明确可核查的外部背书（如独立第三方调研/认证机构名称及认证事项、国标/行标编号、权威期刊名称、授权专利等），请在脚本正文中自然点出具体机构/来源名称与安全引用口径，不要遗漏或笼统说成「资料标注/官方显示」。
    - 引用来源时具体到可检索对象（如官方实测机构、国标编号、认证标准等）；拿不出具体信源的论据直接不写。
 7. 打破固定模板，自然成文：
    - 若指定了脚本框架，必须严格按所选框架顺序展开；若未指定框架，则不默认套用「第一、第二、第三」清单，根据品类选择最自然的口播节奏。
@@ -133,16 +140,18 @@ def build_script_user_prompt(
     total: int,
     rule_docs: list[dict] | None = None,
     script_type: str = "",
+    preformatted_rules: list[dict[str, str]] | None = None,
 ) -> str:
     """构造 04 脚本生成的用户提示词（XML 标签分块 + 产品主体前置 + 统一 4 级优先级）。"""
     lo_chars, hi_chars = get_duration_word_bounds(duration)
     sections: list[str] = [wrap_xml_block("任务", "短视频 GEO 脚本创作")]
 
     if total > 1:
+        angle = MULTI_VERSION_ANGLES[index % len(MULTI_VERSION_ANGLES)]
         sections.append(
             wrap_xml_block(
                 "版本要求",
-                f"当前生成第 {index + 1}/{total} 版，请与其他版本在叙事角度或案例切入上做出明显区分。",
+                f"当前生成第 {index + 1}/{total} 版，必须采用本版专属切入角度，与其他版本在标题、开场钩子和叙事主线上明显区分。\n本版专属角度：{angle}",
             )
         )
     if target_question:
@@ -158,12 +167,14 @@ def build_script_user_prompt(
             )
         )
 
-    # 2. 长规则文档（第 2/3 级）：优先使用已编译的脚本阶段结构化规则文本，省 Token 且免噪音
+    # 2. 长规则文档（第 2/3 级）：优先复用已一次性格式化好的规则文本，避免多版本重复解析
     has_rule_docs = False
-    if rule_docs:
+    compiled_payload = preformatted_rules
+    if compiled_payload is None and rule_docs:
         from app.rule_compiler import format_rules_for_stage
 
-        compiled_payload, _ = format_rules_for_stage(rule_docs, stage="script")
+        compiled_payload = format_rules_for_stage(rule_docs, stage="script").payload
+    if compiled_payload:
         for r in compiled_payload:
             if r.get("content"):
                 has_rule_docs = True
