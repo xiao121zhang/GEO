@@ -1,0 +1,729 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "GEO 视频分析 API",
+    "version": "2.0.0",
+    "description": "GEO 短视频创作、脚本诊断与视频双轨诊断平台后端接口规范（OpenAPI 3.0.3，可直接导入 Apifox / Postman）。\n\n除 `POST /api/auth`（login / register）外，其余接口均需在请求头携带 `Authorization: Bearer <token>`。"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8000",
+      "description": "本地开发环境"
+    }
+  ],
+  "tags": [
+    { "name": "认证", "description": "用户登录、自助注册、登出与登录态校验" },
+    { "name": "系统与规则", "description": "启动健康检查与自定义规则文档管理" },
+    { "name": "脚本生成与管理", "description": "参考资料预解析、并发脚本生成、Word 导出与历史记录 CRUD" },
+    { "name": "脚本诊断", "description": "短视频脚本 GEO 诊断与历史查询" },
+    { "name": "视频诊断与拍摄清单", "description": "成片双轨取证诊断、历史查询与拍摄执行清单生成" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "通过 POST /api/auth (action=login) 获取的 JWT Token"
+      }
+    },
+    "parameters": {
+      "HeaderTaskId": {
+        "name": "X-Task-Id",
+        "in": "header",
+        "required": false,
+        "description": "任务标识，用于隔离同一账号下不同任务的规则文档与参考资料（默认 default）",
+        "schema": { "type": "string", "example": "task_demo_001" }
+      },
+      "HeaderRequestId": {
+        "name": "X-Request-Id",
+        "in": "header",
+        "required": false,
+        "description": "可选链路追踪 ID（最长 32 位，不传自动生成）",
+        "schema": { "type": "string", "maxLength": 32 }
+      }
+    },
+    "schemas": {
+      "PublicUser": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "example": 1 },
+          "username": { "type": "string", "example": "admin" },
+          "role": { "type": "string", "enum": ["admin", "user"], "example": "admin" }
+        },
+        "required": ["id", "username", "role"]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean", "example": false },
+          "error": { "type": "string", "example": "参数校验失败" },
+          "code": { "type": "string", "nullable": true, "example": "UNAUTHORIZED" },
+          "request_id": { "type": "string", "example": "a1b2c3d4" }
+        },
+        "required": ["ok", "error", "request_id"]
+      },
+      "CompiledRuleItem": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "规则内部唯一编号", "example": "R001" },
+          "name": { "type": "string", "description": "规则名称", "example": "画面信息强化" },
+          "level": { "type": "string", "enum": ["veto", "core", "bonus"], "description": "优先级：veto=一票否决 / core=核心规则 / bonus=建议加分", "example": "core" },
+          "stage": { "type": "string", "enum": ["both", "script", "video"], "description": "适用阶段：both=脚本+视频 / script=仅脚本 / video=仅视频", "example": "video" },
+          "requirement": { "type": "string", "description": "具体执行要求" },
+          "pass_criteria": { "type": "string", "description": "合格与不合格判定边界" },
+          "source_text": { "type": "string", "description": "原文档摘录片段（仅用于校验与前端核对，不传给诊断模型）" }
+        },
+        "required": ["id", "name", "level", "stage", "requirement", "pass_criteria", "source_text"]
+      },
+      "CompiledRulesSummary": {
+        "type": "object",
+        "properties": {
+          "version": { "type": "integer", "description": "规则编译器版本号", "example": 5 },
+          "status": { "type": "string", "enum": ["ok", "partial", "failed", "skipped", "legacy"], "description": "编译状态（partial 表示文档超长有截断）", "example": "ok" },
+          "error": { "type": "string", "description": "失败、超时或截断提示文案", "example": "" },
+          "total": { "type": "integer", "description": "提取的脚本/视频诊断规则总条数", "example": 12 },
+          "rules": { "type": "array", "items": { "$ref": "#/components/schemas/CompiledRuleItem" } }
+        }
+      },
+      "RuleFileMeta": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "example": 12 },
+          "doc_type": { "type": "string", "enum": ["rule", "reference"], "example": "rule" },
+          "filename": { "type": "string", "example": "GEO规则手册.pdf" },
+          "updated_at": { "type": "string", "example": "2026-12-15 11:00:00" },
+          "compiled": { "$ref": "#/components/schemas/CompiledRulesSummary", "description": "仅 doc_type=rule 时返回" }
+        }
+      },
+      "ScriptDiagnosisItem": {
+        "type": "object",
+        "properties": {
+          "rule": { "type": "string", "description": "GEO 规则名称（多篇诊断自动带 [篇N] 前缀）", "example": "开头给出答案" },
+          "loc": { "type": "string", "description": "脚本位置展示文本（语义位置 + 行号）", "example": "开场 · 第2行" },
+          "line_start": { "type": "integer", "minimum": 1, "description": "对应原稿起始行号（前端点击定位高亮用）", "example": 2 },
+          "line_end": { "type": "integer", "minimum": 1, "description": "对应原稿结束行号（前端点击定位高亮用）", "example": 2 },
+          "ok": { "type": "boolean", "description": "是否符合该规则（true=符合，false=建议修改）", "example": false },
+          "why": { "type": "string", "description": "问题说明或达标原因", "example": "开头只做铺垫，观众听完第一句还不知道怎么选。" },
+          "advice": { "type": "string", "description": "可执行修改建议（ok=true 时为「保留当前表达。」）", "example": "把判断方法放到第一句，直接给出选购标准。" }
+        },
+        "required": ["rule", "loc", "line_start", "line_end", "ok", "why", "advice"]
+      },
+      "ScriptDiagnosisRecord": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "example": 18 },
+          "user_id": { "type": "string", "description": "发起诊断的用户名", "example": "admin" },
+          "task_id": { "type": "string", "example": "task_demo_001" },
+          "script_text": { "type": "string" },
+          "rule_files": { "type": "array", "items": { "type": "string" } },
+          "model_used": { "type": "string", "example": "deepseek:deepseek-v4-flash" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/ScriptDiagnosisItem" } },
+          "issues_count": { "type": "integer", "example": 3 },
+          "created_at": { "type": "string", "example": "2026-12-15 11:00:00" }
+        }
+      },
+      "VideoDiagnosisItem": {
+        "type": "object",
+        "properties": {
+          "rule": { "type": "string", "example": "画面信息强化" },
+          "start": { "type": "number", "description": "起始秒数（前端点击跳转播放器用）", "example": 12.0 },
+          "loc": { "type": "string", "description": "时间段展示文本（M:SS–M:SS / 全片 / 拟发布标题）", "example": "0:12–0:20" },
+          "ok": { "type": "boolean", "example": false },
+          "why": { "type": "string", "description": "问题说明" },
+          "advice": { "type": "string", "description": "修改建议" }
+        },
+        "required": ["rule", "start", "loc", "ok", "why", "advice"]
+      },
+      "VideoDiagnosisRecord": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "example": 9 },
+          "user_id": { "type": "string", "example": "admin" },
+          "task_id": { "type": "string", "example": "task_demo_001" },
+          "title": { "type": "string", "example": "控糖益生菌怎么选" },
+          "filename": { "type": "string", "example": "demo.mp4" },
+          "duration_sec": { "type": "number", "example": 62.5 },
+          "rule_files": { "type": "array", "items": { "type": "string" } },
+          "model_used": { "type": "string", "example": "deepseek:deepseek-v4-flash" },
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/VideoDiagnosisItem" } },
+          "issues_count": { "type": "integer", "example": 2 },
+          "created_at": { "type": "string", "example": "2026-12-15 11:00:00" }
+        }
+      },
+      "ShootingSheetItem": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "example": "shot_1" },
+          "pos": { "type": "string", "description": "对应片段位置", "example": "开头 0-5s" },
+          "name": { "type": "string", "description": "核对项名称", "example": "产品包装特写" },
+          "source": { "type": "string", "description": "规则来源", "example": "上传规则" },
+          "desc": { "type": "string", "description": "执行要求说明" },
+          "task": { "type": "string", "description": "具体拍摄动作提示" },
+          "ref": { "type": "string", "description": "对应脚本片段引用" }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/auth": {
+      "get": {
+        "tags": ["认证"],
+        "summary": "校验当前登录态",
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": {
+            "description": "当前已登录用户信息",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "user": { "$ref": "#/components/schemas/PublicUser" },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或 Token 已失效",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } }
+          }
+        }
+      },
+      "post": {
+        "tags": ["认证"],
+        "summary": "统一认证动作（登录 / 注册 / 退出）",
+        "description": "通过 `action` 字段分发：`login`（默认）、`register`、`logout`。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": { "type": "string", "enum": ["login", "register", "logout"], "default": "login" },
+                  "username": { "type": "string", "example": "admin" },
+                  "password": { "type": "string", "example": "123456" },
+                  "confirm_password": { "type": "string", "description": "注册时可选二次确认密码" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "操作成功（login/register 返回 token 和 user；logout 返回 ok）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "token": { "type": "string", "nullable": true },
+                    "user": { "$ref": "#/components/schemas/PublicUser" },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "参数校验失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "用户名或密码错误", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/bootstrap": {
+      "get": {
+        "tags": ["系统与规则"],
+        "summary": "获取服务健康状态、当前用户与已上传规则文件",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "responses": {
+          "200": {
+            "description": "初始化数据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "user": { "$ref": "#/components/schemas/PublicUser" },
+                    "task_id": { "type": "string" },
+                    "files": { "type": "array", "items": { "$ref": "#/components/schemas/RuleFileMeta" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/rules": {
+      "post": {
+        "tags": ["系统与规则"],
+        "summary": "上传并解析自定义规则文档",
+        "description": "支持 `.txt` / `.md` / `.json` / `.csv` / `.pdf` / `.docx` / `.xlsx` / `.xls`，大小 ≤ 20MB。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["rules_file"],
+                "properties": {
+                  "rules_file": { "type": "string", "format": "binary", "description": "规则文件" },
+                  "task_id": { "type": "string", "description": "可选，覆盖请求头 X-Task-Id" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "解析并入库成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "task_id": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "compile_status": { "type": "string", "enum": ["ok", "partial", "failed", "skipped"], "example": "ok" },
+                    "compile_error": { "type": "string", "example": "" },
+                    "files": { "type": "array", "items": { "$ref": "#/components/schemas/RuleFileMeta" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "文件格式或大小校验失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "delete": {
+        "tags": ["系统与规则"],
+        "summary": "删除指定规则文件或清空当前任务全部规则",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "description": "指定要删除的规则文件名；不传则清空当前任务全部规则",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "task_id": { "type": "string" },
+                    "deleted": { "type": "integer" },
+                    "files": { "type": "array", "items": { "$ref": "#/components/schemas/RuleFileMeta" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/scripts": {
+      "get": {
+        "tags": ["脚本生成与管理"],
+        "summary": "查询历史生成脚本列表",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 } },
+          { "name": "task_id", "in": "query", "schema": { "type": "string" }, "description": "可选，按任务 ID 筛选" },
+          { "name": "scope", "in": "query", "schema": { "type": "string", "enum": ["all", "mine"], "default": "all" }, "description": "管理员可查 all/mine，普通用户固定 mine" }
+        ],
+        "responses": {
+          "200": {
+            "description": "历史脚本列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "scope": { "type": "string", "enum": ["all", "mine"] },
+                    "history": { "type": "array", "items": { "type": "object" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["脚本生成与管理"],
+        "summary": "生成脚本 / 预解析参考资料（FormData）或导出 Word（JSON）",
+        "description": "支持两种请求格式：\n- `multipart/form-data`：生成脚本；若 `action=parse_reference` 则仅解析 `reference_file` 并返回文本。\n- `application/json`：`action=export_docx` 导出 `.docx` 文件流。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": { "type": "string", "description": "留空为生成脚本；传 parse_reference 仅解析参考资料文件" },
+                  "task_id": { "type": "string" },
+                  "target_question": { "type": "string", "description": "目标提问词（可选）" },
+                  "reference_text": { "type": "string", "description": "参考资料文本（与 reference_file 至少填一项）" },
+                  "reference_file": { "type": "string", "format": "binary", "description": "参考资料文件（支持文档/Excel/图片，≤20MB）" },
+                  "requirements": { "type": "string", "description": "创作要求（可选）" },
+                  "script_type": { "type": "string", "enum": ["", "framework_1", "framework_2", "framework_3", "framework_4", "framework_5"] },
+                  "duration": { "type": "string", "example": "60秒" },
+                  "count": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 },
+                  "rules": { "type": "string", "description": "手动补充规则 JSON 数组字符串" }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["action", "text"],
+                "properties": {
+                  "action": { "type": "string", "enum": ["export_docx"] },
+                  "text": { "type": "string", "description": "脚本正文" },
+                  "filename": { "type": "string", "example": "脚本1.docx" },
+                  "title": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "生成成功 / 预解析成功 / Word 文件流",
+            "content": {
+              "application/json": { "schema": { "type": "object" } },
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": { "schema": { "type": "string", "format": "binary" } }
+            }
+          },
+          "400": { "description": "参数错误", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "put": {
+        "tags": ["脚本生成与管理"],
+        "summary": "覆盖保存历史脚本",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["id", "text"],
+                "properties": {
+                  "id": { "type": "integer", "example": 1 },
+                  "text": { "type": "string", "description": "更新后的脚本正文（也兼容 content 字段）" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "保存成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "id": { "type": "integer" },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "404": { "description": "记录不存在或无权修改", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "delete": {
+        "tags": ["脚本生成与管理"],
+        "summary": "删除历史脚本",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "id", "in": "query", "required": true, "schema": { "type": "integer" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "删除结果",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "deleted": { "type": "boolean" },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/diagnosis/script": {
+      "get": {
+        "tags": ["脚本诊断"],
+        "summary": "查询脚本诊断历史",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 } },
+          { "name": "scope", "in": "query", "schema": { "type": "string", "enum": ["mine", "all"], "default": "mine" }, "description": "管理员传 all 查全员，普通用户固定 mine" },
+          { "name": "task_id", "in": "query", "schema": { "type": "string" }, "description": "可选，按任务 ID 筛选" }
+        ],
+        "responses": {
+          "200": {
+            "description": "脚本诊断历史列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "scope": { "type": "string", "enum": ["mine", "all"] },
+                    "records": { "type": "array", "items": { "$ref": "#/components/schemas/ScriptDiagnosisRecord" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "post": {
+        "tags": ["脚本诊断"],
+        "summary": "执行脚本 GEO 诊断",
+        "description": "严格对照同 `task_id` 下已上传的规则文档及 `extra_rules` 进行逐行 GEO 诊断（不传入产品参考资料，支持多篇脚本自动分篇并发），结果自动持久化至 `geo_script_diagnosis`。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                  "text": { "type": "string", "description": "待诊断脚本原文", "example": "餐后血糖老是波动？选控糖益生菌重点看这两株专利菌..." },
+                  "extra_rules": {
+                    "type": "array",
+                    "description": "本次临时补充的手动规则",
+                    "items": { "type": "string" },
+                    "example": ["前3秒必须直接抛出核心结论"]
+                  },
+                  "task_id": { "type": "string", "description": "任务 ID（优先级高于 X-Task-Id）", "example": "task_demo_001" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "脚本诊断成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "record_id": { "type": "integer", "nullable": true, "example": 18 },
+                    "model": { "type": "string", "example": "deepseek:deepseek-v4-flash" },
+                    "rule_files": { "type": "array", "items": { "type": "string" } },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/ScriptDiagnosisItem" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "参数校验失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "模型调用或服务内部异常", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/diagnosis/video": {
+      "get": {
+        "tags": ["视频诊断与拍摄清单"],
+        "summary": "查询视频诊断历史",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 50, "minimum": 1, "maximum": 200 } },
+          { "name": "scope", "in": "query", "schema": { "type": "string", "enum": ["mine", "all"], "default": "mine" } },
+          { "name": "task_id", "in": "query", "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "视频诊断历史列表",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "scope": { "type": "string", "enum": ["mine", "all"] },
+                    "records": { "type": "array", "items": { "$ref": "#/components/schemas/VideoDiagnosisRecord" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["视频诊断与拍摄清单"],
+        "summary": "执行视频双轨取证诊断（FormData）或抽帧轻量诊断（JSON）",
+        "description": "- `multipart/form-data`（主模式）：上传完整视频（≤200MB），执行 10 秒窗 1fps 视觉 VLM ∥ 音轨 ASR 双轨取证与两级 SHA-256 缓存终审。\n- `application/json`（轻量降级模式）：直接传 base64 关键帧数组。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": ["video_file"],
+                "properties": {
+                  "video_file": { "type": "string", "format": "binary", "description": "成片视频文件（MP4/MOV/WebM，≤200MB）" },
+                  "title": { "type": "string", "description": "可选，拟发布标题（留空时自动跳过标题类规则检查）" },
+                  "duration": { "type": "number", "description": "视频时长（秒，正数，默认 60）", "example": 60 },
+                  "script_text": { "type": "string", "description": "可选对照定稿脚本" },
+                  "extra_rules": { "type": "string", "description": "手动规则 JSON 数组字符串或按行分隔文本" },
+                  "task_id": { "type": "string" }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "title": { "type": "string", "description": "可选，拟发布标题（留空时自动跳过标题类规则检查）" },
+                  "filename": { "type": "string" },
+                  "duration": { "type": "number", "default": 60 },
+                  "script_text": { "type": "string" },
+                  "frames": { "type": "array", "items": { "type": "string" }, "description": "base64 DataURL 帧数组" },
+                  "extra_rules": { "type": "array", "items": { "type": "string" } },
+                  "task_id": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "视频诊断成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "record_id": { "type": "integer", "nullable": true },
+                    "model": { "type": "string" },
+                    "duration": { "type": "number" },
+                    "rule_files": { "type": "array", "items": { "type": "string" } },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/VideoDiagnosisItem" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "参数校验失败或超过 200MB", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "诊断执行异常", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/diagnosis/shooting-sheet": {
+      "post": {
+        "tags": ["视频诊断与拍摄清单"],
+        "summary": "生成拍摄执行清单",
+        "description": "基于定稿脚本与已上传规则文档，由 LLM 实时生成可执行拍摄核对清单。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["script_text"],
+                "properties": {
+                  "script_text": { "type": "string", "description": "定稿脚本正文（也兼容 text 字段）" },
+                  "extra_rules": { "type": "array", "items": { "type": "string" } },
+                  "task_id": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "生成成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "model": { "type": "string" },
+                    "rule_files": { "type": "array", "items": { "type": "string" } },
+                    "items": { "type": "array", "items": { "$ref": "#/components/schemas/ShootingSheetItem" } },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "参数校验失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    }
+  }
+}

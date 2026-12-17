@@ -62,7 +62,7 @@ def normalize_script_type(raw: str) -> str:
 
 
 def normalize_script_output(text: str) -> str:
-    """后处理脚本输出：确保「发布文案与话题」中的 #话题 始终另起一行，不改动脚本正文。"""
+    """后处理脚本输出：确保「标题：」独立成行、「发布文案与话题」中的 #话题 始终另起一行，不改动脚本正文。"""
     raw = (text or "").strip()
     if not raw:
         return raw
@@ -78,10 +78,16 @@ def normalize_script_output(text: str) -> str:
     fixed_lines: list[str] = []
     for line in header_part.splitlines():
         stripped = line.strip()
+        # 若模型将「标题：xxx」写在同一行，规范化为「标题：\nxxx」
+        title_inline = re.match(r"^标题[：:]\s*(.+)$", stripped)
+        if title_inline:
+            fixed_lines.append("标题：")
+            fixed_lines.append(title_inline.group(1).strip())
+            continue
         if (
             stripped
             and not stripped.startswith("#")
-            and not re.match(r"^发布文案与话题[：:]?$", stripped)
+            and not re.match(r"^(?:标题|发布文案与话题)[：:]?$", stripped)
             and re.search(r"#[^\s#]+", stripped)
         ):
             m = re.match(r"^(.+?)\s*(#[^\s#].*)$", stripped)
@@ -334,8 +340,10 @@ def _build_mock_script(
     topic = target_question or "好物选购指南"
     body_ref = merged_reference or "从日常真实需求出发，把核心参数和适用场景一次讲透。"
     return (
+        f"标题：\n"
+        f"{topic}值不值得买？看完再决定\n\n"
         f"发布文案与话题：\n"
-        f"{topic}，看完这条少走弯路！\n"
+        f"{topic}，拆解核心规格与适用人群，看完这条少走弯路！\n\n"
         f"#好物推荐 #选购攻略 #实用干货\n\n"
         f"脚本正文：\n"
         f"{opening}\n\n"
@@ -625,7 +633,7 @@ def build_script_docx_bytes(text: str, title: str = "") -> bytes:
             run.font.name = "Microsoft YaHei"
             run._element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
 
-    section_headers = ("发布文案与话题：", "发布文案与话题:", "脚本正文：", "脚本正文:")
+    section_headers = ("标题：", "标题:", "发布文案与话题：", "发布文案与话题:", "脚本正文：", "脚本正文:")
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line:
@@ -636,7 +644,7 @@ def build_script_docx_bytes(text: str, title: str = "") -> bytes:
         run = p.add_run(line)
         run.font.name = "Microsoft YaHei"
         run._element.rPr.rFonts.set(qn("w:eastAsia"), "Microsoft YaHei")
-        if line in section_headers or line.startswith(("发布文案与话题", "脚本正文")):
+        if line in section_headers or line.startswith(("标题：", "标题:", "发布文案与话题", "脚本正文")):
             run.bold = True
             run.font.size = Pt(12)
 
