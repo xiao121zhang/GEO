@@ -2525,9 +2525,16 @@ async function runScriptDiagnosis() {
 
 function extractScriptTitle(scriptText, linkedScript) {
   const raw = String(scriptText || '');
-  const titleMatch = raw.match(/^\s*标题\s*[：:]\s*(.+)$/m);
-  if (titleMatch && titleMatch[1].trim()) {
-    return titleMatch[1].trim().slice(0, 60);
+  const titleMatch = raw.match(/(?:^|\n)\s*标题\s*[：:]\s*([^\n]*)/);
+  if (titleMatch) {
+    const inline = titleMatch[1].trim();
+    if (inline) return inline.slice(0, 60);
+    const rest = raw.slice(titleMatch.index + titleMatch[0].length);
+    const nextLine = rest
+      .split('\n')
+      .map(s => s.trim())
+      .find(s => s && !/^(?:发布文案与话题|脚本正文)[：:]?$/.test(s) && !s.startsWith('#'));
+    if (nextLine) return nextLine.slice(0, 60);
   }
   if (linkedScript && String(linkedScript.target || '').trim()) {
     return String(linkedScript.target).trim().slice(0, 60);
@@ -2535,7 +2542,7 @@ function extractScriptTitle(scriptText, linkedScript) {
   const firstLine = raw
     .split('\n')
     .map(s => s.trim())
-    .find(s => s && !/^(?:发布文案与话题|脚本正文)[：:]?$/.test(s) && !s.startsWith('#'));
+    .find(s => s && !/^(?:标题|发布文案与话题|脚本正文)[：:]?$/.test(s) && !s.startsWith('#'));
   if (!firstLine) return '';
   const sent = firstLine.match(/^[^？?。！!]{4,60}[？?。！!]/);
   return (sent ? sent[0] : firstLine).trim().slice(0, 60);
