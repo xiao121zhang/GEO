@@ -1408,24 +1408,48 @@ body.hide-sidebar .main {
 
 .production {
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .production .card {
   margin: 0;
   padding: 18px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.production .panelHead {
+  min-height: 44px;
+  align-items: flex-start;
+}
+
+.production .blank {
+  flex: 1;
+  min-height: 240px;
 }
 
 .production .drop {
-  padding: 46px 16px;
-  margin: 14px 0;
+  flex: 1;
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 20px;
+  margin: 0 0 12px;
 }
 
-.production .uploadCard {
-  position: sticky;
-  top: 16px;
+.production .drop h2,
+.production .drop p {
+  margin: 0;
+}
+
+.production .uploadCard > p.small {
+  margin: 0;
 }
 
 .shotProgress {

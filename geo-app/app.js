@@ -522,7 +522,7 @@ function render() {
     const pageHeader = head('脚本生成', '将自定义规则与参考资料结合，生成短视频脚本。', topActions);
     h =
       pageHeader +
-      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等（支持直接拖拽文件到此处解析）" oninput="onMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')">${esc(
+      `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，请确认解析后的文本内容）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等（支持直接拖拽文件到此处解析）" oninput="onMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')">${esc(
         scriptDraft.material
       )}</textarea><div class="file-upload-row"><div id="materialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')"><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
         scriptDraft.materialFile ? '' : 'display:none'
@@ -539,7 +539,7 @@ function render() {
         getScriptTypeDesc(scriptDraft.scriptType) ? '' : 'display:none'
       }">${esc(getScriptTypeDesc(scriptDraft.scriptType))}</p><div id="compareMaterialWrap" style="margin-top:12px;padding:14px 16px;border:1px solid #d9e6ff;border-radius:10px;background:#f8fbff;${
         isCompareFramework(scriptDraft.scriptType) ? '' : 'display:none'
-      }"><label style="margin-top:0">对比产品参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（框架一/框架四需额外提供对比产品资料，文本或文件至少提供一项）</span></label><textarea id="compareMaterial" placeholder="粘贴对比产品的品牌信息、核心参数、价格、卖点等（支持直接拖拽文件到此处解析）" oninput="onCompareMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')">${esc(
+      }"><label style="margin-top:0">对比产品参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（框架一/框架四需额外提供对比产品资料，请确认解析后的文本内容）</span></label><textarea id="compareMaterial" placeholder="粘贴对比产品的品牌信息、核心参数、价格、卖点等（支持直接拖拽文件到此处解析）" oninput="onCompareMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')">${esc(
         scriptDraft.compareMaterial || ''
       )}</textarea><div class="file-upload-row"><div id="compareMaterialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')"><input id="compareMaterialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readCompareMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽对比产品资料文件到此处</span></div><button type="button" id="clearCompareMaterialFileBtn" class="btn-clear-file" style="${
         scriptDraft.compareMaterialFile ? '' : 'display:none'
@@ -1241,7 +1241,7 @@ const SCRIPT_TYPE_OPTIONS = [
   {
     value: 'framework_1',
     label: '框架一：多产品横评对比',
-    desc: '疑问标题+时间锚点+前15s总结论+分维度/分机型横评1、2、3+总结推荐'
+    desc: '首句带年份直接回答，按同维度、同口径、双方有据的项目对比体验和人群'
   },
   {
     value: 'framework_2',
@@ -1251,17 +1251,17 @@ const SCRIPT_TYPE_OPTIONS = [
   {
     value: 'framework_3',
     label: '框架三：科普原理类',
-    desc: '科普类疑问+给出结论是什么+原理大白话解释+植入自家产品+适合对应人群+总结技术选购型建议'
+    desc: '首句解释概念或原理，用主推产品举例说明，末句回扣原问题'
   },
   {
     value: 'framework_4',
     label: '框架四：双机型对比类',
-    desc: '机型对比式标题+开篇直接给出谁适合+画质表现+功能差异+适用人群+总结建议'
+    desc: '首句点明各自适合谁，只对比同维度、同口径、双方有据的项目，说明体验差异'
   },
   {
     value: 'framework_5',
     label: '框架五：选购避坑类',
-    desc: '选购避坑类提问+前置核心避坑结论+逐一阐述踩坑点1、2、3+不同需求怎么选+选购清单'
+    desc: '首句点名三个具体避坑点，逐项解释，再按需求给出有依据的型号，资料充足时推荐约三款，最后自然收尾'
   }
 ];
 
@@ -1310,7 +1310,7 @@ async function generate() {
   if (generating) return;
 
   const targetQuestion = ($('target')?.value || '').trim();
-  const referenceText = ($('material')?.value || scriptDraft.material || '').trim();
+  const referenceText = ($('material')?.value ?? scriptDraft.material ?? '').trim();
   const referenceFile = scriptDraft.materialFile || $('materialFile')?.files?.[0] || null;
   const requirements = ($('request')?.value || scriptDraft.request || '').trim();
   const scriptType = (scriptDraft.scriptType || '').trim();
@@ -1339,14 +1339,14 @@ async function generate() {
     duration = `${sec}秒`;
   }
 
-  if (!referenceText && !referenceFile) {
+  if (!referenceText && (!referenceFile || scriptDraft.materialFileParsed)) {
     toast('请先填写参考资料或上传参考资料文件');
     return;
   }
 
   let finalReferenceText = referenceText;
   if (isCompareFramework(scriptType)) {
-    const compareText = ($('compareMaterial')?.value || scriptDraft.compareMaterial || '').trim();
+    const compareText = ($('compareMaterial')?.value ?? scriptDraft.compareMaterial ?? '').trim();
     const compareFile = scriptDraft.compareMaterialFile || $('compareMaterialFile')?.files?.[0] || null;
     scriptDraft.compareMaterial = compareText;
     scriptDraft.compareMaterialFile = compareFile;
@@ -1354,14 +1354,12 @@ async function generate() {
       toast('对比产品资料正在解析中，请稍候片刻再生成');
       return;
     }
-    if (!compareText && !compareFile) {
-      toast('选择多产品对比框架时，请先填写或上传对比产品参考资料');
+    if (!compareText) {
+      toast('请填写对比产品参考资料，或重新上传附件解析后再生成');
       if ($('compareMaterial')) $('compareMaterial').focus();
       return;
     }
-    if (compareText) {
-      finalReferenceText = `【主推产品参考资料】\n${referenceText || '（见附件）'}\n\n【对比产品参考资料】\n${compareText}`;
-    }
+    finalReferenceText = `【主推产品参考资料】\n${referenceText || '（见附件）'}\n\n【对比产品参考资料】\n${compareText}`;
   }
 
   const formData = new FormData();
@@ -1411,11 +1409,13 @@ async function generate() {
       $('generateBtn').textContent = '生成脚本';
     }
     refreshGeneratedScriptsUI();
+    const partialTip = state.scripts.length < Number(count)
+      ? `已交付${state.scripts.length}/${count}版，其余版本生成失败或未通过校验。` : '';
     const truncTip = data.received?.reference_truncated ? '（参考文档较长已自动截断）' : '';
     const modelTip = (data.models_used || []).join(', ');
     toast(
       data.mode === 'llm'
-        ? `脚本已生成（${modelTip}）${truncTip}`
+        ? `${partialTip}脚本已生成（${modelTip}）${truncTip}`
         : `后端模拟脚本已生成${truncTip}`
     );
   } catch (err) {

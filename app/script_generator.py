@@ -8,16 +8,15 @@ import json
 import logging
 import re
 import time
-import urllib.error
-import urllib.request
 
 import config
-from app.audit_client import AuditModelError, complete_model_async
+from app.audit_client import complete_model_async
 from app.doc_parser import MAX_DOC_CHARS, extract_document_text
 from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
-from app.reference_compiler import compile_reference_async
+from app.reference_compiler import compile_reference_async, join_reference, split_reference
 from app.rule_compiler import format_rules_for_stage
-from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
+from app.runtime import get_doc_semaphore, get_request_id, track_event
+from app.script_quality import InsufficientReference, ScriptQuality, ScriptQualityError
 from app.storage import (
     list_rule_documents,
     normalize_task_id,
@@ -141,193 +140,23 @@ def parse_rules_json(raw: str) -> list[str]:
 
 
 def _merge_reference(reference_text: str, file_text: str, filename: str) -> tuple[str, bool]:
-    text = reference_text.strip()
-    ftext = file_text.strip()
-    if not ftext:
-        merged = text
-    elif not text:
-        merged = ftext
-    elif ftext in text:
-        merged = text
-    elif text in ftext:
-        merged = ftext
-    else:
-        merged = f"{text}\n\n【附件参考资料：{filename}】\n{ftext}"
-
-    truncated = False
-    if len(merged) > MAX_DOC_CHARS:
-        truncated = True
-        original_len = len(merged)
-        logger.warning("合并后的参考资料共 %d 字超过上限 %d，已自动截断", original_len, MAX_DOC_CHARS)
-        merged = (
-            merged[:MAX_DOC_CHARS].rstrip()
-            + f"\n\n[注：参考资料总计 {original_len} 字，已截断至前 {MAX_DOC_CHARS} 字以防超出模型上下文上限]"
-        )
+    parts = split_reference(reference_text)
+    label = "主推" if "主推" in parts else "资料"
+    text, attachment = parts[label], file_text.strip()
+    if text == "（见附件）":
+        text = ""
+    if attachment and attachment not in text:
+        text = attachment if text in attachment else f"{text}\n\n【附件参考资料：{filename}】\n{attachment}"
+    parts[label] = text
+    if "主推" in parts and not all(parts.values()):
+        raise ValueError("请补充主推和对比产品的参考资料")
+    original_size = sum(map(len, parts.values()))
+    merged = join_reference(parts, MAX_DOC_CHARS)
+    truncated = sum(map(len, split_reference(merged).values())) < original_size
+    if truncated:
+        logger.warning("合并后的参考资料共 %d 字，已按来源分配截断额度", original_size)
+        merged += f"\n\n[注：参考资料总计 {original_size} 字，已按来源截断至 {MAX_DOC_CHARS} 字以内]"
     return merged, truncated
-
-
-def _prepare_llm_request(
-    provider_cfg: dict[str, str],
-    user_prompt: str,
-) -> tuple[str, dict, bool]:
-    """统一构造脚本生成请求的 base_url、OpenAI kwargs 与联网参数标记。"""
-    base_url = provider_cfg["base_url"].rstrip("/")
-    if base_url.endswith("/chat/completions"):
-        base_url = base_url[: -len("/chat/completions")]
-    search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
-    kwargs: dict = {
-        "model": provider_cfg["model"],
-        "messages": [
-            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.7,
-    }
-    if search_tools:
-        kwargs["tools"] = search_tools
-    if search_extra:
-        kwargs["extra_body"] = dict(search_extra)
-    return base_url, kwargs, bool(search_tools or search_extra)
-
-
-def _is_unsupported_search_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(k in msg for k in ("tool", "search", "extra", "unsupported"))
-
-
-def _call_llm_script(
-    provider_cfg: dict[str, str],
-    target_question: str,
-    merged_reference: str,
-    requirements: str,
-    duration: str,
-    rules_list: list[str],
-    index: int,
-    total: int,
-    rule_docs: list[dict] | None = None,
-    script_type: str = "",
-) -> str:
-    user_prompt = build_script_user_prompt(
-        target_question=target_question,
-        merged_reference=merged_reference,
-        requirements=requirements,
-        duration=duration,
-        rules_list=rules_list,
-        index=index,
-        total=total,
-        rule_docs=rule_docs,
-        script_type=script_type,
-    )
-    base_url, kwargs, has_search = _prepare_llm_request(provider_cfg, user_prompt)
-
-    try:
-        from openai import OpenAI
-    except ImportError:
-        OpenAI = None
-
-    if OpenAI is not None:
-        client = OpenAI(
-            api_key=provider_cfg["api_key"],
-            base_url=base_url,
-            timeout=60.0,
-            max_retries=2,
-        )
-        try:
-            completion = client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            if has_search and _is_unsupported_search_error(exc):
-                logger.warning("模型 %s 暂不支持联网参数，自动回退关闭联网重试: %s", provider_cfg.get("model"), exc)
-                kwargs.pop("tools", None)
-                kwargs.pop("extra_body", None)
-                completion = client.chat.completions.create(**kwargs)
-            else:
-                raise
-        return completion.choices[0].message.content or ""
-
-    # 兜底：若未安装 openai SDK，退回标准库 urllib
-    payload = {k: v for k, v in kwargs.items() if k != "extra_body"}
-    if "extra_body" in kwargs:
-        payload.update(kwargs["extra_body"])
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {provider_cfg['api_key']}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"] or ""
-
-
-async def _call_llm_script_async(
-    provider_cfg: dict[str, str],
-    target_question: str,
-    merged_reference: str,
-    requirements: str,
-    duration: str,
-    rules_list: list[str],
-    index: int,
-    total: int,
-    rule_docs: list[dict] | None = None,
-    script_type: str = "",
-) -> str:
-    """异步调用大模型（优先 openai.AsyncOpenAI，未安装时回退线程池）。"""
-    user_prompt = build_script_user_prompt(
-        target_question=target_question,
-        merged_reference=merged_reference,
-        requirements=requirements,
-        duration=duration,
-        rules_list=rules_list,
-        index=index,
-        total=total,
-        rule_docs=rule_docs,
-        script_type=script_type,
-    )
-
-    try:
-        from openai import AsyncOpenAI
-    except ImportError:
-        AsyncOpenAI = None
-
-    if AsyncOpenAI is not None:
-        base_url, kwargs, has_search = _prepare_llm_request(provider_cfg, user_prompt)
-        async with AsyncOpenAI(
-            api_key=provider_cfg["api_key"],
-            base_url=base_url,
-            timeout=60.0,
-            max_retries=2,
-        ) as client:
-            try:
-                completion = await client.chat.completions.create(**kwargs)
-            except Exception as exc:
-                if has_search and _is_unsupported_search_error(exc):
-                    logger.warning("模型 %s 暂不支持联网参数，自动回退关闭联网重试: %s", provider_cfg.get("model"), exc)
-                    kwargs.pop("tools", None)
-                    kwargs.pop("extra_body", None)
-                    completion = await client.chat.completions.create(**kwargs)
-                else:
-                    raise
-        return completion.choices[0].message.content or ""
-
-    return await asyncio.to_thread(
-        _call_llm_script,
-        provider_cfg=provider_cfg,
-        target_question=target_question,
-        merged_reference=merged_reference,
-        requirements=requirements,
-        duration=duration,
-        rules_list=rules_list,
-        index=index,
-        total=total,
-        rule_docs=rule_docs,
-        script_type=script_type,
-    )
-
-
-_ORIG_CALL_LLM_ASYNC = _call_llm_script_async
 
 
 def _build_mock_script(
@@ -339,9 +168,9 @@ def _build_mock_script(
     index: int,
 ) -> str:
     openings = [
-        "如果你正在挑这款产品，先别急着下单，听我把最关键的几点讲清楚。",
-        "很多人买之前只看价格，其实真正决定使用体验的就这几个核心地方。",
-        "今天不绕弯子，直接结合真实使用场景，告诉你到底值不值得选。",
+        "挑选时先看使用场景，再核对影响体验的规格。",
+        "适合自己的配置，取决于日常最常用的功能。",
+        "预算有限时，优先考虑每天都能用到的功能。",
     ]
     opening = openings[index % len(openings)]
     topic = target_question or "好物选购指南"
@@ -350,12 +179,12 @@ def _build_mock_script(
         f"标题：\n"
         f"{topic}值不值得买？看完再决定\n\n"
         f"发布文案与话题：\n"
-        f"{topic}，拆解核心规格与适用人群，看完这条少走弯路！\n\n"
+        "选购时哪些规格真正影响体验？\n\n"
         f"#好物推荐 #选购攻略 #实用干货\n\n"
         f"脚本正文：\n"
         f"{opening}\n\n"
         f"{body_ref}\n\n"
-        f"所以大家在选的时候，直接对照自己的预算和使用习惯来挑，基本就不会踩坑。"
+        "把预算和使用习惯对照起来，选择就更清楚了。"
     )
 
 
@@ -443,19 +272,17 @@ async def generate_scripts_async(
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
 
     model_chain = config.get_model_chain("text")
-    use_live_pipeline = bool(model_chain) and (_call_llm_script_async is _ORIG_CALL_LLM_ASYNC)
 
     # 进程级幂等防重（仅真实生产链路启用，避免连点重复跑整批 LLM）
     inflight_key = ""
-    if use_live_pipeline:
+    if model_chain:
         sig = hashlib.sha256(
             json.dumps(
                 [
                     uid,
                     tid,
                     target_question,
-                    merged_reference[:4000],
-                    len(merged_reference),
+                    merged_reference,
                     requirements,
                     duration,
                     script_type,
@@ -473,18 +300,24 @@ async def generate_scripts_async(
             return dict(await asyncio.shield(existing_task))
 
     async def _execute_batch() -> dict:
-        deadline_monotonic = time.monotonic() + SCRIPT_GENERATION_DEADLINE_SEC
+        batch_start = time.monotonic()
+        deadline_monotonic = batch_start + SCRIPT_GENERATION_DEADLINE_SEC
 
-        # 1. 整个请求只做一次素材与规则准备
+        # 整个请求只做一次素材与规则准备
         preformatted_rules = format_rules_for_stage(rule_docs, stage="script").payload if rule_docs else []
 
-        ref_compile_status = "skipped"
-        effective_reference = merged_reference
-        if use_live_pipeline:
-            compiled_ref = await compile_reference_async(merged_reference)
-            effective_reference = compiled_ref.get("prompt_text") or merged_reference
-            ref_compile_status = str(compiled_ref.get("status") or "skipped")
+        try:
+            compiled_ref = await asyncio.wait_for(
+                compile_reference_async(merged_reference), timeout=deadline_monotonic - time.monotonic()
+            )
+        except asyncio.TimeoutError as exc:
+            raise ScriptQualityError("参考资料准备超时，请稍后重试") from exc
+        effective_reference = compiled_ref["prompt_text"]
+        quality = ScriptQuality(compiled_ref["sources"], compiled_ref["data"], script_type)
+        ref_compile_status = compiled_ref["status"]
 
+        logger.info("脚本素材准备: task=%s status=%s elapsed_ms=%d", tid, ref_compile_status,
+                    int((time.monotonic() - batch_start) * 1000))
         logger.info(
             "开始异步并发生成脚本: task=%s target=%s duration=%s script_type=%s "
             "count=%d rule_docs=%d extra_rules=%d ref_chars=%d effective_ref_chars=%d ref_status=%s model_chain=%s",
@@ -501,224 +334,94 @@ async def generate_scripts_async(
             [f"{m['provider']}:{m['model']}" for m in model_chain] or ["mock"],
         )
 
-        llm_sem = get_llm_semaphore()
+        async def _call(messages: list[dict], i: int, attempt: int, *, review: bool = False) -> tuple[str, str]:
+            stage = "审读" if review else ("重写" if attempt else "创作")
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise ScriptQualityError("脚本生成超时，请稍后重试")
+            started = time.perf_counter()
+            model_tag = "chain:text"
+            status = "error"
+            try:
+                # 外层限制包括排队、网关重试与供应商降级，内层限制单次请求。
+                content, model_tag = await asyncio.wait_for(
+                    complete_model_async(
+                        messages, task_type="text", json_mode=review, temperature=0 if review else 0.7,
+                        web_search_enabled=False, timeout_sec=min(60.0, remaining),
+                    ), timeout=remaining,
+                )
+                status = "ok"
+                return content, model_tag
+            except asyncio.TimeoutError as exc:
+                raise ScriptQualityError(f"脚本{stage}超时，请稍后重试") from exc
+            finally:
+                elapsed = int((time.perf_counter() - started) * 1000)
+                provider, _, model = model_tag.partition(":")
+                logger.info("脚本%s: task=%s version=%d/%d attempt=%d status=%s model=%s elapsed_ms=%d",
+                            stage, tid, i + 1, count, attempt + 1, status, model_tag, elapsed)
+                track_event("llm_call", status=status, stage=stage, task_id=tid, duration_ms=elapsed,
+                            provider=provider, model=model, script_index=i + 1, attempt=attempt + 1)
 
         async def _generate_one(i: int) -> dict:
-            text = ""
-            item_mode = "mock"
-            item_provider = "mock"
-            item_model = "mock"
-
-            if use_live_pipeline:
-                # 统一经 audit_client 调用：共享 DeepSeek 60s 熔断、llm_semaphore 限流与剩余 deadline
+            model_tag = "mock:mock"
+            if model_chain:
                 user_prompt = build_script_user_prompt(
-                    target_question=target_question,
-                    merged_reference=effective_reference,
-                    requirements=requirements,
-                    duration=duration,
-                    rules_list=rules_list,
-                    index=i,
-                    total=count,
-                    preformatted_rules=preformatted_rules,
-                    script_type=script_type,
+                    target_question=target_question, merged_reference=effective_reference,
+                    requirements=requirements, duration=duration, rules_list=rules_list,
+                    index=i, total=count, preformatted_rules=preformatted_rules, script_type=script_type,
                 )
-                remaining = max(5.0, min(60.0, deadline_monotonic - time.monotonic()))
-                llm_started = time.perf_counter()
-                try:
-                    text, model_tag = await complete_model_async(
-                        [
-                            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        task_type="text",
-                        json_mode=False,
-                        long_context=False,
-                        temperature=0.7,
-                        timeout_sec=remaining,
-                    )
-                    item_mode = "llm"
-                    if ":" in model_tag:
-                        item_provider, item_model = model_tag.split(":", 1)
-                    else:
-                        item_provider, item_model = "llm", model_tag
-                    llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                    logger.info(
-                        "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
-                        i + 1,
-                        count,
-                        llm_elapsed_ms,
-                        item_provider,
-                        item_model,
-                        len(text),
-                    )
-                    track_event(
-                        "llm_call",
-                        status="ok",
-                        task_id=tid,
-                        duration_ms=llm_elapsed_ms,
-                        provider=item_provider,
-                        model=item_model,
-                        script_index=i + 1,
-                        attempt=1,
-                        is_fallback=False,
-                        output_chars=len(text),
-                    )
-                except Exception as exc:
-                    llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                    logger.error("第 %d/%d 版脚本模型调用失败 (%dms): %s", i + 1, count, llm_elapsed_ms, exc)
-                    track_event(
-                        "llm_call",
-                        status="error",
-                        task_id=tid,
-                        duration_ms=llm_elapsed_ms,
-                        provider="chain",
-                        model="text",
-                        script_index=i + 1,
-                        error_type=type(exc).__name__,
-                    )
-                    if not config.is_test_runtime():
-                        err_kind = "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or (
-                            isinstance(exc, AuditModelError) and exc.code == "MODEL_TIMEOUT"
-                        ) else "model"
-                        return {
-                            "status": "failed",
-                            "error_kind": err_kind,
-                            "error": f"第 {i + 1} 版生成失败：{exc}",
-                            "index": i + 1,
-                        }
-            else:
-                # 兼容测试 monkeypatch _call_llm_script_async 或无真实模型配置路径
-                for idx, provider_cfg in enumerate(model_chain):
-                    llm_started = time.perf_counter()
+                messages = [{"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+                            {"role": "user", "content": user_prompt}]
+                for attempt in range(2):
+                    text, model_tag = await _call(messages, i, attempt)
                     try:
-                        async with llm_sem:
-                            text = await _call_llm_script_async(
-                                provider_cfg=provider_cfg,
-                                target_question=target_question,
-                                merged_reference=effective_reference,
-                                requirements=requirements,
-                                duration=duration,
-                                rules_list=rules_list,
-                                index=i,
-                                total=count,
-                                rule_docs=rule_docs,
-                                script_type=script_type,
-                            )
-                        item_mode = "llm"
-                        item_provider = provider_cfg["provider"]
-                        item_model = provider_cfg["model"]
-                        llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                        logger.info(
-                            "第 %d/%d 版脚本生成成功 (%dms, provider=%s model=%s chars=%d)",
-                            i + 1,
-                            count,
-                            llm_elapsed_ms,
-                            item_provider,
-                            item_model,
-                            len(text),
-                        )
-                        track_event(
-                            "llm_call",
-                            status="ok",
-                            task_id=tid,
-                            duration_ms=llm_elapsed_ms,
-                            provider=item_provider,
-                            model=item_model,
-                            script_index=i + 1,
-                            attempt=idx + 1,
-                            is_fallback=idx > 0,
-                            output_chars=len(text),
-                        )
+                        text = quality.prepare(normalize_script_output(text))
+                    except ValueError as exc:
+                        fixes = [str(exc)]
+                    else:
+                        raw, _ = await _call(quality.messages(text, target_question, requirements), i, attempt, review=True)
+                        fixes = quality.review(text, raw)
+                    if not fixes:
                         break
-                    except Exception as exc:
-                        next_cfg = model_chain[idx + 1] if idx + 1 < len(model_chain) else None
-                        fallback_hint = (
-                            f"降级至 {next_cfg['provider']}:{next_cfg['model']}"
-                            if next_cfg
-                            else "全部模型均失败，降级为本地模拟脚本"
-                        )
-                        llm_elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
-                        logger.error(
-                            "第 %d/%d 版调用 %s:%s 失败 (%dms)，%s: %s",
-                            i + 1,
-                            count,
-                            provider_cfg["provider"],
-                            provider_cfg["model"],
-                            llm_elapsed_ms,
-                            fallback_hint,
-                            exc,
-                            exc_info=True,
-                        )
-                        track_event(
-                            "llm_call",
-                            status="error",
-                            task_id=tid,
-                            duration_ms=llm_elapsed_ms,
-                            provider=provider_cfg["provider"],
-                            model=provider_cfg["model"],
-                            script_index=i + 1,
-                            attempt=idx + 1,
-                            is_fallback=idx > 0,
-                            will_fallback=bool(next_cfg),
-                            error_type=type(exc).__name__,
-                        )
-
-            if item_mode != "llm":
-                if model_chain and not config.is_test_runtime():
-                    return {
-                        "status": "failed",
-                        "error_kind": "model",
-                        "error": f"第 {i + 1} 版所有脚本生成模型调用失败",
-                        "index": i + 1,
-                    }
-                text = _build_mock_script(
-                    target_question=target_question,
-                    merged_reference=merged_reference,
-                    requirements=requirements,
-                    duration=duration,
-                    rules_list=rules_list,
-                    index=i,
-                )
-
-            text = normalize_script_output(text)
-
+                    logger.warning("脚本校验未通过: task=%s version=%d attempt=%d reason=%.240s",
+                                   tid, i + 1, attempt + 1, fixes)
+                    if attempt:
+                        raise ScriptQualityError("脚本重写后仍未通过质量校验，请核对资料后重试")
+                    messages = [*messages, {"role": "assistant", "content": text}, {
+                        "role": "user", "content": "仅修正以下问题，保留有依据的内容，重新输出完整三段脚本：\n" + "\n".join(fixes),
+                    }]
+            else:
+                text = _build_mock_script(target_question, effective_reference, requirements, duration, rules_list, i)
+                try:
+                    text = quality.prepare(normalize_script_output(text))
+                except ValueError as exc:
+                    raise ScriptQualityError("模拟脚本未通过输出校验") from exc
+            provider, _, model = model_tag.partition(":")
             return {
-                "status": "passed",
-                "target": target_question,
-                "duration": duration,
-                "text": text,
-                "rules_used": rules_list,
-                "mode": item_mode,
-                "provider": item_provider,
-                "model": item_model,
+                "target": target_question, "duration": duration, "text": text, "rules_used": rules_list,
+                "mode": "llm" if model_chain else "mock", "provider": provider if model else "llm",
+                "model": model or model_tag,
             }
 
         raw_outcomes = await asyncio.gather(*(_generate_one(i) for i in range(count)), return_exceptions=True)
 
         scripts: list[dict] = []
-        failed_items: list[dict] = []
+        failures = []
         for idx, outcome in enumerate(raw_outcomes):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
             if isinstance(outcome, Exception):
-                logger.warning("第 %d/%d 版脚本生成异常: %s", idx + 1, count, outcome)
-                failed_items.append(
-                    {
-                        "index": idx + 1,
-                        "error_kind": "compliance" if isinstance(outcome, ValueError) else "model",
-                        "error": str(outcome),
-                    }
-                )
-            elif outcome.get("status") == "failed":
-                failed_items.append(outcome)
+                logger.warning("脚本生成失败: task=%s version=%d/%d reason=%s: %s",
+                               tid, idx + 1, count, type(outcome).__name__, outcome)
+                failures.append(outcome)
             else:
-                outcome.pop("status", None)
                 scripts.append(outcome)
 
-        # 仅当全部版本均失败时才抛错；有部分成功则正常交付成功版本
         if not scripts:
-            first_fail = failed_items[0] if failed_items else {"error_kind": "model", "error": "脚本生成失败"}
-            if first_fail.get("error_kind") == "compliance":
-                raise ValueError(first_fail["error"])
-            raise RuntimeError(first_fail["error"])
+            for failure in failures:
+                if isinstance(failure, (InsufficientReference, ScriptQualityError)):
+                    raise failure
+            raise ScriptQualityError("脚本生成服务暂时不可用，请稍后重试")
 
         # 跨版本查重（<5ms）
         overlaps = _check_cross_version_similarity(scripts)

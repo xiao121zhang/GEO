@@ -20,6 +20,11 @@ import threading
 import time
 
 import config
+from app.reference_integrity import (
+    prefer_native_specifications,
+    sanitize_quantity_relations,
+    validate_quantity_relations,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +58,7 @@ PDF_VISION_SYSTEM_PROMPT = (
     "核心防幻觉铁律（宁缺毋滥，宁可不写也绝不猜字）：\n"
     "1. 缩略图细字严禁辨认与编造：遇到并排缩小的专利证书、荣誉证书或论文截图，只提取页面大字正文与图片下方图注标题；"
     "严禁尝试辨认或编造缩略图内部看不清的发明人姓名、专利号、申请/授权日期、印章/局长签名、完整英文作者列表，看不清一律跳过不写；\n"
-    "2. 严守单位与原词：准确区分总量与单份量、标称值与实测值，保留原始计量单位与量级；"
+    "2. 严守单位与原词：准确区分总量与单份量、标称值与实测值，保留原始计量单位与量级；严禁混淆质量/容量单位（如 g/kg/ml）与包装数量单位（如袋/包/瓶/支），严禁凭包装外观推断未标注的包装数量；"
     "严禁擅自替换相近专业词或英文缩写，图表坐标轴与图例标签须逐字符核对；\n"
     "3. 关键标注不遗漏：若页面有明确方框/箭头标注的设备/仪器屏幕信息（如检测日期、时间、实测数值）或清晰的统计/科研图表标题及坐标轴趋势，准确简洁提取。\n"
     "严格禁止输出以下冗余内容：\n"
@@ -134,7 +139,7 @@ def _is_vision_result_valid(text: str) -> bool:
         return False
     if len(cleaned) < 60 and any(marker in cleaned for marker in _VISION_FAILURE_MARKERS):
         return False
-    return True
+    return not validate_quantity_relations(cleaned)
 
 
 def _clean_cell_text(cell: str | None) -> str:
@@ -621,6 +626,10 @@ def _merge_vision_and_text_layer(vision_text: str, layer_text: str) -> str:
     if not layer_clean or _is_garbled_text(layer_clean):
         return vision_clean
 
+    checked_vision = prefer_native_specifications(vision_clean, layer_clean)
+    if checked_vision != vision_clean:
+        logger.warning("PDF 视觉规格与可读文字层不一致，已隔离未经文字层支持的规格行")
+    vision_clean = checked_vision
     normalized_vision = re.sub(r"\s+", "", vision_clean).lower()
     missing_lines: list[str] = []
 
@@ -638,7 +647,7 @@ def _merge_vision_and_text_layer(vision_text: str, layer_text: str) -> str:
 
     if not missing_lines:
         return vision_clean
-    return vision_clean + "\n" + "\n".join(missing_lines)
+    return "\n".join([vision_clean, *missing_lines]).strip()
 
 
 def _extract_pdfium_page_text(pdfium_doc, page_idx: int) -> str:
@@ -945,4 +954,8 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
             f"PDF 文件（{filename}）未提取到有效文字，可能是空白/扫描版 PDF 且视觉识别未命中有效内容"
         )
 
-    return _assemble_page_outputs(page_outputs)
+    assembled = _assemble_page_outputs(page_outputs)
+    cleaned, quantity_issues = sanitize_quantity_relations(assembled)
+    if quantity_issues:
+        logger.warning("PDF (%s) 汇总规格校验发现矛盾，已隔离争议数值子句 (issues=%d)", filename, quantity_issues)
+    return cleaned

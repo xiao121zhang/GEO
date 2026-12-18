@@ -1528,8 +1528,9 @@ async def _diagnose_video_file_core(
         ffmpeg_bin = meta["ffmpeg_bin"]
 
         total_windows = max(1, math.ceil(duration / window_sec))
+        audio_chunks = max(1, math.ceil(duration / 15.0)) if meta["has_audio"] and config.VIDEO_ASR_ENABLED else 0
         logger.info(
-            "视频探测完成 (%dms): file=%s duration=%.2fs resolution=%dx%d has_audio=%s windows=%d (window=%ds, fps=%g)",
+            "视频探测完成 (%dms): file=%s duration=%.2fs resolution=%dx%d has_audio=%s windows=%d (window=%ds, fps=%g) audio_chunks=%d (15s)",
             int((time.perf_counter() - probe_started) * 1000),
             filename or "本地成片",
             duration,
@@ -1539,6 +1540,7 @@ async def _diagnose_video_file_core(
             total_windows,
             window_sec,
             fps,
+            audio_chunks,
         )
         windows = [
             {"start": round(i * window_sec, 2), "end": round(min(duration, (i + 1) * window_sec), 2)}
@@ -1608,6 +1610,16 @@ async def _diagnose_video_file_core(
         len(audio.get("transcript") or ""),
         len(tl["timeline"]),
     )
+    if tl["unavailable_intervals"]:
+        unavail_brief = "；".join(
+            f"{fmt_stamp_m_ss(u.get('start', 0))}–{fmt_stamp_m_ss(u.get('end', 0))}({u.get('reason') or '画面未取证'})"
+            for u in tl["unavailable_intervals"][:8]
+        )
+        logger.warning(
+            "视频视觉取证存在未观测区间 (%d段): %s",
+            len(tl["unavailable_intervals"]),
+            unavail_brief,
+        )
     if not tl["timeline"]:
         refused_any = any(u.get("refused") for u in tl["unavailable_intervals"])
         raise RuntimeError(
@@ -1724,8 +1736,10 @@ async def _diagnose_video_file_core(
         logger.warning("视频诊断结果入库失败（不影响本次返回）: %s", exc)
 
     total_ms = int((time.perf_counter() - started) * 1000)
+    optional_count = sum(1 for r in items if r.get("status") == "optional")
+    unverifiable_count = sum(1 for r in items if r.get("status") == "unverifiable")
     logger.info(
-        "视频双轨诊断终审完成 (%dms): user=%s task=%s mode=llm model=%s frames=%d items=%d issues=%d incomplete=%s saved_cache=%s",
+        "视频双轨诊断终审完成 (%dms): user=%s task=%s model=%s frames=%d items=%d issues=%d optional=%d unverifiable=%d incomplete=%s saved_cache=%s",
         total_ms,
         uid,
         tid,
@@ -1733,6 +1747,8 @@ async def _diagnose_video_file_core(
         real_frames_used,
         len(items),
         issues_count,
+        optional_count,
+        unverifiable_count,
         coverage["incomplete"],
         can_cache,
     )

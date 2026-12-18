@@ -42,6 +42,7 @@ from app.doc_parser import extract_document_text, parse_rules_from_document
 from app.reference_compiler import schedule_reference_prewarm
 from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
+from app.script_quality import ScriptQualityError
 from app.storage import (
     clear_custom_rules,
     create_user,
@@ -687,7 +688,12 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        logger.exception("脚本生成接口未捕获异常 (%dms)", elapsed_ms)
+        if isinstance(exc, ScriptQualityError):
+            logger.warning("脚本生成失败 (%dms): task=%s %s", elapsed_ms, task_id, exc)
+            message = str(exc)
+        else:
+            logger.exception("脚本生成接口未捕获异常 (%dms)", elapsed_ms)
+            message = "服务器内部错误，请查看 logs/error.log"
         track_event(
             "script_generate",
             status="error",
@@ -696,7 +702,7 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
             ref_ext=ref_ext,
             error_type=type(exc).__name__,
         )
-        return _json_resp({"ok": False, "error": "服务器内部错误，请查看 logs/error.log"}, status_code=500)
+        return _json_resp({"ok": False, "error": message}, status_code=500)
     finally:
         if form is not None:
             await form.close()

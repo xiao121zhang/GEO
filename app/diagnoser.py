@@ -499,14 +499,18 @@ async def diagnose_script_async(
 
     total_ms = int((time.perf_counter() - started) * 1000)
     issues_count = sum(1 for r in items if r.get("status") == "issue")
+    optional_count = sum(1 for r in items if r.get("status") == "optional")
+    unverifiable_count = sum(1 for r in items if r.get("status") == "unverifiable")
     logger.info(
-        "脚本诊断完成 (%dms): user=%s task=%s model=%s items=%d issues=%d skipped=%d",
+        "脚本诊断完成 (%dms): user=%s task=%s model=%s items=%d issues=%d optional=%d unverifiable=%d skipped_rules=%d",
         total_ms,
         uid,
         tid,
         model_used,
         len(items),
         issues_count,
+        optional_count,
+        unverifiable_count,
         len(skipped_rules),
     )
     track_event(

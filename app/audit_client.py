@@ -242,6 +242,7 @@ async def complete_model_async(
     temperature: float = 0.2,
     max_tokens: int | None = None,
     timeout_sec: float | None = None,
+    web_search_enabled: bool | None = None,
 ) -> tuple[str, str]:
     """统一模型调用（支持 DeepSeek→Qwen 自动降级、JSON 关闭思考、finish_reason 截断检测）。
 
@@ -287,7 +288,7 @@ async def complete_model_async(
         search_tools: list[dict[str, Any]] | None = None
         # JSON 结构化审核/编译任务需封闭证据源且追求低延迟，不启用联网搜索
         if task_type == "text" and not json_mode:
-            search_tools, search_extra = config.build_web_search_params(provider)
+            search_tools, search_extra = config.build_web_search_params(provider, enabled=web_search_enabled)
             if search_tools:
                 kwargs["tools"] = search_tools
             if search_extra:
@@ -394,10 +395,12 @@ async def request_audit_json(
     long_context: bool = True,
     max_repair_rounds: int = 2,
     trace_name: str = "audit",
+    merge_partial_repairs: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """结构化诊断调用核心（JSON 模式 + 本地修复 + 语法修复 + 结构修复 + 截断精简重试）。
 
     validate(obj) 返回问题列表；空列表表示校验通过。
+    merge_partial_repairs=False 时以完整重写结果替换前一轮，允许清除错误字段。
     返回 `(validated_dict, model_used)`。
     """
     current_messages = list(messages)
@@ -442,7 +445,7 @@ async def request_audit_json(
             ]
             continue
 
-        merged = _merge_dict_fields(previous_obj, parsed)
+        merged = _merge_dict_fields(previous_obj, parsed) if merge_partial_repairs else parsed
         issues = validate(merged)
         if not issues:
             return merged, last_model
