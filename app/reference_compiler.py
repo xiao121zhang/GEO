@@ -147,7 +147,12 @@ def _isolate_disputed_claims(obj: dict[str, Any], source_text: str) -> dict[str,
     return result
 
 
-def _validate_compiled_reference(obj: dict[str, Any], *, source_text: str = "") -> list[str]:
+def _validate_compiled_reference(
+    obj: dict[str, Any],
+    *,
+    source_text: str = "",
+    skip_disputed_check: bool = False,
+) -> list[str]:
     issues: list[str] = []
     if not isinstance(obj, dict):
         return ["返回结果必须是 JSON 对象"]
@@ -194,7 +199,7 @@ def _validate_compiled_reference(obj: dict[str, Any], *, source_text: str = "") 
                     creative_texts.append(str(item))
     creative_text = "\n".join(creative_texts)
     issues.extend(validate_quantity_relations(creative_text))
-    if _isolate_disputed_claims(obj, source_text) != obj:
+    if not skip_disputed_check and _isolate_disputed_claims(obj, source_text) != obj:
         issues.append("conflicts 中的争议数值混入了创作字段，请移除争议数值并保留其余独立事实")
     return issues
 
@@ -225,10 +230,10 @@ def sanitize_reference_text(raw_text: str, *, max_chars: int = 30000) -> tuple[s
     """条件化确定性脱敏：对非监测器械类文档先剔除明显的个人疾病指标变化行，防止高危案例污染生成。"""
     text, quantity_issues = sanitize_quantity_relations(raw_text or "")
     if quantity_issues:
-        logger.warning("参考资料规格算术校验发现矛盾，已隔离争议数值子句 (issues=%d)", quantity_issues)
+        logger.error("参考资料规格算术校验发现矛盾，已隔离争议数值子句 (issues=%d)", quantity_issues)
         text += "\n[系统资料校验提示：已隔离无法核实的规格数值，创作时禁止补写或推断这些数值]"
     if _MEASUREMENT_DEVICE_HINT_RE.search(text[:2000]):
-        logger.info("参考资料识别为监测/医疗器械类文档，跳过健康指标行脱敏 (raw_chars=%d)", len(text))
+        logger.debug("参考资料识别为监测/医疗器械类文档，跳过健康指标行脱敏 (raw_chars=%d)", len(text))
         return text.strip()[:max_chars], 0
     kept: list[str] = []
     skipped = 0
@@ -264,8 +269,8 @@ def schedule_reference_prewarm(reference_text: str) -> None:
     async def _bg() -> None:
         try:
             await compile_reference_async(raw)
-        except Exception as exc:
-            logger.debug("参考资料后台预热异常（已忽略）: %s", exc)
+        except Exception:
+            logger.exception("参考资料后台预热异常: chars=%d", len(raw))
 
     logger.info("启动参考资料后台提纯预热: chars=%d", len(raw))
     loop.create_task(_bg())
@@ -278,10 +283,12 @@ async def compile_reference_async(
 ) -> dict[str, Any]:
     """对参考资料进行无条件确定性脱敏 + 可选 LLM 创作素材提纯（带 SHA-256 缓存与 Singleflight 去重）。"""
     raw = (reference_text or "").strip()
+    logger.info("参考资料提纯开始: chars=%d", len(raw))
     sanitized_raw, sanitized_skipped = sanitize_reference_text(raw, max_chars=MAX_REFERENCE_COMPILE_CHARS + 6000)
     if sanitized_skipped:
         logger.info("参考资料确定性脱敏完成: raw_chars=%d skipped_lines=%d", len(raw), sanitized_skipped)
     if len(raw) < MIN_REFERENCE_COMPILE_CHARS:
+        logger.info("参考资料提纯完成: status=skipped chars=%d", len(raw))
         return {
             "status": "skipped",
             "version": REFERENCE_COMPILER_VERSION,
@@ -316,7 +323,7 @@ async def compile_reference_async(
                 )
                 return cached
         except Exception:
-            pass
+            logger.exception("参考资料缓存读取失败，将重新提纯: key=%s", cache_key)
 
     existing_task = _REF_COMPILE_INFLIGHT.get(cache_key)
     if existing_task is not None and not existing_task.done():
@@ -350,7 +357,7 @@ async def compile_reference_async(
                 data["conflicts"] = list(dict.fromkeys(conflicts + known_conflicts))
             cleaned = _isolate_disputed_claims(data, compile_input)
             isolated = cleaned != data
-            issues = _validate_compiled_reference(cleaned, source_text=compile_input)
+            issues = _validate_compiled_reference(cleaned, source_text=compile_input, skip_disputed_check=True)
             if not issues:
                 # request_audit_json 返回通过校验的同一对象，缓存与写稿均使用清理后的内容。
                 data.update(cleaned)
@@ -395,12 +402,12 @@ async def compile_reference_async(
             try:
                 cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
             except Exception:
-                pass
+                logger.exception("参考资料缓存写入失败: key=%s", cache_key)
             logger.info(
-                "参考资料提纯完成 (%dms): model=%s category=%s raw_chars=%d -> prompt_chars=%d points=%d facts=%d sources=%d conflicts=%d",
+                "参考资料提纯完成 (%dms): model=%s status=%s raw_chars=%d -> prompt_chars=%d points=%d facts=%d sources=%d conflicts=%d",
                 int((time.perf_counter() - started) * 1000),
                 model_used,
-                obj.get("category", ""),
+                result["status"],
                 len(raw),
                 len(prompt_text),
                 len(obj.get("core_selling_points") or []),
@@ -409,8 +416,9 @@ async def compile_reference_async(
                 len(obj.get("conflicts") or []),
             )
             return result
-        except Exception as exc:
-            logger.warning("参考资料提纯失败或超时，降级使用确定性脱敏原文 (status=degraded): %s", exc)
+        except Exception:
+            logger.exception("参考资料提纯失败: key=%s chars=%d", cache_key, len(raw))
+            logger.info("参考资料提纯完成: status=degraded fallback=sanitized")
             fallback = sanitized_raw
             if known_conflicts:
                 fallback = omit_quantity_claims(fallback, _disputed_quantities(known_conflicts, compile_input))

@@ -1,12 +1,13 @@
 """持久化存储层：优先对接 .env 配置的 MySQL（同时保留 SQLite 兼容供本地测试使用）。
 
-维护三张核心表，支持账号级（user_id）+ 多任务（task_id）双重隔离：
+核心表支持账号级（user_id）+ 多任务（task_id）双重隔离：
 1. geo_users：系统用户表（自动初始化管理员 admin，支持自主注册普通用户）
 2. geo_rule_documents：上传的规则/参考资料及清洗后的完整 Markdown 正文（按 user_id + task_id + doc_type + filename 唯一隔离）
 3. geo_script_history：每次生成的脚本历史（按 user_id 隔离，管理员支持查看全部用户历史）
+4. geo_questions：智能推荐提问词（按 user_id + task_id + question_text 去重）
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime
 import json
 import logging
@@ -273,7 +274,7 @@ def normalize_doc_type(doc_type: str | None) -> str:
 
 
 def init_db(force: bool = False) -> None:
-    """初始化并迁移 geo_rule_documents 与 geo_script_history 两张核心表（同目标库仅执行一次）。"""
+    """初始化并迁移业务表（同目标库仅执行一次）。"""
     target = _current_db_target()
     if not force and target in _INITIALIZED_TARGETS and (_use_mysql() or config.DB_PATH.exists()):
         return
@@ -308,6 +309,195 @@ def _ensure_default_admin_sqlite(conn) -> None:
             VALUES (?, ?, 'admin', 1, ?, ?)
             """,
             (config.ADMIN_USERNAME, hash_password(config.ADMIN_PASSWORD), now, now),
+        )
+
+
+def _parse_question_list_field(raw) -> list[str]:
+    """解析 geo_questions 中存储的 JSON 列表字段（向下兼容旧版单字符串标量）。"""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    text = str(raw).strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed]
+    except (TypeError, json.JSONDecodeError):
+        pass
+    return [text]
+
+
+def _align_question_lists(
+    texts: list[str],
+    types: list[str],
+    intents: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """保证 question_text / question_type / dimension 三个列表长度完全一致、下标一一对应。"""
+    n = len(texts)
+    aligned_types = [types[i] if i < len(types) and types[i] else "generic" for i in range(n)]
+    aligned_intents = [intents[i] if i < len(intents) else "" for i in range(n)]
+    return texts, aligned_types, aligned_intents
+
+
+def _merge_legacy_question_rows(rows: list[dict]) -> list[dict]:
+    """将旧版“每条提问词一行”的记录按 (user_id, task_id) 合并为一任务一条列表记录。"""
+    grouped: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        key = (str(row["user_id"]), str(row["task_id"]))
+        texts = _parse_question_list_field(row.get("question_text"))
+        types = _parse_question_list_field(row.get("question_type"))
+        intents = _parse_question_list_field(row.get("dimension"))
+        texts, types, intents = _align_question_lists(texts, types, intents)
+        entry = grouped.get(key)
+        if entry is None:
+            entry = {
+                "keep_id": int(row["id"]),
+                "delete_ids": [],
+                "user_id": key[0],
+                "task_id": key[1],
+                "task_name": str(row.get("task_name") or ""),
+                "category": str(row.get("category") or ""),
+                "brand": str(row.get("brand") or ""),
+                "product": str(row.get("product") or ""),
+                "source": str(row.get("source") or "AI 智能推荐"),
+                "created_at": _format_dt(row.get("created_at")) or _now_str(),
+                "updated_at": _format_dt(row.get("updated_at") or row.get("created_at")) or _now_str(),
+                "texts": [],
+                "types": [],
+                "intents": [],
+                "seen": set(),
+            }
+            grouped[key] = entry
+        else:
+            entry["delete_ids"].append(int(row["id"]))
+            for field in ("task_name", "category", "brand", "product"):
+                if row.get(field):
+                    entry[field] = str(row[field])
+            row_ts = _format_dt(row.get("updated_at") or row.get("created_at"))
+            if row_ts and row_ts > entry["updated_at"]:
+                entry["updated_at"] = row_ts
+        for t, tp, intent in zip(texts, types, intents):
+            if t and t not in entry["seen"]:
+                entry["seen"].add(t)
+                entry["texts"].append(t)
+                entry["types"].append(tp)
+                entry["intents"].append(intent)
+    return list(grouped.values())
+
+
+def _migrate_geo_questions_mysql(cur) -> None:
+    """将旧版 MySQL geo_questions（一词一行）无损迁移为一任务一行 JSON 列表结构。"""
+    cur.execute("SHOW INDEX FROM geo_questions WHERE Key_name = 'uk_geo_q_user_task_text'")
+    has_old_idx = bool(cur.fetchone())
+    cur.execute("SHOW COLUMNS FROM geo_questions LIKE 'updated_at'")
+    has_updated_at = bool(cur.fetchone())
+    cur.execute("SHOW INDEX FROM geo_questions WHERE Key_name = 'uk_geo_q_user_task'")
+    has_new_idx = bool(cur.fetchone())
+
+    if not has_old_idx and has_updated_at and has_new_idx:
+        return
+
+    if has_old_idx:
+        cur.execute("ALTER TABLE geo_questions DROP INDEX uk_geo_q_user_task_text")
+
+    cur.execute(
+        "ALTER TABLE geo_questions "
+        "MODIFY COLUMN question_text MEDIUMTEXT NOT NULL COMMENT '提问词列表JSON（与dimension一一对应）', "
+        "MODIFY COLUMN question_type MEDIUMTEXT NOT NULL COMMENT '提问词类型列表JSON（与question_text一一对应）', "
+        "MODIFY COLUMN dimension MEDIUMTEXT NOT NULL COMMENT '用户意图列表JSON（与question_text一一对应）'"
+    )
+    if not has_updated_at:
+        cur.execute(
+            "ALTER TABLE geo_questions "
+            "ADD COLUMN updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '最近更新时间' AFTER created_at"
+        )
+        cur.execute("UPDATE geo_questions SET updated_at = created_at")
+
+    cur.execute("SELECT * FROM geo_questions ORDER BY id ASC")
+    rows = list(cur.fetchall() or [])
+    for entry in _merge_legacy_question_rows(rows):
+        cur.execute(
+            """
+            UPDATE geo_questions
+            SET task_name = %s, category = %s, brand = %s, product = %s,
+                question_text = %s, question_type = %s, dimension = %s, updated_at = %s
+            WHERE id = %s
+            """,
+            (
+                entry["task_name"],
+                entry["category"],
+                entry["brand"],
+                entry["product"],
+                json.dumps(entry["texts"], ensure_ascii=False),
+                json.dumps(entry["types"], ensure_ascii=False),
+                json.dumps(entry["intents"], ensure_ascii=False),
+                entry["updated_at"],
+                entry["keep_id"],
+            ),
+        )
+        if entry["delete_ids"]:
+            placeholders = ",".join(["%s"] * len(entry["delete_ids"]))
+            cur.execute(f"DELETE FROM geo_questions WHERE id IN ({placeholders})", tuple(entry["delete_ids"]))
+
+    if not has_new_idx:
+        cur.execute("ALTER TABLE geo_questions ADD UNIQUE KEY uk_geo_q_user_task (user_id, task_id)")
+
+
+def _migrate_geo_questions_sqlite(conn) -> None:
+    """将旧版 SQLite geo_questions（一词一行）无损迁移为一任务一行 JSON 列表结构。"""
+    q_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_questions)").fetchall()}
+    if "updated_at" in q_cols:
+        return
+    rows = [dict(r) for r in conn.execute("SELECT * FROM geo_questions ORDER BY id ASC").fetchall()]
+    merged = _merge_legacy_question_rows(rows)
+    conn.execute("DROP TABLE geo_questions")
+    conn.execute(
+        """
+        CREATE TABLE geo_questions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT NOT NULL DEFAULT 'admin',
+            task_id TEXT NOT NULL DEFAULT 'default',
+            task_name TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            brand TEXT NOT NULL DEFAULT '',
+            product TEXT NOT NULL DEFAULT '',
+            question_text TEXT NOT NULL,
+            question_type TEXT NOT NULL DEFAULT '[]',
+            dimension TEXT NOT NULL DEFAULT '[]',
+            source TEXT NOT NULL DEFAULT 'AI 智能推荐',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(user_id, task_id)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_geo_q_user_task ON geo_questions(user_id, task_id)")
+    for entry in merged:
+        conn.execute(
+            """
+            INSERT INTO geo_questions (
+                id, user_id, task_id, task_name, category, brand, product,
+                question_text, question_type, dimension, source, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry["keep_id"],
+                entry["user_id"],
+                entry["task_id"],
+                entry["task_name"],
+                entry["category"],
+                entry["brand"],
+                entry["product"],
+                json.dumps(entry["texts"], ensure_ascii=False),
+                json.dumps(entry["types"], ensure_ascii=False),
+                json.dumps(entry["intents"], ensure_ascii=False),
+                entry["source"],
+                entry["created_at"],
+                entry["updated_at"],
+            ),
         )
 
 
@@ -409,8 +599,30 @@ def _init_db_once() -> None:
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO视频诊断记录表'
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_questions (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        user_id VARCHAR(64) NOT NULL DEFAULT 'admin' COMMENT '所属用户名',
+                        task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务/会话隔离ID',
+                        task_name VARCHAR(255) NOT NULL DEFAULT '' COMMENT '任务名称',
+                        category VARCHAR(128) NOT NULL DEFAULT '' COMMENT '品类',
+                        brand VARCHAR(128) NOT NULL DEFAULT '' COMMENT '品牌（未填为空）',
+                        product VARCHAR(255) NOT NULL DEFAULT '' COMMENT '产品名称',
+                        question_text MEDIUMTEXT NOT NULL COMMENT '提问词列表JSON（与dimension一一对应）',
+                        question_type MEDIUMTEXT NOT NULL COMMENT '提问词类型列表JSON（与question_text一一对应）',
+                        dimension MEDIUMTEXT NOT NULL COMMENT '用户意图列表JSON（与question_text一一对应）',
+                        source VARCHAR(32) NOT NULL DEFAULT 'AI 智能推荐' COMMENT '来源：AI 智能推荐 / 用户输入',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        updated_at DATETIME NOT NULL COMMENT '最近更新时间',
+                        PRIMARY KEY (id),
+                        UNIQUE KEY uk_geo_q_user_task (user_id, task_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO提问词表（每任务一条记录）'
+                    """
+                )
                 _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
+                _migrate_geo_questions_mysql(cur)
                 cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'structured_rules_json'")
                 if not cur.fetchone():
                     cur.execute(
@@ -468,6 +680,24 @@ def _init_db_once() -> None:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS geo_questions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL DEFAULT 'admin',
+                    task_id TEXT NOT NULL DEFAULT 'default',
+                    task_name TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    brand TEXT NOT NULL DEFAULT '',
+                    product TEXT NOT NULL DEFAULT '',
+                    question_text TEXT NOT NULL,
+                    question_type TEXT NOT NULL DEFAULT '[]',
+                    dimension TEXT NOT NULL DEFAULT '[]',
+                    source TEXT NOT NULL DEFAULT 'AI 智能推荐',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, task_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_geo_q_user_task ON geo_questions(user_id, task_id);
+
                 CREATE TABLE IF NOT EXISTS geo_script_diagnosis (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id TEXT NOT NULL DEFAULT 'admin',
@@ -496,6 +726,7 @@ def _init_db_once() -> None:
                 """
             )
             _ensure_default_admin_sqlite(conn)
+            _migrate_geo_questions_sqlite(conn)
             rdoc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_documents)").fetchall()}
             if "structured_rules_json" not in rdoc_cols:
                 conn.execute("ALTER TABLE geo_rule_documents ADD COLUMN structured_rules_json TEXT")
@@ -719,6 +950,117 @@ def clear_custom_rules(
         (uid, tid, dtype),
     )
     return rowcount
+
+
+def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, items: list[dict]) -> list[dict]:
+    """按 (user_id, task_id) 合并保存为一条记录：question_text、dimension、question_type 均为一一对应的 JSON 列表。"""
+    if not items:
+        return []
+    init_db()
+    uid = normalize_user_id(user_id)
+    tid = normalize_task_id(task_id)
+    metadata = tuple(task_meta.get(field) or "" for field in ("task_name", "category", "brand", "product"))
+    now = _now_str()
+
+    # 批次内去重，保证传参中重复项不重复追加
+    deduped_items: list[dict] = []
+    batch_seen: set[str] = set()
+    for item in items:
+        text = str(item.get("text") or "").strip()
+        if not text or text in batch_seen:
+            continue
+        batch_seen.add(text)
+        deduped_items.append(
+            {
+                "text": text,
+                "type": str(item.get("type") or "generic"),
+                "intent": str(item.get("intent") or item.get("dimension") or "").strip(),
+            }
+        )
+    if not deduped_items:
+        return []
+
+    lookup_sql = _sql(
+        "SELECT id, question_text, question_type, dimension FROM geo_questions WHERE user_id = ? AND task_id = ?"
+    )
+    insert_sql = _sql(
+        """
+        INSERT INTO geo_questions (
+            user_id, task_id, task_name, category, brand, product,
+            question_text, question_type, dimension, source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+    )
+    update_sql = _sql(
+        """
+        UPDATE geo_questions
+        SET task_name = ?, category = ?, brand = ?, product = ?,
+            question_text = ?, question_type = ?, dimension = ?, updated_at = ?
+        WHERE id = ?
+        """
+    )
+
+    with _connect() as connection, closing(connection.cursor()) as cursor:
+        cursor.execute(lookup_sql, (uid, tid))
+        existing = cursor.fetchone()
+        if existing is None:
+            texts = [item["text"] for item in deduped_items]
+            types = [item["type"] for item in deduped_items]
+            intents = [item["intent"] for item in deduped_items]
+            cursor.execute(
+                insert_sql,
+                (
+                    uid,
+                    tid,
+                    *metadata,
+                    json.dumps(texts, ensure_ascii=False),
+                    json.dumps(types, ensure_ascii=False),
+                    json.dumps(intents, ensure_ascii=False),
+                    "AI 智能推荐",
+                    now,
+                    now,
+                ),
+            )
+            record_id = int(cursor.lastrowid)
+            inserted_texts = set(texts)
+        else:
+            record_id = int(existing["id"])
+            texts = _parse_question_list_field(existing["question_text"])
+            types = _parse_question_list_field(existing["question_type"])
+            intents = _parse_question_list_field(existing["dimension"])
+            texts, types, intents = _align_question_lists(texts, types, intents)
+            existing_set = set(texts)
+            inserted_texts = set()
+            for item in deduped_items:
+                if item["text"] not in existing_set:
+                    existing_set.add(item["text"])
+                    inserted_texts.add(item["text"])
+                    texts.append(item["text"])
+                    types.append(item["type"])
+                    intents.append(item["intent"])
+            cursor.execute(
+                update_sql,
+                (
+                    *metadata,
+                    json.dumps(texts, ensure_ascii=False),
+                    json.dumps(types, ensure_ascii=False),
+                    json.dumps(intents, ensure_ascii=False),
+                    now,
+                    record_id,
+                ),
+            )
+
+    return [
+        {
+            "id": record_id,
+            "text": item["text"],
+            "type": item["type"],
+            "intent": item["intent"],
+            "source": "AI 智能推荐",
+            "inserted": item["text"] in inserted_texts,
+        }
+        for item in deduped_items
+    ]
 
 
 def save_generated_scripts(

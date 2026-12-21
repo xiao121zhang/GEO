@@ -32,9 +32,10 @@ from typing import Any
 
 import config
 from app.audit_client import AuditModelError, complete_model_async, request_audit_json
+from app.call_log import call_batch, count_metric, record_failure
 from app.prompts import wrap_xml_block
 from app.rule_compiler import RULE_COMPILER_VERSION, _VIDEO_OUT_OF_SCOPE_RE, format_rules_for_stage
-from app.runtime import track_event
+from app.runtime import log_ref, track_event
 from app.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_video_diagnosis
 
 logger = logging.getLogger(__name__)
@@ -212,7 +213,7 @@ def probe_video_file(video_path: Path) -> dict[str, Any]:
                     elif ctype == "audio":
                         has_audio = True
             except Exception:
-                pass
+                logger.exception("ffprobe 返回元数据解析失败，尝试 ffmpeg 探测")
 
     if duration <= 0:
         proc = _run_subprocess([ffmpeg_bin, "-i", str(video_path)], timeout_sec=30)
@@ -278,7 +279,7 @@ class AdaptiveRatePool:
                 self.current_limit = max(1, self.current_limit // 2)
                 pause = max(2.0, min(60.0, float(retry_after or 4.0)))
                 self._pause_until = max(self._pause_until, time.monotonic() + pause)
-                logger.warning("视觉/音频并发池触发 429，限流并发降至 %d 并暂停 %.1fs", self.current_limit, pause)
+                count_metric("rate_limited")
             else:
                 self._success_streak += 1
                 if self.current_limit < self.max_concurrency and self._success_streak >= self.current_limit:
@@ -471,22 +472,15 @@ async def _observe_window_async(
     vision_pool: AdaptiveRatePool,
 ) -> dict[str, Any]:
     """对单个 6 秒时间窗执行抽帧 + qwen3-vl-plus 结构化观察（带磁盘缓存与失败隔离）。"""
-    win_started = time.perf_counter()
     seg_cache = cache_dir / f"segment-{win_idx:04d}.json"
     if seg_cache.exists():
         try:
             cached = json.loads(seg_cache.read_text(encoding="utf-8"))
             if cached.get("capture_key") == capture_key and not cached.get("unavailable"):
-                logger.info(
-                    "视频视觉窗 %d/%d 命中缓存: [%.1f-%.1fs]",
-                    win_idx + 1,
-                    total_windows,
-                    window["start"],
-                    window["end"],
-                )
+                count_metric("visual_cache_hits")
                 return cached
-        except Exception:
-            pass
+        except Exception as exc:
+            record_failure("visual_cache_read", exc)
 
     try:
         with tempfile.TemporaryDirectory(prefix=f"geo_win_{win_idx}_") as tmp:
@@ -501,6 +495,7 @@ async def _observe_window_async(
                     Path(tmp),
                 )
     except Exception as exc:
+        record_failure("frame_extraction", exc)
         return {
             "index": win_idx,
             "window": window,
@@ -515,6 +510,8 @@ async def _observe_window_async(
     last_reason = ""
 
     for attempt in range(2):
+        if attempt:
+            count_metric("retries")
         correction = f"\n上一轮未通过取证校验：{last_reason}。请核对 JSON 格式与 frame_labels 时间标签。" if last_reason else ""
         user_content: list[dict[str, Any]] = [
             {
@@ -561,18 +558,9 @@ async def _observe_window_async(
                     "observation": validated,
                 }
                 seg_cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-                logger.info(
-                    "视频视觉窗 %d/%d 观察完成 (%dms): [%.1f-%.1fs] frames=%d segments=%d overlays=%d",
-                    win_idx + 1,
-                    total_windows,
-                    int((time.perf_counter() - win_started) * 1000),
-                    window["start"],
-                    window["end"],
-                    real_count,
-                    len(validated.get("segments") or []),
-                    len(validated.get("global_overlays") or []),
-                )
+                count_metric("visual_completed")
                 return result
+            count_metric("invalid_observations")
             last_reason = reason or "validation_failed"
         except AuditModelError as exc:
             err_msg = str(exc)
@@ -591,6 +579,7 @@ async def _observe_window_async(
                 }
             last_reason = err_msg[:160]
         except Exception as exc:
+            record_failure("visual_processing", exc)
             last_reason = str(exc)[:160]
         finally:
             await vision_pool.release(rate_limited=rate_limited, retry_after=retry_after)
@@ -671,7 +660,6 @@ async def _transcribe_audio_async(
     audio_pool = AdaptiveRatePool(config.VIDEO_AUDIO_CONCURRENCY, min_spacing_sec=0.2)
 
     async def _run_chunk(idx: int) -> dict[str, Any]:
-        c_started = time.perf_counter()
         c_start = round(idx * chunk_sec, 2)
         c_end = round(min(duration, (idx + 1) * chunk_sec), 2)
         c_cache = cache_dir / f"audio-{idx:03d}.json"
@@ -679,17 +667,10 @@ async def _transcribe_audio_async(
             try:
                 cached = json.loads(c_cache.read_text(encoding="utf-8"))
                 if cached.get("audio_policy") == AUDIO_POLICY_VERSION and cached.get("ok"):
-                    logger.info(
-                        "视频音频段 %d/%d 命中缓存: [%.1f-%.1fs] chars=%d",
-                        idx + 1,
-                        total_chunks,
-                        c_start,
-                        c_end,
-                        len(cached.get("text") or ""),
-                    )
+                    count_metric("audio_cache_hits")
                     return cached
-            except Exception:
-                pass
+            except Exception as exc:
+                record_failure("audio_cache_read", exc)
 
         try:
             with tempfile.TemporaryDirectory(prefix=f"geo_aud_{idx}_") as tmp:
@@ -709,13 +690,7 @@ async def _transcribe_audio_async(
                     "audio_policy": AUDIO_POLICY_VERSION,
                 }
                 c_cache.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-                logger.info(
-                    "视频音频段 %d/%d 检测到数字静音，跳过 ASR: [%.1f-%.1fs]",
-                    idx + 1,
-                    total_chunks,
-                    c_start,
-                    c_end,
-                )
+                count_metric("silent_chunks")
                 return rec
 
             b64 = base64.b64encode(mp3_bytes).decode("ascii")
@@ -755,15 +730,7 @@ async def _transcribe_audio_async(
                     "audio_policy": AUDIO_POLICY_VERSION,
                 }
                 c_cache.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-                logger.info(
-                    "视频音频段 %d/%d ASR 转写完成 (%dms): [%.1f-%.1fs] chars=%d",
-                    idx + 1,
-                    total_chunks,
-                    int((time.perf_counter() - c_started) * 1000),
-                    c_start,
-                    c_end,
-                    len(rec["text"]),
-                )
+                count_metric("audio_completed")
                 return rec
             except AuditModelError as exc:
                 if exc.provider_status == 429 or exc.code == "MODEL_RATE_LIMIT":
@@ -773,6 +740,7 @@ async def _transcribe_audio_async(
             finally:
                 await audio_pool.release(rate_limited=rate_limited, retry_after=retry_after)
         except Exception as exc:
+            record_failure("audio_processing", exc)
             return {"index": idx, "start": c_start, "end": c_end, "text": "", "ok": False, "error": str(exc)[:160]}
 
     results = await asyncio.gather(*(_run_chunk(i) for i in range(total_chunks)))
@@ -1314,6 +1282,10 @@ async def diagnose_video_file_async(
     started = time.perf_counter()
     tid = normalize_task_id(task_id)
     uid = normalize_user_id(user_id)
+    logger.info(
+        "视频双轨诊断开始: user=%s task=%s bytes=%d title_chars=%d manual_rules=%d",
+        log_ref(uid), tid, len(video_bytes), len(clean_title), len(extra_rules or []),
+    )
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
     manual_rules = [str(r).strip() for r in (extra_rules or []) if str(r).strip()]
     if len(manual_rules) > 20:
@@ -1321,17 +1293,6 @@ async def diagnose_video_file_async(
     for idx_m, mr in enumerate(manual_rules, start=1):
         if len(mr) > 300:
             raise ValueError(f"第 {idx_m} 条手动补充规则超过 300 字上限，请精简后再试")
-    logger.info(
-        "开始视频双轨诊断: user=%s task=%s file=%s size=%.2fMB title=%s rule_docs=%d manual_rules=%d",
-        uid,
-        tid,
-        filename or "本地成片",
-        len(video_bytes) / (1024 * 1024),
-        clean_title[:40],
-        len(rule_docs),
-        len(manual_rules),
-    )
-
     video_sha = hashlib.sha256(video_bytes).hexdigest()
     cache_dir = config.VIDEO_CACHE_DIR / video_sha[:24]
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1370,7 +1331,7 @@ async def diagnose_video_file_async(
     required_rule_ids = list(active_rule_ids) + manual_rule_ids
 
     rule_chars = sum(len(r["content"]) for r in rules_payload)
-    logger.info(
+    logger.debug(
         "视频诊断加载规则文档: count=%d compiled_ids=%d manual_ids=%d bonus_ids=%d skipped=%d raw_chars=%d clean_chars=%d",
         len(rules_payload),
         len(active_rule_ids),
@@ -1429,21 +1390,23 @@ async def diagnose_video_file_async(
                         task_id=tid,
                         user_id=uid,
                     )
-                except Exception as exc:
-                    logger.warning("视频诊断缓存命中后入库失败（不影响本次返回）: %s", exc)
+                except Exception:
+                    logger.exception("视频诊断缓存命中后入库失败: task=%s key=%s", tid, review_key)
+                saved = resp_copy.get("record_id") is not None
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 logger.info(
-                    "视频诊断命中终审缓存 (%dms): user=%s task=%s file=%s review_key=%s items=%d",
+                    "视频诊断命中终审缓存 (%dms): user=%s task=%s saved=%s review_key=%s items=%d",
                     elapsed_ms,
-                    uid,
+                    log_ref(uid),
                     tid,
-                    filename or "本地成片",
+                    saved,
                     review_key,
                     len(resp_copy["items"]),
                 )
                 track_event(
                     "video_diagnose",
-                    status="ok",
+                    status="ok" if saved else "partial",
+                    saved=saved,
                     task_id=tid,
                     duration_ms=elapsed_ms,
                     user_id=uid,
@@ -1453,7 +1416,7 @@ async def diagnose_video_file_async(
                 )
                 return resp_copy
         except Exception:
-            pass
+            logger.exception("视频终审缓存读取失败: task=%s key=%s", tid, review_key)
 
     # 1.5 Singleflight 并发去重：相同 review_key 正在执行时直接等待复用，杜绝连点重复跑 VLM
     inflight_key = f"{uid}:{tid}:{review_key}"
@@ -1530,9 +1493,9 @@ async def _diagnose_video_file_core(
         total_windows = max(1, math.ceil(duration / window_sec))
         audio_chunks = max(1, math.ceil(duration / 15.0)) if meta["has_audio"] and config.VIDEO_ASR_ENABLED else 0
         logger.info(
-            "视频探测完成 (%dms): file=%s duration=%.2fs resolution=%dx%d has_audio=%s windows=%d (window=%ds, fps=%g) audio_chunks=%d (15s)",
+            "视频探测完成 (%dms): task=%s duration=%.2fs resolution=%dx%d has_audio=%s windows=%d (window=%ds, fps=%g) audio_chunks=%d (15s)",
             int((time.perf_counter() - probe_started) * 1000),
-            filename or "本地成片",
+            tid,
             duration,
             meta["width"],
             meta["height"],
@@ -1586,17 +1549,18 @@ async def _diagnose_video_file_core(
                 )
             )
 
-        pieces, audio = await asyncio.gather(
-            _run_visual(),
-            _transcribe_audio_async(
-                ffmpeg_bin=ffmpeg_bin,
-                video_path=src_path,
-                duration=duration,
-                has_audio=meta["has_audio"],
-                cache_dir=cache_dir,
-                encode_sem=encode_sem,
-            ),
-        )
+        with call_batch("video_capture", size=total_windows + audio_chunks, task_id=tid):
+            pieces, audio = await asyncio.gather(
+                _run_visual(),
+                _transcribe_audio_async(
+                    ffmpeg_bin=ffmpeg_bin,
+                    video_path=src_path,
+                    duration=duration,
+                    has_audio=meta["has_audio"],
+                    cache_dir=cache_dir,
+                    encode_sem=encode_sem,
+                ),
+            )
 
     # 4. 归并统一证据时间轴 + 覆盖率
     tl = build_evidence_timeline(pieces, audio, duration, window_sec, fps)
@@ -1611,15 +1575,9 @@ async def _diagnose_video_file_core(
         len(tl["timeline"]),
     )
     if tl["unavailable_intervals"]:
-        unavail_brief = "；".join(
-            f"{fmt_stamp_m_ss(u.get('start', 0))}–{fmt_stamp_m_ss(u.get('end', 0))}({u.get('reason') or '画面未取证'})"
-            for u in tl["unavailable_intervals"][:8]
-        )
-        logger.warning(
-            "视频视觉取证存在未观测区间 (%d段): %s",
-            len(tl["unavailable_intervals"]),
-            unavail_brief,
-        )
+        logger.warning("视频视觉取证存在未观测区间: task=%s count=%d", tid, len(tl["unavailable_intervals"]))
+    if audio["status"] in ("unavailable", "incomplete"):
+        logger.warning("视频音频取证不完整: task=%s status=%s", tid, audio["status"])
     if not tl["timeline"]:
         refused_any = any(u.get("refused") for u in tl["unavailable_intervals"])
         raise RuntimeError(
@@ -1683,6 +1641,7 @@ async def _diagnose_video_file_core(
         long_context=True,
         max_repair_rounds=2,
         trace_name="video_final_review",
+        task_id=tid,
     )
     items = _normalize_video_items(review_obj["items"], duration, bonus_rule_ids=bonus_rule_ids)
 
@@ -1713,11 +1672,13 @@ async def _diagnose_video_file_core(
 
     # 仅在无音频/视觉异常缺失时写入终审缓存
     can_cache = not coverage["incomplete"]
+    saved_cache = False
     if can_cache:
         try:
             review_cache_file.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
+            saved_cache = True
         except Exception:
-            pass
+            logger.exception("视频终审缓存写入失败: task=%s model=%s", tid, model_used)
 
     try:
         response["record_id"] = await asyncio.to_thread(
@@ -1732,16 +1693,17 @@ async def _diagnose_video_file_core(
             task_id=tid,
             user_id=uid,
         )
-    except Exception as exc:
-        logger.warning("视频诊断结果入库失败（不影响本次返回）: %s", exc)
+    except Exception:
+        logger.exception("视频诊断结果入库失败: task=%s model=%s", tid, model_used)
+    saved = response.get("record_id") is not None
 
     total_ms = int((time.perf_counter() - started) * 1000)
     optional_count = sum(1 for r in items if r.get("status") == "optional")
     unverifiable_count = sum(1 for r in items if r.get("status") == "unverifiable")
     logger.info(
-        "视频双轨诊断终审完成 (%dms): user=%s task=%s model=%s frames=%d items=%d issues=%d optional=%d unverifiable=%d incomplete=%s saved_cache=%s",
+        "视频双轨诊断终审完成 (%dms): user=%s task=%s model=%s frames=%d items=%d issues=%d optional=%d unverifiable=%d incomplete=%s saved_cache=%s saved=%s",
         total_ms,
-        uid,
+        log_ref(uid),
         tid,
         model_used,
         real_frames_used,
@@ -1750,11 +1712,15 @@ async def _diagnose_video_file_core(
         optional_count,
         unverifiable_count,
         coverage["incomplete"],
-        can_cache,
+        saved_cache,
+        saved,
     )
     track_event(
         "video_diagnose",
-        status="ok",
+        status="ok" if saved and saved_cache else "partial",
+        saved=saved,
+        saved_cache=saved_cache,
+        incomplete=coverage["incomplete"],
         task_id=tid,
         duration_ms=total_ms,
         user_id=uid,

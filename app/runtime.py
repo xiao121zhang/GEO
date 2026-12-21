@@ -1,17 +1,25 @@
 import asyncio
 from contextvars import ContextVar, Token
 from datetime import datetime
+import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import re
 import sys
+import traceback
 import weakref
 
 import config
 
 _request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
-_llm_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
-_doc_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+_llm_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+_doc_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] [req=%(request_id)s] [%(filename)s:%(lineno)d %(funcName)s] %(message)s"
 LOG_MAX_BYTES = 5 * 1024 * 1024  # 单文件 5MB
@@ -21,11 +29,99 @@ EVENTS_BACKUP_COUNT = 14
 _EVENT_LOGGER_NAME = "geo.events"
 
 
+logger = logging.getLogger(__name__)
+_SECRET_FIELD = re.compile(
+    r"password|passwd|pwd|token|authorization|cookie|secret|api[_-]?key|id[_-]?card|id[_-]?number|"
+    r"phone|mobile|username|身份证|密码|密钥|令牌|手机号",
+    re.I,
+)
+_SECRET_VALUE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+|\bsk-[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+|"
+    r"(?<!\d)(?:\d{17}[\dX]|\d{15}|1[3-9]\d{9})(?!\d)|"
+    r"(?:password|passwd|pwd|(?:access[_-]?|refresh[_-]?)?token|authorization|cookie|secret|api[_-]?key|密码|密钥|令牌)"
+    r"""[\"']?\s*[:=：]\s*(?:[\"'][^\"']*[\"']|[^,;\r\n]+)""",
+)
+
+
+def log_ref(value: str) -> str:
+    """只在日志中使用短标识，不记录原始用户名或文件名。"""
+    return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:12] if value else "-"
+
+
+def _redact(text: str) -> str:
+    return _SECRET_VALUE.sub("[REDACTED]", text).replace("\r", r"\r").replace("\n", r"\n")
+
+
+def _safe_prop(value, key: str = ""):
+    if key in {"file_ext", "ref_ext"} and not re.fullmatch(r"\.[a-z0-9]{1,5}", str(value)):
+        return "other" if value else ""
+    if _SECRET_FIELD.search(key) or key.lower() in {
+        "text",
+        "title",
+        "filename",
+        "file_name",
+        "body",
+        "content",
+        "prompt",
+        "messages",
+        "headers",
+        "target_question",
+    }:
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {k: _safe_prop(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_safe_prop(v) for v in value]
+    if isinstance(value, str):
+        return log_ref(value) if key == "user_id" else _redact(value)
+    if isinstance(value, int) and _SECRET_VALUE.fullmatch(str(value)):
+        return "[REDACTED]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return type(value).__name__
+
+
+class SafeFormatter(logging.Formatter):
+    def __init__(self, fmt: str | None = None, *, include_exc_detail: bool = False):
+        super().__init__(fmt)
+        self.include_exc_detail = include_exc_detail
+
+    def formatMessage(self, record):
+        record.message = _redact(record.message)
+        return super().formatMessage(record)
+
+    def formatException(self, exc_info):
+        # 保留调用栈位置；error.log 启用 include_exc_detail 时附加脱敏截断后的异常原因便于排障。
+        _, exc, tb = exc_info
+        traces = []
+        seen = set()
+        while exc is not None and id(exc) not in seen:
+            seen.add(id(exc))
+            lines = ["Traceback (most recent call last):"]
+            for frame, line in traceback.walk_tb(tb):
+                code = frame.f_code
+                lines.append('  File "%s", line %d, in %s' % (Path(code.co_filename).name, line, code.co_name))
+            exc_line = type(exc).__name__
+            if self.include_exc_detail:
+                detail = _redact(str(exc)).strip()
+                if detail:
+                    exc_line = f"{exc_line}: {detail[:300]}"
+            lines.append(exc_line)
+            traces.append("\n".join(lines))
+            exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+            tb = exc.__traceback__ if exc is not None else None
+        return "\n".join(reversed(traces))
+
+
 class RequestIdFilter(logging.Filter):
-    """自动为每条日志注入当前请求的 request_id。"""
+    """自动为每条日志注入当前请求的 request_id，并过滤底层 HTTP 客户端的 INFO 噪音。"""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.request_id = _request_id_var.get()
+        if record.levelno < logging.WARNING and record.name.split(".", 1)[0] in ("httpx", "httpcore", "openai"):
+            return False
+        record.request_id = _redact(_request_id_var.get())
+        record.stack_info = None  # 不打印含源码的调试栈；异常栈由 SafeFormatter 统一输出。
+        record.exc_text = None  # 不复用第三方 handler 缓存的原始异常文本
         return True
 
 
@@ -71,7 +167,7 @@ def track_event(
 ) -> None:
     """写入结构化 JSONL 业务埋点（logs/events.jsonl），专用于后续统计分析。
 
-    内部异常静默兜底，绝不阻塞或影响主业务流程。
+    内部异常只写运行日志兜底，绝不阻塞或影响主业务流程。
     """
     try:
         event_logger = logging.getLogger(_EVENT_LOGGER_NAME)
@@ -79,18 +175,18 @@ def track_event(
             return
         record: dict = {
             "ts": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            "event": event,
-            "request_id": get_request_id(),
-            "task_id": task_id or "",
-            "status": status,
+            "event": _redact(event),
+            "request_id": _redact(get_request_id()),
+            "task_id": _redact(task_id or ""),
+            "status": _redact(status),
         }
         if duration_ms is not None:
             record["duration_ms"] = int(duration_ms)
         if props:
-            record["props"] = props
-        event_logger.info(json.dumps(record, ensure_ascii=False, default=str))
+            record["props"] = _safe_prop(props)
+        event_logger.info("%s", json.dumps(record, ensure_ascii=False))
     except Exception:
-        pass
+        logger.exception("业务埋点写入失败: event=%s", event)
 
 
 def setup_runtime() -> None:
@@ -99,13 +195,19 @@ def setup_runtime() -> None:
     log_dir = config.get_active_log_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
 
+    logging.raiseExceptions = False  # 日志写入失败时禁止标准库向 stderr 转储原始参数。
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
     for old_handler in list(root_logger.handlers):
         old_handler.close()
     root_logger.handlers.clear()
 
-    formatter = logging.Formatter(LOG_FORMAT)
+    # 不记录 HTTP SDK 原始 URL、响应体、重试明细，统一由业务边界记录安全摘要。
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    logging.getLogger("openai").setLevel(logging.WARNING)
+    formatter = SafeFormatter(LOG_FORMAT)
+    error_formatter = SafeFormatter(LOG_FORMAT, include_exc_detail=True)
     req_filter = RequestIdFilter()
 
     console_handler = logging.StreamHandler(sys.stdout)
@@ -130,7 +232,7 @@ def setup_runtime() -> None:
         encoding="utf-8",
     )
     error_file_handler.setLevel(logging.ERROR)
-    error_file_handler.setFormatter(formatter)
+    error_file_handler.setFormatter(error_formatter)
     error_file_handler.addFilter(req_filter)
 
     root_logger.addHandler(console_handler)

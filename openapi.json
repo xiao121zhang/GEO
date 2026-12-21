@@ -14,6 +14,7 @@
   "tags": [
     { "name": "认证", "description": "用户登录、自助注册、登出与登录态校验" },
     { "name": "系统与规则", "description": "启动健康检查与自定义规则文档管理" },
+    { "name": "提问词管理", "description": "联网推荐通用品类及品牌定向提问词" },
     { "name": "脚本生成与管理", "description": "参考资料预解析、并发脚本生成、Word 导出与历史记录 CRUD" },
     { "name": "脚本诊断", "description": "短视频脚本 GEO 诊断与历史查询" },
     { "name": "视频诊断与拍摄清单", "description": "成片双轨取证诊断、历史查询与拍摄执行清单生成" }
@@ -62,6 +63,17 @@
           "request_id": { "type": "string", "example": "a1b2c3d4" }
         },
         "required": ["ok", "error", "request_id"]
+      },
+      "RecommendedQuestion": {
+        "type": "object",
+        "required": ["id", "text", "type", "intent", "source"],
+        "properties": {
+          "id": { "type": "integer", "format": "int64", "example": 101 },
+          "text": { "type": "string", "minLength": 1, "maxLength": 255, "example": "有宝宝的家庭适合用什么空调？" },
+          "type": { "type": "string", "enum": ["generic", "brand"], "description": "generic 通用型，brand 品牌定向型" },
+          "intent": { "type": "string", "minLength": 1, "maxLength": 64, "description": "用户意图归类大类（如购买决策、产品对比、功能了解、场景适配、痛点避坑、价格预算、操作指导、故障解决）", "example": "购买决策" },
+          "source": { "type": "string", "enum": ["AI 智能推荐"] }
+        }
       },
       "CompiledRuleItem": {
         "type": "object",
@@ -263,6 +275,67 @@
             }
           },
           "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/questions/recommend": {
+      "post": {
+        "tags": ["提问词管理"],
+        "summary": "智能推荐提问词并入库",
+        "description": "品类与产品名称至少填一项。联网分析卖点、痛点和目标用户，按所选类型与数量生成带用户意图的提问词。未填写品牌时按通用型处理。按用户、任务及提问词去重；重复推荐复用已有 ID，不重复计入 saved_count。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "anyOf": [
+                  { "required": ["category"], "properties": { "category": { "type": "string", "pattern": "\\S" } } },
+                  { "required": ["product"], "properties": { "product": { "type": "string", "pattern": "\\S" } } }
+                ],
+                "properties": {
+                  "task_id": { "type": "string", "maxLength": 64, "description": "优先于 X-Task-Id", "example": "task_demo_001" },
+                  "task_name": { "type": "string", "maxLength": 255, "example": "海尔空调 GEO 推广" },
+                  "category": { "type": "string", "maxLength": 128, "example": "家用电器" },
+                  "brand": { "type": "string", "maxLength": 128, "example": "海尔" },
+                  "product": { "type": "string", "maxLength": 255, "example": "家用空调" },
+                  "question_type": { "type": "string", "enum": ["generic", "brand"], "default": "generic", "description": "提问词类型：generic 通用型 / brand 品牌定向型" },
+                  "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "生成数量：3、5 或 10" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "推荐完成，返回本批提问词及其持久化 ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "request_id", "model", "has_brand", "question_type", "saved_count", "questions"],
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "request_id": { "type": "string", "example": "a1b2c3d4" },
+                    "model": { "type": "string", "description": "首轮生成模型", "example": "deepseek:deepseek-chat" },
+                    "has_brand": { "type": "boolean", "example": true },
+                    "question_type": { "type": "string", "enum": ["generic", "brand"], "description": "实际生效的提问词类型", "example": "generic" },
+                    "saved_count": { "type": "integer", "minimum": 0, "description": "本次新入库数量", "example": 5 },
+                    "questions": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/RecommendedQuestion" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "请求参数不合法（INVALID_REQUEST）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "未登录（UNAUTHORIZED）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "推荐入库失败（QUESTION_SAVE_FAILED）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "502": { "description": "模型调用失败（QUESTION_MODEL_ERROR）或修复后仍无有效结果（QUESTION_OUTPUT_INVALID）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
     },

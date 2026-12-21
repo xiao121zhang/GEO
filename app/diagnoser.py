@@ -11,7 +11,7 @@ from typing import Any
 from app.audit_client import request_audit_json
 from app.prompts import wrap_xml_block
 from app.rule_compiler import _SCRIPT_UNCONTROLLABLE_RE, format_rules_for_stage
-from app.runtime import track_event
+from app.runtime import log_ref, track_event
 from app.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_script_diagnosis
 from app.video_pipeline import diagnose_video_file_async
 
@@ -304,6 +304,7 @@ async def generate_shooting_sheet_async(
     started = time.perf_counter()
     tid = normalize_task_id(task_id)
     uid = normalize_user_id(user_id)
+    logger.info("拍摄清单生成开始: task=%s chars=%d manual_rules=%d", tid, len(script_text or ""), len(extra_rules or []))
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
     manual_rules = [str(r).strip() for r in (extra_rules or []) if str(r).strip()]
     clean_script = (script_text or "").strip()
@@ -329,9 +330,9 @@ async def generate_shooting_sheet_async(
         prompt_parts.append(wrap_xml_block("手动规则", "\n".join(f"- {r}" for r in manual_rules)))
     prompt_parts.append("请严格依据上述定稿脚本与规则生成拍摄执行清单，只输出 JSON。")
     user_prompt = "\n\n".join(prompt_parts)
-    logger.info(
-        "开始生成拍摄执行清单: user=%s task=%s script_chars=%d rule_docs=%d compiled_ids=%d manual_rules=%d",
-        uid,
+    logger.debug(
+        "拍摄清单参数就绪: user=%s task=%s script_chars=%d rule_docs=%d compiled_ids=%d manual_rules=%d",
+        log_ref(uid),
         tid,
         len(clean_script),
         len(rules_payload),
@@ -349,6 +350,7 @@ async def generate_shooting_sheet_async(
         long_context=True,
         max_repair_rounds=2,
         trace_name="shooting_sheet",
+        task_id=tid,
     )
 
     items = [
@@ -367,7 +369,7 @@ async def generate_shooting_sheet_async(
     logger.info(
         "拍摄执行清单生成完成 (%dms): user=%s task=%s model=%s items=%d",
         total_ms,
-        uid,
+        log_ref(uid),
         tid,
         model_used,
         len(items),
@@ -404,6 +406,7 @@ async def diagnose_script_async(
     started = time.perf_counter()
     tid = normalize_task_id(task_id)
     uid = normalize_user_id(user_id)
+    logger.info("脚本诊断开始: task=%s chars=%d manual_rules=%d", tid, len(script_text or ""), len(extra_rules or []))
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
     manual_rules = [str(r).strip() for r in (extra_rules or []) if str(r).strip()]
     if len(manual_rules) > 20:
@@ -438,9 +441,9 @@ async def diagnose_script_async(
     total_lines = len(raw_lines)
     numbered_script = "\n".join(f"L{ln}: {content}" for ln, content in enumerate(raw_lines, start=1))
 
-    logger.info(
-        "开始脚本诊断: user=%s task=%s chars=%d lines=%d rule_docs=%d compiled_ids=%d bonus_ids=%d skipped=%d raw_rule_chars=%d clean_rule_chars=%d manual_rules=%d",
-        uid,
+    logger.debug(
+        "脚本诊断参数就绪: user=%s task=%s chars=%d lines=%d rule_docs=%d compiled_ids=%d bonus_ids=%d skipped=%d raw_rule_chars=%d clean_rule_chars=%d manual_rules=%d",
+        log_ref(uid),
         tid,
         len(text),
         total_lines,
@@ -485,9 +488,9 @@ async def diagnose_script_async(
             long_context=True,
             max_repair_rounds=2,
             trace_name="script_diag",
+            task_id=tid,
         )
     except Exception as exc:
-        logger.warning("脚本诊断大模型调用失败: %s", exc)
         raise RuntimeError(f"脚本诊断大模型调用失败：{exc}") from exc
 
     items = _normalize_script_items(
@@ -497,32 +500,7 @@ async def diagnose_script_async(
         bonus_rule_ids=bonus_rule_ids,
     )
 
-    total_ms = int((time.perf_counter() - started) * 1000)
     issues_count = sum(1 for r in items if r.get("status") == "issue")
-    optional_count = sum(1 for r in items if r.get("status") == "optional")
-    unverifiable_count = sum(1 for r in items if r.get("status") == "unverifiable")
-    logger.info(
-        "脚本诊断完成 (%dms): user=%s task=%s model=%s items=%d issues=%d optional=%d unverifiable=%d skipped_rules=%d",
-        total_ms,
-        uid,
-        tid,
-        model_used,
-        len(items),
-        issues_count,
-        optional_count,
-        unverifiable_count,
-        len(skipped_rules),
-    )
-    track_event(
-        "script_diagnose",
-        status="ok",
-        task_id=tid,
-        duration_ms=total_ms,
-        user_id=uid,
-        model=model_used,
-        items_count=len(items),
-        issues_count=issues_count,
-    )
     record_id: int | None = None
     try:
         record_id = await asyncio.to_thread(
@@ -535,8 +513,36 @@ async def diagnose_script_async(
             task_id=tid,
             user_id=uid,
         )
-    except Exception as exc:
-        logger.warning("脚本诊断结果入库失败（不影响本次返回）: %s", exc)
+    except Exception:
+        logger.exception("脚本诊断结果入库失败: task=%s model=%s", tid, model_used)
+
+    total_ms = int((time.perf_counter() - started) * 1000)
+    optional_count = sum(1 for r in items if r.get("status") == "optional")
+    unverifiable_count = sum(1 for r in items if r.get("status") == "unverifiable")
+    logger.info(
+        "脚本诊断完成 (%dms): saved=%s user=%s task=%s model=%s items=%d issues=%d optional=%d unverifiable=%d skipped_rules=%d",
+        total_ms,
+        record_id is not None,
+        log_ref(uid),
+        tid,
+        model_used,
+        len(items),
+        issues_count,
+        optional_count,
+        unverifiable_count,
+        len(skipped_rules),
+    )
+    track_event(
+        "script_diagnose",
+        status="ok" if record_id is not None else "partial",
+        saved=record_id is not None,
+        task_id=tid,
+        duration_ms=total_ms,
+        user_id=uid,
+        model=model_used,
+        items_count=len(items),
+        issues_count=issues_count,
+    )
 
     return {
         "ok": True,

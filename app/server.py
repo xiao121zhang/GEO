@@ -37,10 +37,19 @@ from app.auth import (
     verify_password,
 )
 from app.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
+from app.question_recommender import QuestionRecommendationError, recommend_questions_async
 from app.rule_compiler import compile_rules_async, summarize_compiled_rules
 from app.doc_parser import extract_document_text, parse_rules_from_document
 from app.reference_compiler import schedule_reference_prewarm
-from app.runtime import get_doc_semaphore, get_request_id, reset_request_id, set_request_id, setup_runtime, track_event
+from app.runtime import (
+    get_doc_semaphore,
+    get_request_id,
+    log_ref,
+    reset_request_id,
+    set_request_id,
+    setup_runtime,
+    track_event,
+)
 from app.script_generator import build_script_docx_bytes, generate_scripts_async
 from app.storage import (
     clear_custom_rules,
@@ -63,6 +72,12 @@ from app.storage import (
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_VIDEO_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB 分块读取上限
+_QUESTION_ERROR_STATUS = {
+    "INVALID_REQUEST": 400,
+    "QUESTION_MODEL_ERROR": 502,
+    "QUESTION_OUTPUT_INVALID": 502,
+    "QUESTION_SAVE_FAILED": 500,
+}
 
 logger = logging.getLogger(__name__)
 
@@ -162,20 +177,32 @@ async def request_context_middleware(request: Request, call_next):
     req_id = incoming_id[:32] if incoming_id else uuid.uuid4().hex[:8]
     token = set_request_id(req_id)
     started = time.perf_counter()
+    # 只记应用注册的路由，不把查询参数、任意路径或请求体写入日志；静态资源(route=other)正常请求下沉 DEBUG。
+    route = next((r.path for r in fastapi_app.routes if getattr(r, "path", None) == request.scope["path"]), "other")
+    is_static_or_other = route == "other"
     try:
+        logger.log(
+            logging.DEBUG if is_static_or_other else logging.INFO,
+            "HTTP 请求开始: method=%s route=%s",
+            request.method,
+            route,
+        )
         response = await call_next(request)
         response.headers["X-Request-Id"] = req_id
         if request.url.path == "/" or request.url.path.endswith((".html", ".js", ".css")):
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        client_host = request.client.host if request.client else "-"
-        logger.info(
-            'HTTP %s - "%s %s" %d (%dms)',
-            client_host,
-            request.method,
-            request.url.path,
-            response.status_code,
-            elapsed_ms,
+        if response.status_code >= 500:
+            level = logging.ERROR
+        elif response.status_code >= 400:
+            level = logging.WARNING
+        elif is_static_or_other:
+            level = logging.DEBUG
+        else:
+            level = logging.INFO
+        logger.log(
+            level, "HTTP 请求结束: method=%s route=%s status=%d duration_ms=%d",
+            request.method, route, response.status_code, elapsed_ms,
         )
         return response
     except Exception as exc:
@@ -183,7 +210,7 @@ async def request_context_middleware(request: Request, call_next):
         logger.exception(
             'HTTP 未捕获异常: "%s %s" (%dms)',
             request.method,
-            request.url.path,
+            route,
             elapsed_ms,
         )
         track_event(
@@ -191,7 +218,7 @@ async def request_context_middleware(request: Request, call_next):
             status="error",
             duration_ms=elapsed_ms,
             method=request.method,
-            path=request.url.path,
+            path=route,
             error_type=type(exc).__name__,
         )
         return _json_resp({"ok": False, "error": "服务器内部错误，请查看 logs/error.log"}, status_code=500)
@@ -248,10 +275,13 @@ async def api_auth_action(request: Request):
     except (ValueError, json.JSONDecodeError) as exc:
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
 
+    if action in ("login", "logout", "register"):
+        logger.info("认证请求开始: action=%s", action)
     if action == "logout":
         user = await _get_current_user(request)
         if user:
-            track_event("auth_logout", status="ok", user_id=user["id"], username=user["username"])
+            logger.info("用户退出: user_id=%d", user["id"])
+            track_event("auth_logout", status="ok", user_id=user["id"])
         return _json_resp({"ok": True})
 
     if action == "register":
@@ -274,13 +304,12 @@ async def api_auth_action(request: Request):
             return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
 
         pub = _public_user(user)
-        logger.info("新用户注册成功: user_id=%d username=%s", pub["id"], pub["username"])
+        logger.info("新用户注册成功: user_id=%d", pub["id"])
         track_event(
             "auth_register",
             status="ok",
             duration_ms=int((time.perf_counter() - started) * 1000),
             user_id=pub["id"],
-            username=pub["username"],
         )
         return _json_resp({"ok": True, "token": token, "user": pub})
 
@@ -295,20 +324,18 @@ async def api_auth_action(request: Request):
                 "auth_login",
                 status="failed",
                 duration_ms=int((time.perf_counter() - started) * 1000),
-                username=username,
             )
             return _json_resp({"ok": False, "error": "用户名或密码错误"}, status_code=401)
         if not user.get("is_active", True):
             return _json_resp({"ok": False, "error": "该账号已被禁用"}, status_code=403)
         token = create_access_token(user)
         pub = _public_user(user)
-        logger.info("用户登录成功: user_id=%d username=%s role=%s", pub["id"], pub["username"], pub["role"])
+        logger.info("用户登录成功: user_id=%d role=%s", pub["id"], pub["role"])
         track_event(
             "auth_login",
             status="ok",
             duration_ms=int((time.perf_counter() - started) * 1000),
             user_id=pub["id"],
-            username=pub["username"],
             role=pub["role"],
         )
         return _json_resp({"ok": True, "token": token, "user": pub})
@@ -334,7 +361,6 @@ async def api_bootstrap(request: Request):
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
         user_id=user["id"],
-        username=user["username"],
         rule_files_count=len(files),
     )
     return _json_resp(
@@ -346,6 +372,67 @@ async def api_bootstrap(request: Request):
             "files": files,
         }
     )
+
+
+@fastapi_app.post("/api/questions/recommend")
+async def api_recommend_questions(request: Request) -> JSONResponse:
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
+    try:
+        try:
+            body = await _read_json_object(request)
+        except ValueError as exc:
+            raise QuestionRecommendationError("INVALID_REQUEST", "请求体必须是有效的 JSON 对象") from exc
+        explicit_task_id = body.get("task_id", "")
+        if not isinstance(explicit_task_id, str) or len(explicit_task_id.strip()) > 64:
+            raise QuestionRecommendationError("INVALID_REQUEST", "任务 ID 必须是 64 字以内的文本")
+        task_id = _extract_task_id(request, explicit_task_id)
+        result = await recommend_questions_async(
+            user_id=user["username"],
+            task_id=task_id,
+            task_name=body.get("task_name", ""),
+            category=body.get("category", ""),
+            brand=body.get("brand", ""),
+            product=body.get("product", ""),
+            question_type=body.get("question_type", "generic"),
+            count=body.get("count", 5),
+        )
+    except QuestionRecommendationError as exc:
+        status_code = _QUESTION_ERROR_STATUS.get(exc.code, 500)
+        logger.log(
+            logging.WARNING if status_code == 400 else logging.ERROR,
+            "提问词推荐失败: code=%s cause=%s",
+            exc.code,
+            type(exc.__cause__ or exc).__name__,
+        )
+        track_event(
+            "question_recommend",
+            status="invalid" if status_code == 400 else "error",
+            task_id=log_ref(task_id),
+            user_id=user["id"],
+            error_code=exc.code,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return _json_resp({"ok": False, "error": str(exc), "code": exc.code}, status_code=status_code)
+
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    count = len(result["questions"])
+    logger.info("提问词推荐完成: count=%d saved_count=%d duration_ms=%d", count, result["saved_count"], elapsed_ms)
+    track_event(
+        "question_recommend",
+        status="ok",
+        task_id=log_ref(task_id),
+        user_id=user["id"],
+        duration_ms=elapsed_ms,
+        has_brand=result["has_brand"],
+        question_type=result["question_type"],
+        count=count,
+        saved_count=result["saved_count"],
+    )
+    return _json_resp({"ok": True, **result})
 
 
 @fastapi_app.post("/api/rules")
@@ -378,6 +465,7 @@ async def api_upload_rules(request: Request):
             raise ValueError("上传文件为空或超过 20MB 限制")
 
         async with get_doc_semaphore():
+            logger.info("规则上传开始: task=%s bytes=%d", task_id, file_bytes)
             parsed = await asyncio.to_thread(parse_rules_from_document, upload.filename, content)
         compiled = await compile_rules_async(
             parsed["markdown_text"],
@@ -394,7 +482,7 @@ async def api_upload_rules(request: Request):
             compiled,
         )
     except ValueError as exc:
-        logger.warning("上传规则文件校验失败 (task=%s): %s", task_id, exc)
+        logger.warning("上传规则文件校验失败: task=%s type=%s", task_id, type(exc).__name__)
         track_event(
             "rule_upload",
             status="invalid",
@@ -424,16 +512,15 @@ async def api_upload_rules(request: Request):
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     compiled_summary = summarize_compiled_rules(compiled)
     logger.info(
-        "已从文件解析并保存规则文档: task=%s file=%s md_chars=%d compile_status=%s compiled_rules=%d",
+        "已从文件解析并保存规则文档: task=%s md_chars=%d compile_status=%s compiled_rules=%d",
         task_id,
-        parsed["filename"],
         len(parsed["markdown_text"]),
         compiled_summary["status"],
         compiled_summary["total"],
     )
     track_event(
         "rule_upload",
-        status="ok",
+        status="partial" if compiled_summary["status"] in ("partial", "failed") else "ok",
         task_id=task_id,
         duration_ms=elapsed_ms,
         file_ext=file_ext,
@@ -465,10 +552,10 @@ async def api_delete_rules(request: Request, name: str = Query(default="")):
     filename = (name or "").strip()
     if filename:
         deleted = await asyncio.to_thread(delete_rules_by_file, filename, task_id, "rule", user["username"])
-        logger.info("已移除规则文件: user=%s task=%s file=%s deleted=%d", user["username"], task_id, filename, deleted)
+        logger.info("规则删除完成: user_id=%d task=%s deleted=%d", user["id"], task_id, deleted)
     else:
         deleted = await asyncio.to_thread(clear_custom_rules, task_id, "rule", user["username"])
-        logger.info("已清空持久化规则文件: user=%s task=%s count=%d", user["username"], task_id, deleted)
+        logger.info("已清空持久化规则文件: user_id=%d task=%s count=%d", user["id"], task_id, deleted)
     files = await asyncio.to_thread(list_rule_files, task_id, "rule", user["username"])
     track_event(
         "rule_delete",
@@ -476,7 +563,6 @@ async def api_delete_rules(request: Request, name: str = Query(default="")):
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
         user_id=user["id"],
-        username=user["username"],
         scope="single" if filename else "all",
         deleted_count=deleted,
         remaining_files=len(files),
@@ -503,7 +589,6 @@ async def api_list_scripts(
         task_id=_extract_task_id(request, task_id),
         duration_ms=int((time.perf_counter() - started) * 1000),
         user_id=user["id"],
-        username=user["username"],
         scope=resolved_scope,
         limit=limit,
         filtered_by_task=bool(task_id),
@@ -531,6 +616,7 @@ async def _handle_json_script_action(request: Request, user: dict) -> Response:
         if not filename.lower().endswith(".docx"):
             filename += ".docx"
         title = str(body.get("title") or "").strip()
+        logger.info("脚本导出开始: task=%s chars=%d", task_id, text_chars)
         docx_bytes = await asyncio.to_thread(build_script_docx_bytes, text, title)
     except (ValueError, json.JSONDecodeError) as exc:
         track_event(
@@ -543,7 +629,7 @@ async def _handle_json_script_action(request: Request, user: dict) -> Response:
         )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
-        logger.exception("导出 Word 文档失败")
+        logger.exception("导出 Word 文档失败: task=%s chars=%d", task_id, text_chars)
         track_event(
             "script_export_docx",
             status="error",
@@ -592,6 +678,7 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
 
     form = None
     ref_ext = ""
+    operation = "script_generate"
     try:
         form = await request.form()
         fields: dict[str, str] = {}
@@ -617,6 +704,7 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
 
         # 动作分发：仅解析参考资料文件并回显文本
         if form_action == "parse_reference":
+            operation = "reference_parse"
             ref_file = files.get("reference_file")
             if not ref_file:
                 for val in files.values():
@@ -640,11 +728,10 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
             schedule_reference_prewarm(parsed_doc["text"])
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             logger.info(
-                "参考文档预解析完成 (%dms): user=%s task=%s file=%s ext=%s chars=%d truncated=%s",
+                "参考文档预解析完成 (%dms): user_id=%d task=%s ext=%s chars=%d truncated=%s",
                 elapsed_ms,
-                user["username"],
+                user["id"],
                 task_id,
-                parsed_doc["filename"],
                 parsed_doc["ext"],
                 parsed_doc["char_count"],
                 parsed_doc["truncated"],
@@ -655,7 +742,6 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
                 task_id=task_id,
                 duration_ms=elapsed_ms,
                 user_id=user["id"],
-                username=user["username"],
                 file_ext=parsed_doc["ext"],
                 chars=parsed_doc["char_count"],
                 truncated=bool(parsed_doc["truncated"]),
@@ -675,9 +761,9 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
         result = await generate_scripts_async(fields, files, task_id=task_id, user_id=user["username"])
     except ValueError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        logger.warning("脚本生成参数校验失败 (%dms): %s", elapsed_ms, exc)
+        logger.warning("参数校验失败: operation=%s task=%s type=%s", operation, task_id, type(exc).__name__)
         track_event(
-            "script_generate",
+            operation,
             status="invalid",
             task_id=task_id,
             duration_ms=elapsed_ms,
@@ -687,9 +773,9 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        logger.exception("脚本生成接口未捕获异常 (%dms)", elapsed_ms)
+        logger.exception("脚本接口异常: operation=%s task=%s duration_ms=%d", operation, task_id, elapsed_ms)
         track_event(
-            "script_generate",
+            operation,
             status="error",
             task_id=task_id,
             duration_ms=elapsed_ms,
@@ -704,9 +790,14 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     received = result.get("received", {})
     scripts_out = result.get("scripts", [])
+    requested = received.get("count", len(scripts_out))
+    status = "ok" if len(scripts_out) == requested else "partial"
     logger.info(
-        "脚本生成完成 (%dms): mode=%s models=%s count=%d rule_files=%d extra_rules=%d has_file=%s",
+        "脚本生成完成 (%dms): task=%s status=%s requested=%d mode=%s models=%s count=%d rule_files=%d extra_rules=%d has_file=%s",
         elapsed_ms,
+        task_id,
+        status,
+        requested,
         result.get("mode"),
         result.get("models_used"),
         len(scripts_out),
@@ -716,7 +807,8 @@ async def _handle_generate_scripts(request: Request, content_type: str, user: di
     )
     track_event(
         "script_generate",
-        status="ok",
+        status=status,
+        requested=requested,
         task_id=task_id,
         duration_ms=elapsed_ms,
         mode=result.get("mode"),
@@ -788,14 +880,13 @@ async def api_update_script(request: Request):
             script_id=script_id,
         )
         return _json_resp({"ok": False, "error": "未找到对应的历史脚本或无权修改"}, status_code=404)
-    logger.info("已覆盖保存历史脚本: user=%s id=%d chars=%d", user["username"], script_id, len(text))
+    logger.info("已覆盖保存历史脚本: user_id=%d id=%d chars=%d", user["id"], script_id, len(text))
     track_event(
         "script_update",
         status="ok",
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
         user_id=user["id"],
-        username=user["username"],
         script_id=script_id,
         text_chars=len(text),
     )
@@ -815,13 +906,13 @@ async def api_delete_script(request: Request, id: int = Query(...)):
         user["username"],
         user["role"] == "admin",
     )
+    logger.info("脚本删除完成: task=%s script_id=%d deleted=%s", task_id, id, deleted)
     track_event(
         "script_delete",
         status="ok" if deleted else "not_found",
         task_id=task_id,
         duration_ms=int((time.perf_counter() - started) * 1000),
         user_id=user["id"],
-        username=user["username"],
         script_id=id,
         deleted=deleted,
     )
@@ -864,7 +955,7 @@ async def api_diagnose_script(request: Request):
         )
         return _json_resp(res, status_code=200)
     except (ValueError, json.JSONDecodeError) as exc:
-        logger.warning("脚本诊断参数校验失败 (%dms): %s", int((time.perf_counter() - started) * 1000), exc)
+        logger.warning("脚本诊断参数校验失败: task=%s type=%s", task_id, type(exc).__name__)
         track_event(
             "script_diagnose",
             status="invalid",
@@ -875,7 +966,7 @@ async def api_diagnose_script(request: Request):
         )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
-        logger.exception("脚本诊断执行异常")
+        logger.exception("脚本诊断执行异常: task=%s user_id=%d", task_id, user["id"])
         track_event(
             "script_diagnose",
             status="error",
@@ -966,7 +1057,7 @@ async def api_diagnose_video(request: Request):
         )
         return _json_resp(res, status_code=200)
     except (ValueError, json.JSONDecodeError) as exc:
-        logger.warning("视频诊断参数校验失败 (%dms): %s", int((time.perf_counter() - started) * 1000), exc)
+        logger.warning("视频诊断参数校验失败: task=%s type=%s", task_id, type(exc).__name__)
         track_event(
             "video_diagnose",
             status="invalid",
@@ -977,7 +1068,7 @@ async def api_diagnose_video(request: Request):
         )
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
-        logger.exception("视频诊断执行异常")
+        logger.exception("视频诊断执行异常: task=%s user_id=%d", task_id, user["id"])
         track_event(
             "video_diagnose",
             status="error",
@@ -1014,7 +1105,7 @@ async def api_generate_shooting_sheet(request: Request):
     except (ValueError, json.JSONDecodeError) as exc:
         return _json_resp({"ok": False, "error": str(exc)}, status_code=400)
     except Exception as exc:
-        logger.exception("生成拍摄执行清单失败")
+        logger.exception("生成拍摄执行清单失败: task=%s user_id=%d", task_id, user["id"])
         track_event(
             "shooting_sheet_generate",
             status="error",

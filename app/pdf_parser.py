@@ -17,9 +17,11 @@ import io
 import logging
 import re
 import threading
-import time
+from contextvars import copy_context
 
 import config
+from app.call_log import call_batch, count_metric, model_request, record_failure
+from app.runtime import log_ref
 from app.reference_integrity import (
     prefer_native_specifications,
     sanitize_quantity_relations,
@@ -570,50 +572,29 @@ def _transcribe_page_with_vision(
 ) -> tuple[str, int]:
     """逐级提升清晰度调用视觉模型，每页最多尝试 3 次（渲染加锁保证线程安全，网络调用全并发）。"""
     page_num = page_idx + 1
-    last_error = None
     for level in (1, 2, 3):
-        started = time.perf_counter()
+        if level > 1:
+            count_metric("retries")
         try:
             if render_lock is not None:
                 with render_lock:
                     image_urls = _render_page_images(pdfium_doc, page_idx, level)
             else:
                 image_urls = _render_page_images(pdfium_doc, page_idx, level)
-            result = _call_vision_model(provider_cfg, image_urls, page_num, level)
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            if _is_vision_result_valid(result):
-                logger.info(
-                    "PDF 第 %d 页视觉识别成功 (level=%d, imgs=%d, %dms, model=%s, chars=%d)",
-                    page_num,
-                    level,
-                    len(image_urls),
-                    elapsed_ms,
-                    provider_cfg["model"],
-                    len(result),
-                )
-                return result, level
-            logger.warning(
-                "PDF 第 %d 页视觉识别结果校验未通过 (level=%d, %dms, chars=%d)，准备提升清晰度重试",
-                page_num,
-                level,
-                elapsed_ms,
-                len(result),
-            )
         except Exception as exc:
-            last_error = exc
-            elapsed_ms = int((time.perf_counter() - started) * 1000)
-            logger.error(
-                "PDF 第 %d 页视觉识别调用失败 (level=%d, %dms, model=%s): %s",
-                page_num,
-                level,
-                elapsed_ms,
-                provider_cfg["model"],
-                exc,
-                exc_info=True,
-            )
-
-    if last_error:
-        logger.warning("PDF 第 %d 页 3 级视觉识别均失败: %s", page_num, last_error)
+            record_failure("pdf_render", exc)
+            continue
+        try:
+            with model_request(provider_cfg["model"]):
+                result = _call_vision_model(provider_cfg, image_urls, page_num, level)
+                if _is_vision_result_valid(result):
+                    count_metric("output_chars", len(result))
+                    return result, level
+                count_metric("invalid_pages")
+        except Exception:
+            # model_request 已保存异常，整份文件只输出一次错误摘要。
+            continue
+    count_metric("failed_pages")
     return "", 0
 
 
@@ -628,7 +609,7 @@ def _merge_vision_and_text_layer(vision_text: str, layer_text: str) -> str:
 
     checked_vision = prefer_native_specifications(vision_clean, layer_clean)
     if checked_vision != vision_clean:
-        logger.warning("PDF 视觉规格与可读文字层不一致，已隔离未经文字层支持的规格行")
+        count_metric("spec_conflicts")
     vision_clean = checked_vision
     normalized_vision = re.sub(r"\s+", "", vision_clean).lower()
     missing_lines: list[str] = []
@@ -658,7 +639,7 @@ def _extract_pdfium_page_text(pdfium_doc, page_idx: int) -> str:
         textpage = page.get_textpage()
         return (textpage.get_text_range() or "").strip()
     except Exception as exc:
-        logger.warning("pypdfium2 第 %d 页文字层读取失败，已跳过: %s", page_idx + 1, exc)
+        record_failure("pdf_text_layer", exc)
         return ""
     finally:
         if textpage is not None:
@@ -693,31 +674,27 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
         raise ValueError("后端未安装 pypdfium2，请先执行 pip install -r requirements.txt") from exc
 
     file_hash = hashlib.sha256(data).hexdigest()
+    logger.info("PDF 解析开始: file_id=%s bytes=%d", file_hash[:12], len(data))
+    waited = False
     inflight_event: threading.Event | None = None
     while True:
         with _PDF_CACHE_LOCK:
             cached_text = _PDF_PARSE_CACHE.get(file_hash)
             if cached_text is not None:
                 _PDF_PARSE_CACHE.move_to_end(file_hash)
-                logger.info(
-                    "PDF (%s) 命中解析缓存 (sha256=%s, chars=%d)",
-                    filename,
-                    file_hash[:12],
-                    len(cached_text),
-                )
-                return cached_text
+                break
             existing = _PDF_INFLIGHT.get(file_hash)
             if existing is None:
                 inflight_event = threading.Event()
                 _PDF_INFLIGHT[file_hash] = inflight_event
                 break
         # Singleflight：另一线程正在解析同一份 PDF，等待其写缓存后直接复用，避免缓存击穿
-        logger.info(
-            "PDF (%s) 等待同内容并发解析完成 (sha256=%s)",
-            filename,
-            file_hash[:12],
-        )
+        waited = True
         existing.wait()
+
+    if cached_text is not None:
+        logger.info("PDF 解析缓存命中: file_id=%s waited=%s chars=%d", file_hash[:12], waited, len(cached_text))
+        return cached_text
 
     try:
         final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
@@ -736,7 +713,7 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
     try:
         reader = PdfReader(io.BytesIO(data))
     except Exception as exc:
-        logger.warning("PDF 打开失败 (%s): %s", filename, exc)
+        logger.warning("PDF 打开失败: file_id=%s type=%s", log_ref(filename), type(exc).__name__)
         raise ValueError(f"PDF 文件（{filename}）已损坏或格式无效，无法解析") from exc
 
     if reader.is_encrypted:
@@ -808,12 +785,7 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
                             text = table_md
                             source = "pymupdf_table"
                     except Exception as exc:
-                        logger.warning(
-                            "PDF (%s) 第 %d 页表格提取异常，回退普通文字层: %s",
-                            filename,
-                            page_num,
-                            exc,
-                        )
+                        record_failure("pdf_table", exc)
         finally:
             if local_mupdf is not None:
                 local_mupdf.close()
@@ -827,26 +799,22 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
             "image_count": image_count,
         }
 
+    skipped_vision = 0
     pdfium_doc = None
     try:
         # 阶段一：普通 PDF 页间并发快路径提取（单页直接本线程跑，多页并发跑）
-        if total_pages == 1 or fast_concurrency == 1:
-            fast_pages = [_fast_parse_single_page(i) for i in range(total_pages)]
-        else:
-            fast_workers = min(fast_concurrency, total_pages)
-            logger.info(
-                "PDF (%s) 启动普通页并发快路径解析: pages=%d workers=%d",
-                filename,
-                total_pages,
-                fast_workers,
-            )
-            fast_map: dict[int, dict] = {}
-            with ThreadPoolExecutor(max_workers=fast_workers, thread_name_prefix="pdf-fast") as pool:
-                futs = {pool.submit(_fast_parse_single_page, i): i for i in range(total_pages)}
-                for fut in as_completed(futs):
-                    res = fut.result()
-                    fast_map[res["idx"]] = res
-            fast_pages = [fast_map[i] for i in range(total_pages)]
+        with call_batch("pdf_text", size=total_pages, external=False):
+            if total_pages == 1 or fast_concurrency == 1:
+                fast_pages = [_fast_parse_single_page(i) for i in range(total_pages)]
+            else:
+                fast_workers = min(fast_concurrency, total_pages)
+                fast_map: dict[int, dict] = {}
+                with ThreadPoolExecutor(max_workers=fast_workers, thread_name_prefix="pdf-fast") as pool:
+                    futs = {pool.submit(copy_context().run, _fast_parse_single_page, i): i for i in range(total_pages)}
+                    for fut in as_completed(futs):
+                        res = fut.result()
+                        fast_map[res["idx"]] = res
+                fast_pages = [fast_map[i] for i in range(total_pages)]
 
         # 按页码顺序分流：简单页直接落结果，复杂/扫描/乱码页入视觉并发队列
         for item in fast_pages:
@@ -875,12 +843,7 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
                     )
                     continue
                 if vision_pages_scheduled >= max_vision_pages:
-                    logger.warning(
-                        "PDF (%s) 第 %d 页触发视觉识别，但已达单文件上限 %d 页，跳过视觉识别",
-                        filename,
-                        page_num,
-                        max_vision_pages,
-                    )
+                    skipped_vision += 1
                 if _is_garbled_text(text):
                     text = ""
 
@@ -889,15 +852,6 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
         # 阶段二：并发执行视觉识别（渲染受全局 _PDFIUM_LOCK 保护，网络推理全并发），按原页码汇总
         if vision_tasks and vision_cfg is not None:
             workers = min(vision_concurrency, len(vision_tasks))
-            logger.info(
-                "PDF (%s) 启动并发视觉识别: vision_pages=%d/%d workers=%d model=%s",
-                filename,
-                len(vision_tasks),
-                total_pages,
-                workers,
-                vision_cfg["model"],
-            )
-
             def _run_vision_task(task: dict) -> tuple[int, str, str, int, int]:
                 vision_text, level = _transcribe_page_with_vision(
                     pdfium_doc,
@@ -923,32 +877,28 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
                     task["image_count"],
                 )
 
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdf-vision") as pool:
-                future_map = {pool.submit(_run_vision_task, t): t for t in vision_tasks}
+            with (
+                call_batch("pdf_vision", size=len(vision_tasks), model=vision_cfg["model"]) as metrics,
+                ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pdf-vision") as pool,
+            ):
+                future_map = {pool.submit(copy_context().run, _run_vision_task, t): t for t in vision_tasks}
                 for fut in as_completed(future_map):
                     pnum, ptext, psrc, tcnt, icnt = fut.result()
                     page_results[pnum] = (ptext, psrc, tcnt, icnt)
 
-        page_outputs: list[tuple[int, str]] = []
-        for page_num in range(1, total_pages + 1):
-            ptext, psrc, tcnt, icnt = page_results.get(page_num, ("", "pypdf", 0, 0))
-            logger.info(
-                "PDF (%s) 第 %d/%d 页解析完成: source=%s tables=%d images=%d chars=%d",
-                filename,
-                page_num,
-                total_pages,
-                psrc,
-                tcnt,
-                icnt,
-                len(ptext),
-            )
-            if ptext:
-                page_outputs.append((page_num, ptext))
+            if metrics["spec_conflicts"]:
+                logger.error("PDF 视觉与文字层规格不一致，已隔离: pages=%d", metrics["spec_conflicts"])
+            if metrics["failed_pages"]:
+                logger.warning("PDF 部分页面未通过视觉识别，回退文字层: pages=%d", metrics["failed_pages"])
+
+        page_outputs = [(n, values[0]) for n, values in sorted(page_results.items()) if values[0]]
     finally:
         if pdfium_doc is not None:
             with _PDFIUM_LOCK:
                 pdfium_doc.close()
 
+    if skipped_vision:
+        logger.warning("PDF 视觉识别达到上限: skipped=%d limit=%d", skipped_vision, max_vision_pages)
     if not page_outputs:
         raise ValueError(
             f"PDF 文件（{filename}）未提取到有效文字，可能是空白/扫描版 PDF 且视觉识别未命中有效内容"
@@ -957,5 +907,9 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
     assembled = _assemble_page_outputs(page_outputs)
     cleaned, quantity_issues = sanitize_quantity_relations(assembled)
     if quantity_issues:
-        logger.warning("PDF (%s) 汇总规格校验发现矛盾，已隔离争议数值子句 (issues=%d)", filename, quantity_issues)
+        logger.error("PDF 规格数据不一致，已隔离: file_id=%s issues=%d", log_ref(filename), quantity_issues)
+    logger.info(
+        "PDF 解析完成: pages=%d text_pages=%d vision_pages=%d empty_pages=%d chars=%d",
+        total_pages, total_pages - len(vision_tasks), len(vision_tasks), total_pages - len(page_outputs), len(cleaned),
+    )
     return cleaned

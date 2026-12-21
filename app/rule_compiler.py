@@ -16,6 +16,8 @@ from typing import Any, NamedTuple
 
 import config
 from app.audit_client import request_audit_json
+from app.call_log import call_batch
+from app.runtime import log_ref
 
 logger = logging.getLogger(__name__)
 
@@ -330,7 +332,10 @@ async def compile_rules_async(
 ) -> dict[str, Any]:
     """将解析后的规则文档编译为结构化规则对象（支持超长文档自动分块并发提取合并）。"""
     raw = (markdown_text or "").strip()
+    file_id = log_ref(filename)
+    logger.info("规则编译开始: file_id=%s chars=%d truncated=%s", file_id, len(raw), source_truncated)
     if len(raw) < MIN_COMPILE_CHARS:
+        logger.info("规则编译完成: file_id=%s status=skipped", file_id)
         return {
             "version": RULE_COMPILER_VERSION,
             "status": "skipped",
@@ -360,14 +365,14 @@ async def compile_rules_async(
             ):
                 logger.info(
                     "规则编译命中缓存: file=%s model=%s cache_key=%s rules=%d",
-                    filename or "-",
+                    file_id,
                     cached.get("model", ""),
                     cache_hash,
                     len(cached["rules"]),
                 )
                 return cached
         except Exception:
-            pass
+            logger.exception("规则缓存读取失败，将重新编译: file_id=%s", file_id)
 
     started = time.perf_counter()
     chunks = _split_rule_chunks(compile_text, MAX_SINGLE_CHUNK_CHARS)
@@ -392,10 +397,11 @@ async def compile_rules_async(
 
     try:
         total_timeout = timeout_sec * (1.8 if len(chunks) > 1 else 1.0)
-        chunk_results = await asyncio.wait_for(
-            asyncio.gather(*(_compile_chunk(i, ch) for i, ch in enumerate(chunks))),
-            timeout=total_timeout,
-        )
+        with call_batch("rule_compile", size=len(chunks), model=primary_model):
+            chunk_results = await asyncio.wait_for(
+                asyncio.gather(*(_compile_chunk(i, ch) for i, ch in enumerate(chunks))),
+                timeout=total_timeout,
+            )
         rules = _merge_chunk_rules([r for r, _ in chunk_results])
         model_used = chunk_results[0][1] if chunk_results else ""
         if not rules:
@@ -410,11 +416,11 @@ async def compile_rules_async(
         try:
             cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
         except Exception:
-            pass
+            logger.exception("规则缓存写入失败: file_id=%s", file_id)
         logger.info(
             "规则编译完成 (%dms): file=%s chunks=%d status=%s model=%s total=%d (veto=%d core=%d bonus=%d)",
             int((time.perf_counter() - started) * 1000),
-            filename or "-",
+            file_id,
             len(chunks),
             result["status"],
             model_used,
@@ -426,7 +432,8 @@ async def compile_rules_async(
         return result
     except asyncio.TimeoutError:
         err_msg = f"规则提取超时（>{int(timeout_sec)}s），已自动回退使用原始规则文档"
-        logger.warning("规则编译超时: file=%s chunks=%d timeout=%.1fs", filename or "-", len(chunks), timeout_sec)
+        logger.exception("规则编译超时: file_id=%s chunks=%d timeout=%.1fs", file_id, len(chunks), total_timeout)
+        logger.info("规则编译完成: file_id=%s status=failed fallback=raw", file_id)
         return {
             "version": RULE_COMPILER_VERSION,
             "status": "failed",
@@ -436,7 +443,8 @@ async def compile_rules_async(
         }
     except Exception as exc:
         err_msg = f"规则提取失败（{type(exc).__name__}），已自动回退使用原始规则文档"
-        logger.warning("规则编译失败，将回退使用原文: file=%s err=%s", filename or "-", exc)
+        logger.exception("规则编译失败: file_id=%s chunks=%d", file_id, len(chunks))
+        logger.info("规则编译完成: file_id=%s status=failed fallback=raw", file_id)
         return {
             "version": RULE_COMPILER_VERSION,
             "status": "failed",
@@ -738,7 +746,6 @@ def format_rules_for_stage(
                 matched.append(r)
 
             if not matched:
-                logger.info("规则文档 %s 在阶段 %s 无适用规则，已自动跳过", fname, stage)
                 continue
             matched.sort(key=lambda r: (_LEVEL_ORDER.get(str(r.get("level") or "core"), 1), str(r.get("id") or "")))
             blocks: list[str] = []
@@ -768,4 +775,5 @@ def format_rules_for_stage(
             if cleaned.strip():
                 payload.append({"filename": fname, "content": cleaned})
 
+    logger.debug("规则筛选汇总: stage=%s docs=%d used=%d skipped_rules=%d", ts, len(rule_docs or []), len(payload), len(skipped_rules))
     return StageRulesBundle(payload, required_ids, bonus_ids, skipped_rules)

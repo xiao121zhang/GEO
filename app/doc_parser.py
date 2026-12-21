@@ -13,7 +13,9 @@ import threading
 import time
 
 import config
+from app.call_log import count_metric, model_request
 from app.pdf_parser import extract_pdf_text
+from app.runtime import log_ref
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +60,7 @@ def _extract_docx_text(data: bytes, filename: str) -> str:
     try:
         document = docx.Document(io.BytesIO(data))
     except Exception as exc:
-        logger.warning("Word 文档打开失败 (%s): %s", filename, exc)
+        logger.warning("Word 文档打开失败: file_id=%s type=%s", log_ref(filename), type(exc).__name__)
         raise ValueError(f"Word 文件（{filename}）已损坏或不是有效的 .docx 文档") from exc
 
     blocks: list[str] = []
@@ -130,7 +132,7 @@ def _extract_xlsx_text(data: bytes, filename: str) -> str:
     try:
         wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True)
     except Exception as exc:
-        logger.warning("Excel (.xlsx) 打开失败 (%s): %s", filename, exc)
+        logger.warning("Excel (.xlsx) 打开失败: file_id=%s type=%s", log_ref(filename), type(exc).__name__)
         raise ValueError(f"Excel 文件（{filename}）已损坏或不是有效的 .xlsx 文档") from exc
 
     sheet_blocks: list[tuple[str, str]] = []
@@ -178,7 +180,7 @@ def _extract_xls_text(data: bytes, filename: str) -> str:
     try:
         wb = xlrd.open_workbook(file_contents=data, formatting_info=False)
     except Exception as exc:
-        logger.warning("Excel (.xls) 打开失败 (%s): %s", filename, exc)
+        logger.warning("Excel (.xls) 打开失败: file_id=%s type=%s", log_ref(filename), type(exc).__name__)
         raise ValueError(f"Excel 文件（{filename}）已损坏或不是有效的 .xls 文档") from exc
 
     sheet_blocks: list[tuple[str, str]] = []
@@ -262,7 +264,7 @@ def _extract_image_text(data: bytes, filename: str) -> str:
         cached = _IMAGE_PARSE_CACHE.get(file_hash)
         if cached is not None:
             _IMAGE_PARSE_CACHE.move_to_end(file_hash)
-            logger.info("图片 (%s) 命中解析缓存 (sha256=%s, chars=%d)", filename, file_hash[:12], len(cached))
+            logger.info("图片命中解析缓存: file_id=%s chars=%d", file_hash[:12], len(cached))
             return cached
 
     vision_chain = config.get_model_chain("multimodal")
@@ -285,14 +287,15 @@ def _extract_image_text(data: bytes, filename: str) -> str:
             img.save(buf, format="JPEG", quality=92)
             image_data_url = f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
     except Exception as exc:
-        logger.warning("图片打开失败 (%s): %s", filename, exc)
+        logger.warning("图片打开失败: file_id=%s type=%s", log_ref(filename), type(exc).__name__)
         raise ValueError(f"图片文件（{filename}）已损坏或格式无效，无法解析") from exc
 
     started = time.perf_counter()
     try:
-        text = _call_qwen_image_vision(provider_cfg, image_data_url, filename)
+        with model_request(provider_cfg["model"]):
+            text = _call_qwen_image_vision(provider_cfg, image_data_url, filename)
+            count_metric("output_chars", len(text))
     except Exception as exc:
-        logger.error("图片 (%s) 调用千问视觉模型失败: %s", filename, exc, exc_info=True)
         raise ValueError(f"图片（{filename}）视觉解析失败：{exc}") from exc
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -300,8 +303,8 @@ def _extract_image_text(data: bytes, filename: str) -> str:
         raise ValueError(f"图片（{filename}）未能识别出有效文字或产品信息")
 
     logger.info(
-        "图片 (%s) 视觉解析完成 (%dms, model=%s, chars=%d)",
-        filename,
+        "图片视觉解析完成: file_id=%s (%dms, model=%s, chars=%d)",
+        file_hash[:12],
         elapsed_ms,
         provider_cfg["model"],
         len(text),
@@ -324,6 +327,7 @@ def extract_document_text(
     """根据后缀提取文档/图片文本，并执行空内容校验与超长截断保护。"""
     safe_name = Path(filename or "upload.txt").name
     ext = Path(safe_name).suffix.lower()
+    logger.info("文档解析开始: file_id=%s bytes=%d allow_images=%s", log_ref(safe_name), len(data), allow_images)
 
     if not data:
         raise ValueError(f"上传的文件（{safe_name}）为空文件")
@@ -357,7 +361,7 @@ def extract_document_text(
         truncated = True
         logger.warning(
             "文档 %s 长度 %d 字符超过上限 %d，已自动截断以防 Token 溢出",
-            safe_name,
+            log_ref(safe_name),
             original_len,
             max_chars,
         )
@@ -366,6 +370,7 @@ def extract_document_text(
             + f"\n\n[注：原文档共 {original_len} 字，已自动截断至前 {max_chars} 字以防超出模型上下文上限]"
         )
 
+    logger.info("文档解析完成: ext=%s chars=%d truncated=%s", ext or ".txt", len(text), truncated)
     return {
         "filename": safe_name,
         "ext": ext or ".txt",
