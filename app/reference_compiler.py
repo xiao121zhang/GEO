@@ -1,4 +1,4 @@
-"""参考资料创作素材提纯与合规脱敏模块（Reference Compiler v7）：
+"""参考资料创作素材提纯与合规脱敏模块（Reference Compiler v8）：
 面向全品类短视频脚本创作，对用户上传的长参考资料做去噪保真提炼：
 - 条件化确定性脱敏：对非监测器械类文档先剔除明显的个人疾病指标前后变化行；
 - 面向创作的素材包：充分保留核心卖点、工艺细节、完整参数、使用体感与痛点场景，不把素材压成干瘪的审核报告；
@@ -15,6 +15,7 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,9 @@ from typing import Any
 import config
 from app.audit_client import request_audit_json
 from app.reference_integrity import (
+    conflicting_quantity_claims,
     extract_quantities,
+    extract_sku_labels,
     omit_quantity_claims,
     sanitize_quantity_relations,
     validate_quantity_relations,
@@ -30,7 +33,7 @@ from app.reference_integrity import (
 
 logger = logging.getLogger(__name__)
 
-REFERENCE_COMPILER_VERSION = 7
+REFERENCE_COMPILER_VERSION = 8
 REFERENCE_COMPILE_TIMEOUT_SEC = 40.0
 MIN_REFERENCE_COMPILE_CHARS = 350
 MAX_REFERENCE_COMPILE_CHARS = 24000
@@ -68,8 +71,6 @@ REFERENCE_COMPILE_SYSTEM_PROMPT = (
     "**严禁把具体违规案例或数值写入任何素材字段**，仅在 `restricted_claims` 中用极简短词组列出禁区类别（不超过 5 项）。\n"
     "6. **数字与单位严格有据**：严禁混淆质量/容量单位与包装数量单位；包装份数只引用原文明确标注的数量，不得自行凭空推算。"
     "核对总量与单份量×份数的换算关系，存在算术矛盾或无法核对的数值只记录在 `conflicts` 中，不得进入定位、卖点、产品事实或使用体验。\n"
-    "7. 逐款按原文保留品牌、完整型号、固定空格和参数符号。多款时每条 fact 标明所属全称、计量口径及测试条件，"
-    "source 标注主推或对比来源和原文出处。双方分别提取，不跨产品拼接，不把一方未提的功能判成缺失。\n"
     "【严格输出 JSON 格式】\n"
     "只返回一个合法 JSON 对象：\n"
     "{\n"
@@ -93,37 +94,57 @@ REFERENCE_COMPILE_SYSTEM_PROMPT = (
 )
 
 
-_PRIMARY = "【主推产品参考资料】"
-_COMPARISON = "【对比产品参考资料】"
-_NOTICE = re.compile(r"^\[(?:系统(?:资料校验|合规)提示：|注：参考资料总计 ).*?\]$", re.M)
-
-
-def split_reference(text: str) -> dict[str, str]:
-    """只识别前端完整的双段格式，兼容单段多产品请求。"""
-    main, separator, other = text.strip().partition(_COMPARISON)
-    if separator and main.startswith(_PRIMARY):
-        return {"主推": main[len(_PRIMARY):].strip(), "对比": other.strip()}
-    return {"资料": text.strip()}
-
-
-def join_reference(parts: dict[str, str], limit: int) -> str:
-    if "资料" in parts:
-        return parts["资料"][:limit]
-    main, other = parts["主推"], parts["对比"]
-    budget = max(0, limit - len(_PRIMARY) - len(_COMPARISON) - 4)
-    main_size = min(len(main), max(budget // 2, budget - len(other)))
-    return f"{_PRIMARY}\n{main[:main_size]}\n\n{_COMPARISON}\n{other[:budget - main_size]}"
-
-
-def _clean_sources(text: str, blocked: set[tuple[Decimal, str]]) -> dict[str, str]:
-    return {label: omit_quantity_claims(_NOTICE.sub('', value).strip(), blocked)
-            for label, value in split_reference(text).items()}
-
-
 def _ref_cache_dir() -> Path:
     d = config.DATA_DIR / "reference_cache"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _isolate_disputed_claims(obj: dict[str, Any], source_text: str) -> dict[str, Any]:
+    """只清理创作字段。保留原始 conflicts 供复核，不修改调用者的素材。"""
+    conflicts = obj.get("conflicts") or []
+    disputed = _disputed_quantities(conflicts, source_text)
+    if not disputed:
+        return obj
+    scopes = [extract_sku_labels(c) for c in conflicts if extract_quantities(c)]
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            if not disputed.intersection(extract_quantities(value)):
+                return value
+            # 仅在明确属于其他款型且有原文直接佐证时，才保留同值的独立事实。
+            labels = extract_sku_labels(value)
+            if (len(labels) == 1 and all(scope and scope.isdisjoint(labels) for scope in scopes)
+                    and value.strip() in source_text):
+                return value
+            # 先处理相互依赖的错误算式，不能只去掉其中一个数、把余项当作独立证据。
+            value, _ = sanitize_quantity_relations(value)
+            return omit_quantity_claims(value, disputed)
+        if isinstance(value, dict):
+            return {key: clean(text) for key, text in value.items()}
+        return value
+
+    result = obj.copy()
+    for field, value in obj.items():
+        if field == "conflicts":
+            continue
+        if not isinstance(value, list):
+            result[field] = clean(value)
+            continue
+        kept = []
+        for item in value:
+            filtered = clean(item)
+            if isinstance(filtered, dict):
+                if field == "product_facts" and not re.search(r"\w", str(filtered.get("fact") or "")):
+                    continue
+                if field == "third_party_sources" and not (
+                    filtered.get("name") and (filtered.get("safe_usage") or filtered.get("scope"))
+                ):
+                    continue
+            if filtered and (not isinstance(filtered, str) or re.search(r"\w", filtered)):
+                kept.append(filtered)
+        result[field] = kept
+    return result
 
 
 def _validate_compiled_reference(obj: dict[str, Any], *, source_text: str = "") -> list[str]:
@@ -173,14 +194,13 @@ def _validate_compiled_reference(obj: dict[str, Any], *, source_text: str = "") 
                     creative_texts.append(str(item))
     creative_text = "\n".join(creative_texts)
     issues.extend(validate_quantity_relations(creative_text))
-    disputed = _disputed_quantities(obj.get("conflicts") or [], source_text)
-    if disputed and disputed.intersection(extract_quantities(creative_text)):
+    if _isolate_disputed_claims(obj, source_text) != obj:
         issues.append("conflicts 中的争议数值混入了创作字段，请移除争议数值并保留其余独立事实")
     return issues
 
 
 def _disputed_quantities(conflicts: list[str], source_text: str) -> set[tuple[Decimal, str]]:
-    """按每条冲突识别缺少原文依据的数值。原文同时包含全部候选值时继续隔离。"""
+    """隔离无据值及同单位的互斥候选，不把旁述的独立规格一并列为争议。"""
     if not conflicts:
         return set()
 
@@ -189,20 +209,20 @@ def _disputed_quantities(conflicts: list[str], source_text: str) -> set[tuple[De
     for conflict in conflicts:
         quantities = extract_quantities(str(conflict))
         unsupported = quantities - source_quantities
-        disputed.update(unsupported or quantities)
+        disputed.update(unsupported)
+        if unsupported:
+            # 只有一个有据值时保留它。多个同单位候选都有出处时，额外的无据值不能解除争议。
+            if len(quantities - unsupported) >= 2 and len({unit for _, unit in quantities}) == 1:
+                disputed.update(quantities)
+            continue
+        counts = Counter(unit for _, unit in quantities)
+        competing = {q for q in quantities if counts[q[1]] > 1}
+        disputed.update(competing or quantities)
     return disputed
 
 
 def sanitize_reference_text(raw_text: str, *, max_chars: int = 30000) -> tuple[str, int]:
     """条件化确定性脱敏：对非监测器械类文档先剔除明显的个人疾病指标变化行，防止高危案例污染生成。"""
-    parts = split_reference(raw_text or "")
-    if "主推" in parts:
-        # 独立处理，避免把不同产品的包装规格、健康指标或换算条件混用。
-        skipped = 0
-        for label, content in parts.items():
-            parts[label], count = sanitize_reference_text(content, max_chars=max_chars)
-            skipped += count
-        return join_reference(parts, max_chars), skipped
     text, quantity_issues = sanitize_quantity_relations(raw_text or "")
     if quantity_issues:
         logger.warning("参考资料规格算术校验发现矛盾，已隔离争议数值子句 (issues=%d)", quantity_issues)
@@ -261,7 +281,7 @@ async def compile_reference_async(
     sanitized_raw, sanitized_skipped = sanitize_reference_text(raw, max_chars=MAX_REFERENCE_COMPILE_CHARS + 6000)
     if sanitized_skipped:
         logger.info("参考资料确定性脱敏完成: raw_chars=%d skipped_lines=%d", len(raw), sanitized_skipped)
-    if len(raw) < MIN_REFERENCE_COMPILE_CHARS or not config.get_model_chain("text"):
+    if len(raw) < MIN_REFERENCE_COMPILE_CHARS:
         return {
             "status": "skipped",
             "version": REFERENCE_COMPILER_VERSION,
@@ -269,23 +289,10 @@ async def compile_reference_async(
             "data": None,
             "warnings": [],
             "prompt_text": sanitized_raw,
-            "sources": _clean_sources(sanitized_raw, set()),
         }
 
     is_truncated = len(sanitized_raw) > MAX_REFERENCE_COMPILE_CHARS
-    compile_input = join_reference(split_reference(sanitized_raw), MAX_REFERENCE_COMPILE_CHARS)
-
-    def with_sources(result: dict[str, Any]) -> dict[str, Any]:
-        # 原文仅在本次请求内用于核验，不写入提纯缓存。
-        data = result["data"]
-        blocked = _disputed_quantities(data.get("conflicts") or [], compile_input)
-        sources = _clean_sources(compile_input, blocked)
-        prompt = format_compiled_reference_for_prompt(data, source_text=compile_input)
-        if "主推" in sources:
-            # 两侧都附有来源的短摘录，不依赖模型是否保留了某一方及其出处。
-            prompt += "\n【双方原文摘录】\n" + join_reference(sources, 6000)
-        return {**result, "prompt_text": prompt, "sources": sources}
-
+    compile_input = sanitized_raw[:MAX_REFERENCE_COMPILE_CHARS]
     text_chain = config.get_model_chain("text")
     primary_model = f"{text_chain[0]['provider']}:{text_chain[0]['model']}" if text_chain else "none"
     cache_key = hashlib.sha256(
@@ -300,7 +307,7 @@ async def compile_reference_async(
                 and cached.get("status") in ("ok", "partial")
                 and not _validate_compiled_reference(cached.get("data"), source_text=compile_input)
             ):
-                cached = with_sources(cached)
+                cached["prompt_text"] = format_compiled_reference_for_prompt(cached["data"], source_text=compile_input)
                 logger.info(
                     "参考资料提纯命中缓存: key=%s raw_chars=%d prompt_chars=%d",
                     cache_key,
@@ -318,12 +325,36 @@ async def compile_reference_async(
 
     async def _run_compile() -> dict[str, Any]:
         started = time.perf_counter()
-        blocked: set[tuple[Decimal, str]] = set()
+        known_conflicts: list[str] = []
+        isolated = False
 
         def validate(data: dict[str, Any]) -> list[str]:
-            if isinstance(data, dict):
-                blocked.update(_disputed_quantities(data.get("conflicts") or [], compile_input))
-            return _validate_compiled_reference(data, source_text=compile_input)
+            nonlocal isolated
+            if not isinstance(data, dict):
+                return ["返回结果必须是 JSON 对象"]
+            conflicts = data.get("conflicts") or []
+            if not isinstance(conflicts, list) or not all(isinstance(c, str) for c in conflicts):
+                return ["conflicts 必须为字符串数组"]
+            facts = data.get("product_facts")
+            if isinstance(facts, list):
+                texts = [str(f.get("fact") if isinstance(f, dict) else f) for f in facts]
+                conflicts = conflicts + [t for t in texts if _INLINE_CONFLICT_LEAK_RE.search(t) and extract_quantities(t)]
+                relation = conflicting_quantity_claims("\n".join(texts))
+                if relation:
+                    conflicts.append(relation)
+            # 修复时即使模型省略了 conflicts，也不能重新采用上一轮的争议值。
+            for conflict in conflicts:
+                if extract_quantities(conflict) and conflict not in known_conflicts:
+                    known_conflicts.append(conflict)
+            if known_conflicts:
+                data["conflicts"] = list(dict.fromkeys(conflicts + known_conflicts))
+            cleaned = _isolate_disputed_claims(data, compile_input)
+            isolated = cleaned != data
+            issues = _validate_compiled_reference(cleaned, source_text=compile_input)
+            if not issues:
+                # request_audit_json 返回通过校验的同一对象，缓存与写稿均使用清理后的内容。
+                data.update(cleaned)
+            return issues
 
         try:
             obj, model_used = await asyncio.wait_for(
@@ -342,32 +373,36 @@ async def compile_reference_async(
                 timeout=timeout_sec,
             )
             warnings: list[str] = []
+            if isolated:
+                warnings.append("已隔离局部争议数值，保留其余独立事实")
+                logger.info("参考资料已隔离局部争议数值，保留 %d 条产品事实", len(obj["product_facts"]))
             if is_truncated:
-                warnings.append(f"参考资料超过 {MAX_REFERENCE_COMPILE_CHARS} 字，已在该长度内按来源分配提纯额度")
+                warnings.append(f"参考资料超过 {MAX_REFERENCE_COMPILE_CHARS} 字，已仅对前 {MAX_REFERENCE_COMPILE_CHARS} 字提纯")
             for c in obj.get("conflicts") or []:
                 cs = str(c).strip()
                 if cs:
                     warnings.append(f"资料口径冲突：{cs}")
 
+            prompt_text = format_compiled_reference_for_prompt(obj, source_text=compile_input)
             result = {
-                "status": "partial" if is_truncated else "ok",
+                "status": "partial" if is_truncated or isolated else "ok",
                 "version": REFERENCE_COMPILER_VERSION,
                 "model": model_used,
                 "data": obj,
                 "warnings": warnings,
+                "prompt_text": prompt_text,
             }
             try:
                 cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
             except Exception:
                 pass
-            result = with_sources(result)
             logger.info(
                 "参考资料提纯完成 (%dms): model=%s category=%s raw_chars=%d -> prompt_chars=%d points=%d facts=%d sources=%d conflicts=%d",
                 int((time.perf_counter() - started) * 1000),
                 model_used,
                 obj.get("category", ""),
                 len(raw),
-                len(result["prompt_text"]),
+                len(prompt_text),
                 len(obj.get("core_selling_points") or []),
                 len(obj.get("product_facts") or []),
                 len(obj.get("third_party_sources") or []),
@@ -376,16 +411,17 @@ async def compile_reference_async(
             return result
         except Exception as exc:
             logger.warning("参考资料提纯失败或超时，降级使用确定性脱敏原文 (status=degraded): %s", exc)
-            fallback = _sanitize_raw_reference_fallback(sanitized_raw)
-            sources = _clean_sources(fallback, blocked)
+            fallback = sanitized_raw
+            if known_conflicts:
+                fallback = omit_quantity_claims(fallback, _disputed_quantities(known_conflicts, compile_input))
+                fallback = "[已隔离争议数值，禁止补写或据此推算。]\n" + fallback
             return {
                 "status": "degraded",
                 "version": REFERENCE_COMPILER_VERSION,
                 "model": "",
                 "data": None,
                 "warnings": ["参考资料自动提纯未完成，已降级使用合规脱敏原文"],
-                "prompt_text": join_reference(sources, 12000) if blocked else fallback,
-                "sources": sources,
+                "prompt_text": _sanitize_raw_reference_fallback(fallback),
             }
 
     task = asyncio.create_task(_run_compile())
@@ -400,10 +436,10 @@ async def compile_reference_async(
 def format_compiled_reference_for_prompt(obj: dict[str, Any], *, source_text: str = "") -> str:
     """将结构化创作素材包渲染为清晰饱满的纯文本供脚本生成模型使用（不整行误杀事实、不堆砌无关审校废话）。"""
     conflicts = [str(x).strip() for x in (obj.get("conflicts") or []) if str(x).strip()]
-    disputed = _disputed_quantities(conflicts, source_text)
+    obj = _isolate_disputed_claims(obj, source_text)
 
     def clean_text(value: Any) -> str:
-        return omit_quantity_claims(str(value or "").strip(), disputed)
+        return str(value or "").strip()
 
     lines: list[str] = []
     for field, label in (("product_name", "产品名称"), ("category", "产品品类"), ("positioning", "产品定位")):
@@ -467,7 +503,7 @@ def format_compiled_reference_for_prompt(obj: dict[str, Any], *, source_text: st
     if conflicts:
         lines.append("【资料待核实项】")
         lines.extend(f"- {conflict}" for conflict in conflicts if not extract_quantities(conflict))
-        if disputed:
+        if any(extract_quantities(conflict) for conflict in conflicts):
             lines.append("- 争议数值已隔离，禁止在脚本中补写这些数值或据此计算用量及食用天数。")
 
     restricted = [str(x).strip() for x in (obj.get("restricted_claims") or []) if str(x).strip()]
