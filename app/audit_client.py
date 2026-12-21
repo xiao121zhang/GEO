@@ -242,7 +242,6 @@ async def complete_model_async(
     temperature: float = 0.2,
     max_tokens: int | None = None,
     timeout_sec: float | None = None,
-    web_search_enabled: bool | None = None,
 ) -> tuple[str, str]:
     """统一模型调用（支持 DeepSeek→Qwen 自动降级、JSON 关闭思考、finish_reason 截断检测）。
 
@@ -288,7 +287,7 @@ async def complete_model_async(
         search_tools: list[dict[str, Any]] | None = None
         # JSON 结构化审核/编译任务需封闭证据源且追求低延迟，不启用联网搜索
         if task_type == "text" and not json_mode:
-            search_tools, search_extra = config.build_web_search_params(provider, enabled=web_search_enabled)
+            search_tools, search_extra = config.build_web_search_params(provider)
             if search_tools:
                 kwargs["tools"] = search_tools
             if search_extra:
