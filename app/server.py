@@ -28,7 +28,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 import uvicorn
 
 import config
-from app.auth import (
+from app.core.auth import (
     create_access_token,
     hash_password,
     validate_password,
@@ -36,12 +36,12 @@ from app.auth import (
     verify_access_token,
     verify_password,
 )
-from app.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
-from app.question_recommender import QuestionRecommendationError, recommend_questions_async
-from app.rule_compiler import compile_rules_async, summarize_compiled_rules
-from app.doc_parser import extract_document_text, parse_rules_from_document
-from app.reference_compiler import schedule_reference_prewarm
-from app.runtime import (
+from app.diagnosis.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
+from app.questions.recommender import QuestionRecommendationError, recommend_questions_async, sync_questions_async
+from app.documents.rule_compiler import compile_rules_async, summarize_compiled_rules
+from app.documents.doc_parser import extract_document_text, parse_rules_from_document
+from app.documents.reference_compiler import schedule_reference_prewarm
+from app.core.runtime import (
     get_doc_semaphore,
     get_request_id,
     log_ref,
@@ -50,8 +50,8 @@ from app.runtime import (
     setup_runtime,
     track_event,
 )
-from app.script_generator import build_script_docx_bytes, generate_scripts_async
-from app.storage import (
+from app.scripts.generator import build_script_docx_bytes, generate_scripts_async
+from app.core.storage import (
     clear_custom_rules,
     create_user,
     delete_rules_by_file,
@@ -374,6 +374,18 @@ async def api_bootstrap(request: Request):
     )
 
 
+async def _parse_question_request_body(request: Request) -> tuple[dict, str]:
+    """统一解析提问词接口 JSON 请求体与 task_id 校验。"""
+    try:
+        body = await _read_json_object(request)
+    except ValueError as exc:
+        raise QuestionRecommendationError("INVALID_REQUEST", "请求体必须是有效的 JSON 对象") from exc
+    explicit_task_id = body.get("task_id", "")
+    if not isinstance(explicit_task_id, str) or len(explicit_task_id.strip()) > 64:
+        raise QuestionRecommendationError("INVALID_REQUEST", "任务 ID 必须是 64 字以内的文本")
+    return body, _extract_task_id(request, explicit_task_id)
+
+
 @fastapi_app.post("/api/questions/recommend")
 async def api_recommend_questions(request: Request) -> JSONResponse:
     user = await _get_current_user(request)
@@ -382,14 +394,7 @@ async def api_recommend_questions(request: Request) -> JSONResponse:
     started = time.perf_counter()
     task_id = _extract_task_id(request)
     try:
-        try:
-            body = await _read_json_object(request)
-        except ValueError as exc:
-            raise QuestionRecommendationError("INVALID_REQUEST", "请求体必须是有效的 JSON 对象") from exc
-        explicit_task_id = body.get("task_id", "")
-        if not isinstance(explicit_task_id, str) or len(explicit_task_id.strip()) > 64:
-            raise QuestionRecommendationError("INVALID_REQUEST", "任务 ID 必须是 64 字以内的文本")
-        task_id = _extract_task_id(request, explicit_task_id)
+        body, task_id = await _parse_question_request_body(request)
         result = await recommend_questions_async(
             user_id=user["username"],
             task_id=task_id,
@@ -399,6 +404,7 @@ async def api_recommend_questions(request: Request) -> JSONResponse:
             product=body.get("product", ""),
             question_type=body.get("question_type", "generic"),
             count=body.get("count", 5),
+            replace=bool(body.get("replace", False)),
         )
     except QuestionRecommendationError as exc:
         status_code = _QUESTION_ERROR_STATUS.get(exc.code, 500)
@@ -431,6 +437,56 @@ async def api_recommend_questions(request: Request) -> JSONResponse:
         question_type=result["question_type"],
         count=count,
         saved_count=result["saved_count"],
+    )
+    return _json_resp({"ok": True, **result})
+
+
+@fastapi_app.put("/api/questions")
+async def api_sync_questions(request: Request) -> JSONResponse:
+    """同步当前任务的提问词清单到数据库（手动上传新增、编辑、删除统一走此接口）。"""
+    user = await _get_current_user(request)
+    if not user:
+        return _unauthorized_resp()
+    started = time.perf_counter()
+    task_id = _extract_task_id(request)
+    try:
+        body, task_id = await _parse_question_request_body(request)
+        result = await sync_questions_async(
+            user_id=user["username"],
+            task_id=task_id,
+            task_name=body.get("task_name", ""),
+            category=body.get("category", ""),
+            brand=body.get("brand", ""),
+            product=body.get("product", ""),
+            questions=body.get("questions"),
+        )
+    except QuestionRecommendationError as exc:
+        status_code = _QUESTION_ERROR_STATUS.get(exc.code, 500)
+        logger.log(
+            logging.WARNING if status_code == 400 else logging.ERROR,
+            "提问词同步失败: code=%s cause=%s",
+            exc.code,
+            type(exc.__cause__ or exc).__name__,
+        )
+        track_event(
+            "question_sync",
+            status="invalid" if status_code == 400 else "error",
+            task_id=log_ref(task_id),
+            user_id=user["id"],
+            error_code=exc.code,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+        )
+        return _json_resp({"ok": False, "error": str(exc), "code": exc.code}, status_code=status_code)
+
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    logger.info("提问词同步完成: count=%d duration_ms=%d", result["count"], elapsed_ms)
+    track_event(
+        "question_sync",
+        status="ok",
+        task_id=log_ref(task_id),
+        user_id=user["id"],
+        duration_ms=elapsed_ms,
+        count=result["count"],
     )
     return _json_resp({"ok": True, **result})
 

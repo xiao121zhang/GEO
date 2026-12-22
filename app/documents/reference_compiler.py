@@ -21,8 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import config
-from app.audit_client import request_audit_json
-from app.reference_integrity import (
+from app.core.llm_client import request_audit_json
+from app.documents.reference_integrity import (
     conflicting_quantity_claims,
     extract_quantities,
     extract_sku_labels,

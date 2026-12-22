@@ -12,14 +12,14 @@ import urllib.error
 import urllib.request
 
 import config
-from app.audit_client import AuditModelError, complete_model_async
-from app.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
-from app.doc_parser import MAX_DOC_CHARS, extract_document_text
-from app.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
-from app.reference_compiler import compile_reference_async
-from app.rule_compiler import format_rules_for_stage
-from app.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
-from app.storage import (
+from app.core.llm_client import AuditModelError, complete_model_async
+from app.core.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
+from app.documents.doc_parser import MAX_DOC_CHARS, extract_document_text
+from app.scripts.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
+from app.documents.reference_compiler import compile_reference_async
+from app.documents.rule_compiler import format_rules_for_stage
+from app.core.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
+from app.core.storage import (
     list_rule_documents,
     normalize_task_id,
     normalize_user_id,

@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import config
-from app.audit_client import request_audit_json
-from app.call_log import call_batch
-from app.runtime import log_ref
+from app.core.llm_client import request_audit_json
+from app.core.call_log import call_batch
+from app.core.runtime import log_ref
 
 logger = logging.getLogger(__name__)
 

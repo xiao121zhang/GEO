@@ -72,7 +72,7 @@
           "text": { "type": "string", "minLength": 1, "maxLength": 255, "example": "有宝宝的家庭适合用什么空调？" },
           "type": { "type": "string", "enum": ["generic", "brand"], "description": "generic 通用型，brand 品牌定向型" },
           "intent": { "type": "string", "minLength": 1, "maxLength": 64, "description": "用户意图归类大类（如购买决策、产品对比、功能了解、场景适配、痛点避坑、价格预算、操作指导、故障解决）", "example": "购买决策" },
-          "source": { "type": "string", "enum": ["AI 智能推荐"] }
+          "source": { "type": "string", "enum": ["AI 智能推荐", "手动上传"] }
         }
       },
       "CompiledRuleItem": {
@@ -278,6 +278,73 @@
         }
       }
     },
+    "/api/questions": {
+      "put": {
+        "tags": ["提问词管理"],
+        "summary": "同步当前任务的提问词清单",
+        "description": "将当前任务的提问词列表（含手动上传新增、编辑、删除后的完整清单）原子同步到 geo_questions 表的单条任务记录中，question_text、question_type、dimension 与 source 四列表严格下标一一对应；列表为空时删除该任务记录。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["questions"],
+                "properties": {
+                  "task_id": { "type": "string", "maxLength": 64 },
+                  "task_name": { "type": "string", "maxLength": 255 },
+                  "category": { "type": "string", "maxLength": 128 },
+                  "brand": { "type": "string", "maxLength": 128 },
+                  "product": { "type": "string", "maxLength": 255 },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["text"],
+                      "properties": {
+                        "text": { "type": "string", "minLength": 1, "maxLength": 255 },
+                        "type": { "type": "string", "enum": ["generic", "brand"] },
+                        "intent": { "type": "string", "maxLength": 64 },
+                        "source": { "type": "string", "enum": ["AI 智能推荐", "手动上传"] }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "同步成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["ok", "request_id", "task_id", "record_id", "count", "questions"],
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "request_id": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "record_id": { "type": "integer", "nullable": true },
+                    "count": { "type": "integer", "minimum": 0 },
+                    "questions": { "type": "array", "items": { "$ref": "#/components/schemas/RecommendedQuestion" } }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "请求参数不合法（INVALID_REQUEST）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "未登录（UNAUTHORIZED）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "500": { "description": "入库失败（QUESTION_SAVE_FAILED）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
     "/api/questions/recommend": {
       "post": {
         "tags": ["提问词管理"],
@@ -305,7 +372,8 @@
                   "brand": { "type": "string", "maxLength": 128, "example": "海尔" },
                   "product": { "type": "string", "maxLength": 255, "example": "家用空调" },
                   "question_type": { "type": "string", "enum": ["generic", "brand"], "default": "generic", "description": "提问词类型：generic 通用型 / brand 品牌定向型" },
-                  "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "生成数量：3、5 或 10" }
+                  "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "生成数量：3、5 或 10" },
+                  "replace": { "type": "boolean", "default": false, "description": "重新推荐时为 true，在同一任务记录上替换旧的 AI 智能推荐提问词（保留手动上传提问词）" }
                 }
               }
             }

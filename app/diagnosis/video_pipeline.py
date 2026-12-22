@@ -31,12 +31,12 @@ from pathlib import Path
 from typing import Any
 
 import config
-from app.audit_client import AuditModelError, complete_model_async, request_audit_json
-from app.call_log import call_batch, count_metric, record_failure
-from app.prompts import wrap_xml_block
-from app.rule_compiler import RULE_COMPILER_VERSION, _VIDEO_OUT_OF_SCOPE_RE, format_rules_for_stage
-from app.runtime import log_ref, track_event
-from app.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_video_diagnosis
+from app.core.llm_client import AuditModelError, complete_model_async, request_audit_json
+from app.core.call_log import call_batch, count_metric, record_failure
+from app.scripts.prompts import wrap_xml_block
+from app.documents.rule_compiler import RULE_COMPILER_VERSION, _VIDEO_OUT_OF_SCOPE_RE, format_rules_for_stage
+from app.core.runtime import log_ref, track_event
+from app.core.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_video_diagnosis
 
 logger = logging.getLogger(__name__)
 
@@ -542,7 +542,7 @@ async def _observe_window_async(
                 temperature=0.1,
                 timeout_sec=90.0,
             )
-            from app.audit_client import recover_audit_json
+            from app.core.llm_client import recover_audit_json
 
             parsed = recover_audit_json(raw)
             validated, reason = _parse_and_validate_observation(parsed, window, frame_labels)
@@ -1231,7 +1231,7 @@ def _normalize_video_items(
         )
 
     # 去重策略：防止同一规则既判 pass 又判 issue，同时保留同一规则在不同时间点的多条违规记录
-    from app.diagnoser import _rule_dedup_key
+    from app.diagnosis.diagnoser import _rule_dedup_key
 
     # 先判断每个 rule_key 是否存在非 pass 项
     has_non_pass: set[str] = set()
@@ -1306,7 +1306,7 @@ async def diagnose_video_file_async(
         json.dumps([video_sha, FRAME_OBSERVATION_VERSION, vl_model_name, window_sec, fps]).encode("utf-8")
     ).hexdigest()[:24]
 
-    from app.diagnoser import _clean_rule_doc_for_script
+    from app.diagnosis.diagnoser import _clean_rule_doc_for_script
 
     raw_rule_chars = sum(len(d.get("markdown_text") or "") for d in rule_docs)
     title_is_placeholder = _is_meaningless_title(clean_title, filename or "")

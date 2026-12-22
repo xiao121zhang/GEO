@@ -17,8 +17,8 @@ import time
 from typing import Any, Callable
 
 import config
-from app.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
-from app.runtime import get_llm_semaphore
+from app.core.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
+from app.core.runtime import get_llm_semaphore
 
 logger = logging.getLogger(__name__)
 

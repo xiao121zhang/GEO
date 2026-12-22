@@ -4,8 +4,8 @@ import asyncio
 import json
 import logging
 
-from app import audit_client, storage
-from app.prompts import wrap_xml_block
+from app.core import llm_client, storage
+from app.scripts.prompts import wrap_xml_block
 
 logger = logging.getLogger(__name__)
 
@@ -15,16 +15,15 @@ STANDARD_INTENTS = ("购买决策", "产品对比", "功能了解", "场景适�
 DEFAULT_QUESTION_TYPE = "generic"
 DEFAULT_COUNT = 5
 _MAX_QUESTION_LENGTH = 255
-_MAX_INTENT_LENGTH = 10
 
 _INTENT_RULES = (
     ("产品对比", ("对比", "比较", "性价比", "区别", "差异", "优缺点")),
-    ("价格预算", ("预算", "价格", "价位", "电费", "费电", "省电", "划算", "值不值", "花钱", "费用")),
-    ("故障解决", ("故障", "停机", "化霜", "维修", "售后", "保修", "坏", "异响", "漏水", "报错")),
-    ("操作指导", ("安装", "操作", "使用", "换新", "清洁", "保养", "遥控", "设置", "教程", "怎么用")),
-    ("痛点避坑", ("痛点", "避坑", "直吹", "干燥", "噪音", "静音", "焦虑", "踩坑", "缺点", "雷区")),
-    ("场景适配", ("场景", "卧室", "客厅", "家庭", "儿童", "宝宝", "母婴", "老人", "空间", "户型", "人群", "适用")),
-    ("功能了解", ("功能", "制热", "制冷", "除菌", "健康", "能效", "参数", "性能", "能力", "效果", "配置", "原理")),
+    ("价格预算", ("预算", "价格", "价位", "费用", "划算", "值不值", "花钱", "省钱", "成本")),
+    ("故障解决", ("故障", "维修", "售后", "保修", "损坏", "异常", "报错", "退换")),
+    ("操作指导", ("安装", "操作", "使用", "清洁", "保养", "设置", "教程", "怎么用", "步骤")),
+    ("痛点避坑", ("痛点", "避坑", "踩坑", "缺点", "雷区", "焦虑", "噪音", "异味", "隐患")),
+    ("场景适配", ("场景", "家庭", "人群", "适用", "适合", "空间", "日常", "母婴", "老人", "儿童")),
+    ("功能了解", ("功能", "参数", "性能", "能力", "效果", "配置", "原理", "成分", "材质", "续航", "能效")),
 )
 
 _GENERATION_INSTRUCTION = (
@@ -40,7 +39,7 @@ _OUTPUT_RULES = """
 参考产品推荐、功能需求、场景需求、痛点需求、价格预算、产品选购等需求方向，结合检索到的卖点、痛点与目标用户生成多样化、不重复的问题。
 同时为每条提问词打上一个「用户意图（intent）」归类大类标签：
 - intent 必须且只能从以下 8 个通用大类中选择其一：购买决策、产品对比、功能了解、场景适配、痛点避坑、价格预算、操作指导、故障解决；
-- 严禁自造新词、同义替换词或具体产品特性词（如禁止写“制热效果”“选购决策”“场景需求”“功能需求”“冬季电费焦虑”）。
+- 严禁自造新词、同义替换词或具体产品特性词（如禁止写“选购决策”“场景需求”“功能需求”等非标准词）。
 模仿豆包用户日常口语，简短自然，建议每条 8～28 字，不用营销广告腔。
 只输出纯 JSON 对象，不输出分析、引用或 Markdown。
 """
@@ -145,7 +144,7 @@ def _normalize_intent(value: object) -> str:
 
 
 def _parse_questions(raw: str, *, brand: str, question_type: str, count: int) -> list[dict]:
-    items = audit_client.recover_audit_json(raw).get("questions")
+    items = llm_client.recover_audit_json(raw).get("questions")
     if not isinstance(items, list) or not items:
         raise ValueError("缺少提问词列表")
 
@@ -174,7 +173,7 @@ def _parse_questions(raw: str, *, brand: str, question_type: str, count: int) ->
 async def _call_question_model(system_prompt: str, user_prompt: str, *, json_mode: bool) -> tuple[str, str]:
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
     try:
-        return await audit_client.complete_model_async(
+        return await llm_client.complete_model_async(
             messages,
             task_type="text",
             json_mode=json_mode,
@@ -218,6 +217,7 @@ async def recommend_questions_async(
     product: str = "",
     question_type: object = DEFAULT_QUESTION_TYPE,
     count: object = DEFAULT_COUNT,
+    replace: bool = False,
 ) -> dict:
     task_meta = {
         "task_name": _clean_field(task_name, "任务名称", 255),
@@ -235,7 +235,14 @@ async def recommend_questions_async(
     items, model = await _generate_questions(task_meta, question_type=effective_type, count=requested_count)
     logger.info("提问词校验完成，开始入库: count=%d", len(items))
     try:
-        questions = await asyncio.to_thread(storage.save_recommended_questions, user_id, task_id, task_meta, items)
+        questions = await asyncio.to_thread(
+            storage.save_recommended_questions,
+            user_id,
+            task_id,
+            task_meta,
+            items,
+            replace_ai=bool(replace),
+        )
     except Exception as exc:
         raise QuestionRecommendationError("QUESTION_SAVE_FAILED", "推荐提问词入库失败，请稍后重试") from exc
     saved_count = 0
@@ -248,3 +255,63 @@ async def recommend_questions_async(
         "saved_count": saved_count,
         "questions": questions,
     }
+
+
+async def sync_questions_async(
+    *,
+    user_id: str,
+    task_id: str,
+    task_name: str = "",
+    category: str = "",
+    brand: str = "",
+    product: str = "",
+    questions: object = None,
+) -> dict:
+    """校验并全量同步当前任务的提问词清单（支持手动上传新增、编辑、删除）。"""
+    task_meta = {
+        "task_name": _clean_field(task_name, "任务名称", 255),
+        "category": _clean_field(category, "品类", 128),
+        "brand": _clean_field(brand, "品牌", 128),
+        "product": _clean_field(product, "产品名称", 255),
+    }
+    if not isinstance(questions, list):
+        raise QuestionRecommendationError("INVALID_REQUEST", "questions 必须是数组")
+
+    brand_key = task_meta["brand"].casefold()
+    cleaned: list[dict] = []
+    seen: set[str] = set()
+    for entry in questions:
+        if not isinstance(entry, dict):
+            raise QuestionRecommendationError("INVALID_REQUEST", "提问词项必须是对象")
+        raw_text = entry.get("text")
+        if not isinstance(raw_text, str):
+            raise QuestionRecommendationError("INVALID_REQUEST", "提问词内容必须是文本")
+        text = raw_text.strip()
+        if not text:
+            continue
+        if len(text) > _MAX_QUESTION_LENGTH:
+            raise QuestionRecommendationError("INVALID_REQUEST", f"单条提问词不能超过 {_MAX_QUESTION_LENGTH} 字")
+        dedup_key = text.rstrip("？?").rstrip().casefold()
+        if not dedup_key or dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        raw_type = str(entry.get("type") or "").strip().lower()
+        if raw_type in ALLOWED_QUESTION_TYPES:
+            q_type = raw_type
+        else:
+            q_type = "brand" if (brand_key and brand_key in text.casefold()) else "generic"
+
+        raw_intent = entry.get("intent") if entry.get("intent") is not None else entry.get("dimension")
+        intent = _normalize_intent(raw_intent) if raw_intent else ""
+
+        raw_source = str(entry.get("source") or "").strip()
+        source = "AI 智能推荐" if raw_source in ("AI 智能推荐", "智能推荐", "系统推荐") else "手动上传"
+
+        cleaned.append({"text": text, "type": q_type, "intent": intent, "source": source})
+
+    try:
+        synced = await asyncio.to_thread(storage.sync_task_questions, user_id, task_id, task_meta, cleaned)
+    except Exception as exc:
+        raise QuestionRecommendationError("QUESTION_SAVE_FAILED", "提问词同步入库失败，请稍后重试") from exc
+    return {"task_id": task_id, **synced}

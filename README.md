@@ -1,10 +1,15 @@
 # GEO 视频分析系统
 
-面向短视频 **GEO（Generative Engine Optimization，生成式引擎优化）** 的一体化内容生产与质检系统，覆盖 **规则结构化编译、LLM 脚本生成、脚本诊断、拍摄执行清单、视频成片双轨诊断** 五大核心环节。基于 **FastAPI + Uvicorn** 异步高并发后端与原生前端构建，支持多模型优先级路由与熔断降级、JWT 账号体系与 `(user_id, task_id)` 双重数据隔离、MySQL / SQLite 双引擎持久化及 Word（`.docx`）一键导出。
+面向短视频 **GEO（Generative Engine Optimization，生成式引擎优化）** 的一体化内容生产与质检系统，覆盖 **提问词智能推荐与管理、规则结构化编译、LLM 脚本生成、脚本诊断、拍摄执行清单、视频成片双轨诊断** 六大核心环节。基于 **FastAPI + Uvicorn** 异步高并发后端与原生前端构建，支持多模型优先级路由与熔断降级、JWT 账号体系与 `(user_id, task_id)` 双重数据隔离、MySQL / SQLite 双引擎持久化及 Word（`.docx`）一键导出。
 
 ---
 
 ## 核心功能
+
+### 0. 提问词智能推荐与管理
+- **联网自主推导与两类生成**：用户输入任务信息（任务名称、品类、品牌、产品名称）并选择提问词类型（通用型 / 品牌定向型）与数量（`3 / 5 / 10` 条）后，后端 LLM 开启联网搜索自主分析卖点、痛点与目标用户，生成贴合豆包口语习惯的提问词（未填写品牌时自动按通用型处理）。
+- **8 大通用用户意图归类**：自动为每条提问词归类至 8 个跨品类通用大类（`购买决策`、`产品对比`、`功能了解`、`场景适配`、`痛点避坑`、`价格预算`、`操作指导`、`故障解决`），右侧清单支持按「来源 / 类型 / 用户意图」三维度联动筛选。
+- **同任务重新推荐与全量同步入库**：支持「重新推荐」在同一任务记录上原地替换 AI 推荐词并保留手动上传词；手动上传（批量输入 / TXT / CSV）、编辑与删除实时同步写入 `geo_questions` 单任务记录（`question_text / question_type / dimension / source` 4 列 JSON 列表严格下标一一对应）。
 
 ### 1. 多格式文档解析与规则结构化编译
 - **多格式解析**：支持 `.txt` / `.md` / `.csv` / `.json` / `.pdf` / `.docx` / `.xlsx` / `.xls`（参考资料额外支持 `.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp` 图片多模态转写）。
@@ -31,7 +36,7 @@
 
 ### 5. 模型路由、熔断与 4 级 JSON 自愈
 - 纯文本任务默认 **优先 DeepSeek，失败自动降级千问**；DeepSeek 连续 2 次超时/连接失败后自动熔断冷却 60 秒优先走千问。
-- 结构化审核统一经 `audit_client.request_audit_json` 执行 **4 级 JSON 自愈**：本地安全修复 → 模型仅修语法 → 业务校验失败时整理结构并保留已有字段 → 输出超长截断时精简重跑（绝不本地补括号造假）。
+- 结构化审核统一经 `app/core/llm_client.py` 的 `request_audit_json` 执行 **4 级 JSON 自愈**：本地安全修复 → 模型仅修语法 → 业务校验失败时整理结构并保留已有字段 → 输出超长截断时精简重跑（绝不本地补括号造假）。
 
 ---
 
@@ -52,35 +57,55 @@
 
 ```text
 GEO视频分析/
-├── app/                         # 后端核心业务包
+├── app/                              # 后端核心业务包（按基础设施与功能领域分包）
 │   ├── __init__.py
-│   ├── server.py                # FastAPI 应用、lifespan 线程池、全部 /api 路由与静态托管
-│   ├── auth.py                  # 账号校验与 HS256 JWT 签发/验证
-│   ├── audit_client.py          # 结构化 LLM 调用层（路由、熔断、重试、4 级 JSON 自愈）
-│   ├── rule_compiler.py         # 规则文档结构化编译、保真校验、阶段过滤与磁盘缓存
-│   ├── reference_compiler.py    # 长参考资料创作素材提纯、脱敏与 SHA-256 预热缓存
-│   ├── script_generator.py      # 脚本异步并发生成、单版隔离、跨版查重与 Word 导出
-│   ├── diagnoser.py             # 脚本诊断引擎、拍摄执行清单与视频诊断统一入口
-│   ├── video_pipeline.py        # 视频双轨取证（VLM ∥ ASR）、两级缓存、时间轴与终审
-│   ├── prompts.py               # 脚本生成系统/用户提示词、5 大框架与 XML 分块工具
-│   ├── doc_parser.py            # 多格式文档（txt/md/csv/json/pdf/docx/xls/xlsx/图片）解析
-│   ├── pdf_parser.py            # 分级 PDF 解析（表格转 Markdown + 视觉模型 3 级兜底）
-│   ├── storage.py               # MySQL / SQLite 双引擎持久化与 (user_id, task_id) 隔离
-│   └── runtime.py               # 日志初始化、request_id 上下文、并发信号量与埋点
-├── geo-app/                     # 前端静态页面资源
-│   ├── index.html               # 页面骨架
-│   ├── style.css                # 样式表
-│   └── app.js                   # 前端交互、JWT 登录态、X-Task-Id 与全流程联调
-├── tests/                       # 单元测试与压测脚本
-│   ├── test_mvp_pipeline.py     # 认证、文档解析、规则隔离与脚本生成端到端测试
-│   └── test_diagnosis_pipeline.py # 规则编译、质检守卫、脚本/视频诊断全链路测试
-├── data/                        # 运行期数据与缓存（geo.db / rule_cache / reference_cache / video_cache）
-├── logs/                        # 运行日志目录（app.log / error.log / events.jsonl，测试写入 logs/test）
-├── config.py                    # .env 加载、并发限流参数与模型调用链配置
-├── main.py                      # 服务启动入口
-├── requirements.txt             # Python 依赖清单
-├── .env.example                 # 环境变量配置模板（脱敏）
-└── README.md                    # 项目说明文档
+│   ├── server.py                     # FastAPI 应用入口、lifespan 线程池、全部 /api 路由与静态托管
+│   ├── core/                         # 基础支撑层
+│   │   ├── __init__.py
+│   │   ├── auth.py                   # 账号校验与 HS256 JWT 签发/验证
+│   │   ├── storage.py                # MySQL / SQLite 双引擎持久化、自动迁移与 (user_id, task_id) 隔离
+│   │   ├── runtime.py                # 分层滚动日志、脱敏格式化、request_id 上下文、并发信号量与埋点
+│   │   ├── call_log.py               # 外部模型调用批次与单次请求观测统计
+│   │   └── llm_client.py             # LLM 公共调用层（路由、熔断、重试、联网参数与 4 级 JSON 自愈）
+│   ├── documents/                    # 文档解析与知识编译模块
+│   │   ├── __init__.py
+│   │   ├── doc_parser.py             # 多格式文档（txt/md/csv/json/pdf/docx/xls/xlsx/图片）解析
+│   │   ├── pdf_parser.py             # 分级 PDF 解析（表格转 Markdown + 多模态视觉 3 级兜底）
+│   │   ├── rule_compiler.py          # GEO 规则文档结构化编译、保真校验、阶段过滤与磁盘缓存
+│   │   ├── reference_compiler.py     # 参考资料创作素材提纯、脱敏与 SHA-256 预热缓存
+│   │   └── reference_integrity.py    # 参考资料数值/规格算术矛盾与完整性校验
+│   ├── questions/                    # 提问词智能推荐与管理模块
+│   │   ├── __init__.py
+│   │   └── recommender.py            # 联网智能推荐、8 大通用意图归并、重新推荐替换与清单同步
+│   ├── scripts/                      # 短视频脚本生成模块
+│   │   ├── __init__.py
+│   │   ├── prompts.py                # 脚本生成系统/用户提示词、5 大框架与 XML 分块工具
+│   │   └── generator.py              # 脚本异步并发生成、单版隔离、跨版查重、排版规范与 Word 导出
+│   └── diagnosis/                    # 脚本与视频成片诊断模块
+│       ├── __init__.py
+│       ├── diagnoser.py              # 脚本诊断引擎、拍摄执行清单与视频诊断统一入口
+│       └── video_pipeline.py         # 视频双轨取证（VLM ∥ ASR）、两级缓存、时间轴与终审
+├── geo-app/                          # 前端静态页面资源
+│   ├── index.html                    # 页面骨架
+│   ├── style.css                     # 样式表
+│   └── app.js                        # 前端交互、JWT 登录态、X-Task-Id 与全流程联调
+├── tests/                            # 单元测试与压测脚本
+│   ├── test_question_recommender.py  # 提问词智能推荐、重新推荐、同步入库与表迁移测试
+│   ├── test_mvp_pipeline.py          # 认证、文档解析、规则隔离与脚本生成端到端测试
+│   ├── test_diagnosis_pipeline.py    # 规则编译、脚本/视频诊断全链路测试
+│   ├── test_reference_numbers.py     # 参考资料数值完整性与 PDF 规格解析回归测试
+│   ├── test_script_formatting.py     # 生成脚本段落、空白与 Word 导出格式测试
+│   └── test_logging_policy.py        # 日志脱敏规范、调用观测与隐私保护测试
+├── docs/                             # 设计与改造方案文档
+├── data/                             # 运行期数据与缓存（geo.db / rule_cache / reference_cache / video_cache）
+├── logs/                             # 运行日志目录（app.log / error.log / events.jsonl，测试写入 logs/test）
+├── config.py                         # .env 加载、并发限流参数与模型调用链配置
+├── main.py                           # 服务启动入口
+├── openapi.json                      # OpenAPI 3.0.3 完整接口规范
+├── requirements.txt                  # Python 依赖清单
+├── .env.example                      # 环境变量配置模板（脱敏）
+├── 修改记录.md                        # 版本变更与迭代记录
+└── README.md                         # 项目说明文档
 ```
 
 ---
@@ -194,13 +219,14 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 ## 数据库表结构
 
-服务启动时自动执行 `CREATE TABLE IF NOT EXISTS` 并兼容历史结构无损迁移，维护 5 张核心表：
+服务启动时自动执行 `CREATE TABLE IF NOT EXISTS` 并兼容历史结构无损迁移，维护 6 张核心表：
 
 1. **`geo_users`（系统用户表）**：存储账号、密码、角色（`admin` / `user`）与启用状态。
-2. **`geo_rule_documents`（上传文档表）**：按 `(user_id, task_id, doc_type, filename)` 唯一隔离，存储规则文档（`rule`）与参考资料（`reference`）的清洗后 Markdown 正文（`markdown_text`）及编译后的结构化规则清单（`structured_rules_json`）。
-3. **`geo_script_history`（脚本生成历史表）**：存储每次生成的脚本正文、时长、规则文件列表、手动规则、参考资料与创作要求；支持人工编辑原地覆盖。
-4. **`geo_script_diagnosis`（脚本诊断记录表）**：存储被诊断脚本原文、依据规则、诊断模型、逐项诊断明细（`items_json`）与问题数。
-5. **`geo_video_diagnosis`（视频诊断记录表）**：存储视频标题、文件名、时长、依据规则、终审模型、逐项诊断明细（`items_json`）与问题数。
+2. **`geo_questions`（提问词任务表）**：按 `(user_id, task_id)` 唯一隔离，一任务一条记录，以严格下标一一对应的 JSON 列表存储 `question_text`（提问词）、`question_type`（通用型/品牌定向型）、`dimension`（8 大通用用户意图）与 `source`（`AI 智能推荐` / `手动上传`）。
+3. **`geo_rule_documents`（上传文档表）**：按 `(user_id, task_id, doc_type, filename)` 唯一隔离，存储规则文档（`rule`）与参考资料（`reference`）的清洗后 Markdown 正文（`markdown_text`）及编译后的结构化规则清单（`structured_rules_json`）。
+4. **`geo_script_history`（脚本生成历史表）**：存储每次生成的脚本正文、时长、规则文件列表、手动规则、参考资料与创作要求；支持人工编辑原地覆盖。
+5. **`geo_script_diagnosis`（脚本诊断记录表）**：存储被诊断脚本原文、依据规则、诊断模型、逐项诊断明细（`items_json`）与问题数。
+6. **`geo_video_diagnosis`（视频诊断记录表）**：存储视频标题、文件名、时长、依据规则、终审模型、逐项诊断明细（`items_json`）与问题数。
 
 ---
 
@@ -213,6 +239,8 @@ python -m unittest discover -s tests -p "test_*.py" -v
 | `/api/auth` | `GET` | 校验当前 Bearer Token 并返回当前用户信息 |
 | `/api/auth` | `POST` | 统一认证入口（JSON 字段 `action`: `login` / `register` / `logout`） |
 | `/api/bootstrap` | `GET` | 返回服务健康状态、当前用户、`task_id` 及当前任务已上传规则文件列表 |
+| `/api/questions/recommend` | `POST` | 联网分析卖点/痛点/目标用户并生成指定类型与数量（`3/5/10`）的提问词；传 `replace=true` 时在同任务原地更新 AI 推荐词并保留手动上传词 |
+| `/api/questions` | `PUT` | 全量同步当前任务的提问词清单（支持手动上传新增、编辑、删除与删空清理） |
 | `/api/rules` | `POST` | `multipart/form-data`（字段 `rules_file`，上限 20MB）：解析、结构化编译规则并持久化 |
 | `/api/rules` | `DELETE` | 传 `?name=<文件名>` 删除单个规则文件；不传参数则清空当前任务的全部规则文件 |
 | `/api/scripts` | `GET` | 查询历史脚本列表（普通用户固定 `scope=mine`，管理员支持 `scope=all`，支持 `limit` / `task_id`） |

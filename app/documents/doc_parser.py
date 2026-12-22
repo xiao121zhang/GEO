@@ -13,9 +13,9 @@ import threading
 import time
 
 import config
-from app.call_log import count_metric, model_request
-from app.pdf_parser import extract_pdf_text
-from app.runtime import log_ref
+from app.core.call_log import count_metric, model_request
+from app.documents.pdf_parser import extract_pdf_text
+from app.core.runtime import log_ref
 
 logger = logging.getLogger(__name__)
 

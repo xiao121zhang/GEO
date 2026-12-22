@@ -167,7 +167,7 @@ def build_script_user_prompt(
     has_rule_docs = False
     compiled_payload = preformatted_rules
     if compiled_payload is None and rule_docs:
-        from app.rule_compiler import format_rules_for_stage
+        from app.documents.rule_compiler import format_rules_for_stage
 
         compiled_payload = format_rules_for_stage(rule_docs, stage="script").payload
     if compiled_payload:

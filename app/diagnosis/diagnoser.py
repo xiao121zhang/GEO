@@ -8,12 +8,12 @@ import re
 import time
 from typing import Any
 
-from app.audit_client import request_audit_json
-from app.prompts import wrap_xml_block
-from app.rule_compiler import _SCRIPT_UNCONTROLLABLE_RE, format_rules_for_stage
-from app.runtime import log_ref, track_event
-from app.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_script_diagnosis
-from app.video_pipeline import diagnose_video_file_async
+from app.core.llm_client import request_audit_json
+from app.scripts.prompts import wrap_xml_block
+from app.documents.rule_compiler import _SCRIPT_UNCONTROLLABLE_RE, format_rules_for_stage
+from app.core.runtime import log_ref, track_event
+from app.core.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_script_diagnosis
+from app.diagnosis.video_pipeline import diagnose_video_file_async
 
 logger = logging.getLogger(__name__)
 

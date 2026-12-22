@@ -20,9 +20,9 @@ import threading
 from contextvars import copy_context
 
 import config
-from app.call_log import call_batch, count_metric, model_request, record_failure
-from app.runtime import log_ref
-from app.reference_integrity import (
+from app.core.call_log import call_batch, count_metric, model_request, record_failure
+from app.core.runtime import log_ref
+from app.documents.reference_integrity import (
     prefer_native_specifications,
     sanitize_quantity_relations,
     validate_quantity_relations,

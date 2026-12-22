@@ -15,7 +15,7 @@ import sqlite3
 import threading
 
 import config
-from app.auth import hash_password
+from app.core.auth import hash_password
 
 logger = logging.getLogger(__name__)
 
@@ -330,16 +330,32 @@ def _parse_question_list_field(raw) -> list[str]:
     return [text]
 
 
+def _normalize_question_source(raw, default: str = "AI 智能推荐") -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    if text in ("AI 智能推荐", "智能推荐", "系统推荐"):
+        return "AI 智能推荐"
+    return "手动上传"
+
+
 def _align_question_lists(
     texts: list[str],
     types: list[str],
     intents: list[str],
-) -> tuple[list[str], list[str], list[str]]:
-    """保证 question_text / question_type / dimension 三个列表长度完全一致、下标一一对应。"""
+    sources: list[str] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    """保证 question_text / question_type / dimension / source 四个列表长度完全一致、下标一一对应。"""
     n = len(texts)
     aligned_types = [types[i] if i < len(types) and types[i] else "generic" for i in range(n)]
     aligned_intents = [intents[i] if i < len(intents) else "" for i in range(n)]
-    return texts, aligned_types, aligned_intents
+    src_list = sources or []
+    default_src = _normalize_question_source(src_list[0], "AI 智能推荐") if len(src_list) == 1 else "AI 智能推荐"
+    aligned_sources = [
+        _normalize_question_source(src_list[i], default_src) if i < len(src_list) else default_src
+        for i in range(n)
+    ]
+    return texts, aligned_types, aligned_intents, aligned_sources
 
 
 def _merge_legacy_question_rows(rows: list[dict]) -> list[dict]:
@@ -350,7 +366,8 @@ def _merge_legacy_question_rows(rows: list[dict]) -> list[dict]:
         texts = _parse_question_list_field(row.get("question_text"))
         types = _parse_question_list_field(row.get("question_type"))
         intents = _parse_question_list_field(row.get("dimension"))
-        texts, types, intents = _align_question_lists(texts, types, intents)
+        sources = _parse_question_list_field(row.get("source"))
+        texts, types, intents, sources = _align_question_lists(texts, types, intents, sources)
         entry = grouped.get(key)
         if entry is None:
             entry = {
@@ -362,12 +379,12 @@ def _merge_legacy_question_rows(rows: list[dict]) -> list[dict]:
                 "category": str(row.get("category") or ""),
                 "brand": str(row.get("brand") or ""),
                 "product": str(row.get("product") or ""),
-                "source": str(row.get("source") or "AI 智能推荐"),
                 "created_at": _format_dt(row.get("created_at")) or _now_str(),
                 "updated_at": _format_dt(row.get("updated_at") or row.get("created_at")) or _now_str(),
                 "texts": [],
                 "types": [],
                 "intents": [],
+                "sources": [],
                 "seen": set(),
             }
             grouped[key] = entry
@@ -379,25 +396,29 @@ def _merge_legacy_question_rows(rows: list[dict]) -> list[dict]:
             row_ts = _format_dt(row.get("updated_at") or row.get("created_at"))
             if row_ts and row_ts > entry["updated_at"]:
                 entry["updated_at"] = row_ts
-        for t, tp, intent in zip(texts, types, intents):
+        for t, tp, intent, src in zip(texts, types, intents, sources):
             if t and t not in entry["seen"]:
                 entry["seen"].add(t)
                 entry["texts"].append(t)
                 entry["types"].append(tp)
                 entry["intents"].append(intent)
+                entry["sources"].append(src)
     return list(grouped.values())
 
 
 def _migrate_geo_questions_mysql(cur) -> None:
-    """将旧版 MySQL geo_questions（一词一行）无损迁移为一任务一行 JSON 列表结构。"""
+    """将旧版 MySQL geo_questions 无损迁移为一任务一行 4 列表（question_text/type/dimension/source）结构。"""
     cur.execute("SHOW INDEX FROM geo_questions WHERE Key_name = 'uk_geo_q_user_task_text'")
     has_old_idx = bool(cur.fetchone())
     cur.execute("SHOW COLUMNS FROM geo_questions LIKE 'updated_at'")
     has_updated_at = bool(cur.fetchone())
+    cur.execute("SHOW COLUMNS FROM geo_questions LIKE 'source'")
+    source_col = cur.fetchone()
+    source_is_text = bool(source_col and "text" in str(source_col.get("Type") or "").lower())
     cur.execute("SHOW INDEX FROM geo_questions WHERE Key_name = 'uk_geo_q_user_task'")
     has_new_idx = bool(cur.fetchone())
 
-    if not has_old_idx and has_updated_at and has_new_idx:
+    if not has_old_idx and has_updated_at and has_new_idx and source_is_text:
         return
 
     if has_old_idx:
@@ -407,7 +428,8 @@ def _migrate_geo_questions_mysql(cur) -> None:
         "ALTER TABLE geo_questions "
         "MODIFY COLUMN question_text MEDIUMTEXT NOT NULL COMMENT '提问词列表JSON（与dimension一一对应）', "
         "MODIFY COLUMN question_type MEDIUMTEXT NOT NULL COMMENT '提问词类型列表JSON（与question_text一一对应）', "
-        "MODIFY COLUMN dimension MEDIUMTEXT NOT NULL COMMENT '用户意图列表JSON（与question_text一一对应）'"
+        "MODIFY COLUMN dimension MEDIUMTEXT NOT NULL COMMENT '用户意图列表JSON（与question_text一一对应）', "
+        "MODIFY COLUMN source MEDIUMTEXT NOT NULL COMMENT '来源列表JSON（与question_text一一对应：AI 智能推荐 / 手动上传）'"
     )
     if not has_updated_at:
         cur.execute(
@@ -423,7 +445,7 @@ def _migrate_geo_questions_mysql(cur) -> None:
             """
             UPDATE geo_questions
             SET task_name = %s, category = %s, brand = %s, product = %s,
-                question_text = %s, question_type = %s, dimension = %s, updated_at = %s
+                question_text = %s, question_type = %s, dimension = %s, source = %s, updated_at = %s
             WHERE id = %s
             """,
             (
@@ -434,6 +456,7 @@ def _migrate_geo_questions_mysql(cur) -> None:
                 json.dumps(entry["texts"], ensure_ascii=False),
                 json.dumps(entry["types"], ensure_ascii=False),
                 json.dumps(entry["intents"], ensure_ascii=False),
+                json.dumps(entry["sources"], ensure_ascii=False),
                 entry["updated_at"],
                 entry["keep_id"],
             ),
@@ -447,7 +470,7 @@ def _migrate_geo_questions_mysql(cur) -> None:
 
 
 def _migrate_geo_questions_sqlite(conn) -> None:
-    """将旧版 SQLite geo_questions（一词一行）无损迁移为一任务一行 JSON 列表结构。"""
+    """将旧版 SQLite geo_questions（一词一行）无损迁移为一任务一行 4 列表结构。"""
     q_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_questions)").fetchall()}
     if "updated_at" in q_cols:
         return
@@ -467,7 +490,7 @@ def _migrate_geo_questions_sqlite(conn) -> None:
             question_text TEXT NOT NULL,
             question_type TEXT NOT NULL DEFAULT '[]',
             dimension TEXT NOT NULL DEFAULT '[]',
-            source TEXT NOT NULL DEFAULT 'AI 智能推荐',
+            source TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(user_id, task_id)
@@ -494,7 +517,7 @@ def _migrate_geo_questions_sqlite(conn) -> None:
                 json.dumps(entry["texts"], ensure_ascii=False),
                 json.dumps(entry["types"], ensure_ascii=False),
                 json.dumps(entry["intents"], ensure_ascii=False),
-                entry["source"],
+                json.dumps(entry["sources"], ensure_ascii=False),
                 entry["created_at"],
                 entry["updated_at"],
             ),
@@ -612,7 +635,7 @@ def _init_db_once() -> None:
                         question_text MEDIUMTEXT NOT NULL COMMENT '提问词列表JSON（与dimension一一对应）',
                         question_type MEDIUMTEXT NOT NULL COMMENT '提问词类型列表JSON（与question_text一一对应）',
                         dimension MEDIUMTEXT NOT NULL COMMENT '用户意图列表JSON（与question_text一一对应）',
-                        source VARCHAR(32) NOT NULL DEFAULT 'AI 智能推荐' COMMENT '来源：AI 智能推荐 / 用户输入',
+                        source MEDIUMTEXT NOT NULL COMMENT '来源列表JSON（与question_text一一对应：AI 智能推荐 / 手动上传）',
                         created_at DATETIME NOT NULL COMMENT '创建时间',
                         updated_at DATETIME NOT NULL COMMENT '最近更新时间',
                         PRIMARY KEY (id),
@@ -691,7 +714,7 @@ def _init_db_once() -> None:
                     question_text TEXT NOT NULL,
                     question_type TEXT NOT NULL DEFAULT '[]',
                     dimension TEXT NOT NULL DEFAULT '[]',
-                    source TEXT NOT NULL DEFAULT 'AI 智能推荐',
+                    source TEXT NOT NULL DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(user_id, task_id)
@@ -816,7 +839,7 @@ def save_rule_document(
     tid = normalize_task_id(task_id)
     dtype = normalize_doc_type(doc_type)
     now = _now_str()
-    from app.rule_compiler import serialize_structured_rules_for_db
+    from app.documents.rule_compiler import serialize_structured_rules_for_db
 
     sr_json = serialize_structured_rules_for_db(structured_rules)
     if _use_mysql():
@@ -886,7 +909,7 @@ def list_rule_files(
     user_id: str | None = None,
 ) -> list[dict]:
     """返回指定 (user_id, task_id, doc_type) 的上传文件摘要列表（含编译状态与规则预览）。"""
-    from app.rule_compiler import parse_structured_rules_blob, summarize_compiled_rules
+    from app.documents.rule_compiler import parse_structured_rules_blob, summarize_compiled_rules
 
     init_db()
     uid = normalize_user_id(user_id)
@@ -952,8 +975,51 @@ def clear_custom_rules(
     return rowcount
 
 
-def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, items: list[dict]) -> list[dict]:
-    """按 (user_id, task_id) 合并保存为一条记录：question_text、dimension、question_type 均为一一对应的 JSON 列表。"""
+_QUESTIONS_INSERT_SQL = """
+    INSERT INTO geo_questions (
+        user_id, task_id, task_name, category, brand, product,
+        question_text, question_type, dimension, source, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+_QUESTIONS_UPDATE_SQL = """
+    UPDATE geo_questions
+    SET task_name = ?, category = ?, brand = ?, product = ?,
+        question_text = ?, question_type = ?, dimension = ?, source = ?, updated_at = ?
+    WHERE id = ?
+"""
+
+
+def _dedupe_question_items(items: list[dict], *, default_source: str) -> list[dict]:
+    """统一清洗并按提问词正文去重，避免保存/同步重复拼接逻辑。"""
+    deduped: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item.get("text") or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        deduped.append(
+            {
+                "text": text,
+                "type": "brand" if str(item.get("type") or "").strip().lower() == "brand" else "generic",
+                "intent": str(item.get("intent") or item.get("dimension") or "").strip(),
+                "source": _normalize_question_source(item.get("source"), default_source),
+            }
+        )
+    return deduped
+
+
+def save_recommended_questions(
+    user_id: str,
+    task_id: str,
+    task_meta: dict,
+    items: list[dict],
+    *,
+    replace_ai: bool = False,
+) -> list[dict]:
+    """按 (user_id, task_id) 保存为一条记录：question_text/question_type/dimension/source 四列表严格一一对应。
+    replace_ai=True 时，在同一任务记录上用本批 AI 智能推荐替换旧的 AI 智能推荐条目（保留手动上传条目）。
+    """
     if not items:
         return []
     init_db()
@@ -962,43 +1028,15 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
     metadata = tuple(task_meta.get(field) or "" for field in ("task_name", "category", "brand", "product"))
     now = _now_str()
 
-    # 批次内去重，保证传参中重复项不重复追加
-    deduped_items: list[dict] = []
-    batch_seen: set[str] = set()
-    for item in items:
-        text = str(item.get("text") or "").strip()
-        if not text or text in batch_seen:
-            continue
-        batch_seen.add(text)
-        deduped_items.append(
-            {
-                "text": text,
-                "type": str(item.get("type") or "generic"),
-                "intent": str(item.get("intent") or item.get("dimension") or "").strip(),
-            }
-        )
+    deduped_items = _dedupe_question_items(items, default_source="AI 智能推荐")
     if not deduped_items:
         return []
 
     lookup_sql = _sql(
-        "SELECT id, question_text, question_type, dimension FROM geo_questions WHERE user_id = ? AND task_id = ?"
+        "SELECT id, question_text, question_type, dimension, source FROM geo_questions WHERE user_id = ? AND task_id = ?"
     )
-    insert_sql = _sql(
-        """
-        INSERT INTO geo_questions (
-            user_id, task_id, task_name, category, brand, product,
-            question_text, question_type, dimension, source, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """
-    )
-    update_sql = _sql(
-        """
-        UPDATE geo_questions
-        SET task_name = ?, category = ?, brand = ?, product = ?,
-            question_text = ?, question_type = ?, dimension = ?, updated_at = ?
-        WHERE id = ?
-        """
-    )
+    insert_sql = _sql(_QUESTIONS_INSERT_SQL)
+    update_sql = _sql(_QUESTIONS_UPDATE_SQL)
 
     with _connect() as connection, closing(connection.cursor()) as cursor:
         cursor.execute(lookup_sql, (uid, tid))
@@ -1007,6 +1045,7 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
             texts = [item["text"] for item in deduped_items]
             types = [item["type"] for item in deduped_items]
             intents = [item["intent"] for item in deduped_items]
+            sources = [item["source"] for item in deduped_items]
             cursor.execute(
                 insert_sql,
                 (
@@ -1016,7 +1055,7 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
                     json.dumps(texts, ensure_ascii=False),
                     json.dumps(types, ensure_ascii=False),
                     json.dumps(intents, ensure_ascii=False),
-                    "AI 智能推荐",
+                    json.dumps(sources, ensure_ascii=False),
                     now,
                     now,
                 ),
@@ -1025,10 +1064,24 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
             inserted_texts = set(texts)
         else:
             record_id = int(existing["id"])
-            texts = _parse_question_list_field(existing["question_text"])
-            types = _parse_question_list_field(existing["question_type"])
-            intents = _parse_question_list_field(existing["dimension"])
-            texts, types, intents = _align_question_lists(texts, types, intents)
+            old_texts = _parse_question_list_field(existing["question_text"])
+            old_types = _parse_question_list_field(existing["question_type"])
+            old_intents = _parse_question_list_field(existing["dimension"])
+            old_sources = _parse_question_list_field(existing["source"])
+            old_texts, old_types, old_intents, old_sources = _align_question_lists(
+                old_texts, old_types, old_intents, old_sources
+            )
+            if replace_ai:
+                texts, types, intents, sources = [], [], [], []
+                for t, tp, intent, src in zip(old_texts, old_types, old_intents, old_sources):
+                    if src != "AI 智能推荐":
+                        texts.append(t)
+                        types.append(tp)
+                        intents.append(intent)
+                        sources.append(src)
+            else:
+                texts, types, intents, sources = old_texts, old_types, old_intents, old_sources
+
             existing_set = set(texts)
             inserted_texts = set()
             for item in deduped_items:
@@ -1038,6 +1091,7 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
                     texts.append(item["text"])
                     types.append(item["type"])
                     intents.append(item["intent"])
+                    sources.append(item["source"])
             cursor.execute(
                 update_sql,
                 (
@@ -1045,6 +1099,7 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
                     json.dumps(texts, ensure_ascii=False),
                     json.dumps(types, ensure_ascii=False),
                     json.dumps(intents, ensure_ascii=False),
+                    json.dumps(sources, ensure_ascii=False),
                     now,
                     record_id,
                 ),
@@ -1056,11 +1111,75 @@ def save_recommended_questions(user_id: str, task_id: str, task_meta: dict, item
             "text": item["text"],
             "type": item["type"],
             "intent": item["intent"],
-            "source": "AI 智能推荐",
+            "source": item["source"],
             "inserted": item["text"] in inserted_texts,
         }
         for item in deduped_items
     ]
+
+
+def sync_task_questions(user_id: str, task_id: str, task_meta: dict, items: list[dict]) -> dict:
+    """全量同步当前任务的提问词列表到 geo_questions（用于手动上传新增、编辑、删除）；空列表时删除该任务空记录。"""
+    init_db()
+    uid = normalize_user_id(user_id)
+    tid = normalize_task_id(task_id)
+    metadata = tuple(task_meta.get(field) or "" for field in ("task_name", "category", "brand", "product"))
+    now = _now_str()
+
+    deduped_items = _dedupe_question_items(items, default_source="手动上传")
+    lookup_sql = _sql("SELECT id FROM geo_questions WHERE user_id = ? AND task_id = ?")
+    delete_sql = _sql("DELETE FROM geo_questions WHERE id = ?")
+    insert_sql = _sql(_QUESTIONS_INSERT_SQL)
+    update_sql = _sql(_QUESTIONS_UPDATE_SQL)
+
+    with _connect() as connection, closing(connection.cursor()) as cursor:
+        cursor.execute(lookup_sql, (uid, tid))
+        existing = cursor.fetchone()
+        if not deduped_items:
+            if existing is not None:
+                cursor.execute(delete_sql, (int(existing["id"]),))
+            return {"record_id": None, "count": 0, "questions": []}
+
+        texts = [item["text"] for item in deduped_items]
+        types = [item["type"] for item in deduped_items]
+        intents = [item["intent"] for item in deduped_items]
+        sources = [item["source"] for item in deduped_items]
+        if existing is None:
+            cursor.execute(
+                insert_sql,
+                (
+                    uid,
+                    tid,
+                    *metadata,
+                    json.dumps(texts, ensure_ascii=False),
+                    json.dumps(types, ensure_ascii=False),
+                    json.dumps(intents, ensure_ascii=False),
+                    json.dumps(sources, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            record_id = int(cursor.lastrowid)
+        else:
+            record_id = int(existing["id"])
+            cursor.execute(
+                update_sql,
+                (
+                    *metadata,
+                    json.dumps(texts, ensure_ascii=False),
+                    json.dumps(types, ensure_ascii=False),
+                    json.dumps(intents, ensure_ascii=False),
+                    json.dumps(sources, ensure_ascii=False),
+                    now,
+                    record_id,
+                ),
+            )
+
+    return {
+        "record_id": record_id,
+        "count": len(deduped_items),
+        "questions": [{"id": record_id, **item} for item in deduped_items],
+    }
 
 
 def save_generated_scripts(
