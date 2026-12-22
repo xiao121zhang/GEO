@@ -364,7 +364,7 @@
       "post": {
         "tags": ["提问词管理"],
         "summary": "智能推荐提问词并入库",
-        "description": "品类与产品名称至少填一项。按任务信息推荐带用户意图的提问词，联网能力取决于模型与配置。未填写品牌时按通用型处理。count 是有效结果上限，不保证返回足额。按用户和任务去重，忽略全半角、大小写、空白和标点；已存在的词不计入 saved_count。",
+        "description": "任务名称、品类、品牌与产品名称四项均必填。按所选类型（generic 通用型 / brand 品牌定向型）与数量上限生成带标准用户意图的提问词；通用型严禁出现品牌名与具体产品名称/系列型号。同一任务严格区分 AI 智能推荐与手动上传，不可混用。count 是有效结果上限，不保证返回足额。按用户和任务去重，忽略全半角、大小写、空白和标点；已存在的词不计入 saved_count。",
         "security": [{ "bearerAuth": [] }],
         "parameters": [
           { "$ref": "#/components/parameters/HeaderTaskId" },
@@ -376,16 +376,13 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "anyOf": [
-                  { "required": ["category"], "properties": { "category": { "type": "string", "pattern": "\\S" } } },
-                  { "required": ["product"], "properties": { "product": { "type": "string", "pattern": "\\S" } } }
-                ],
+                "required": ["task_name", "category", "brand", "product"],
                 "properties": {
                   "task_id": { "type": "string", "maxLength": 64, "description": "非空值优先于 X-Task-Id", "example": "task_demo_001" },
-                  "task_name": { "type": "string", "maxLength": 255, "example": "海尔空调 GEO 推广" },
-                  "category": { "type": "string", "maxLength": 128, "example": "家用电器" },
-                  "brand": { "type": "string", "maxLength": 128, "example": "海尔" },
-                  "product": { "type": "string", "maxLength": 255, "example": "家用空调" },
+                  "task_name": { "type": "string", "minLength": 1, "maxLength": 255, "example": "海尔空调 GEO 推广" },
+                  "category": { "type": "string", "minLength": 1, "maxLength": 128, "example": "空调" },
+                  "brand": { "type": "string", "minLength": 1, "maxLength": 128, "example": "海尔" },
+                  "product": { "type": "string", "minLength": 1, "maxLength": 255, "example": "云溪系列空调" },
                   "question_type": { "allOf": [{ "$ref": "#/components/schemas/QuestionType" }], "default": "generic" },
                   "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "校验后有效提问词的数量上限" },
                   "replace": { "type": "boolean", "default": false, "description": "重新推荐时为 true，在同一任务记录上替换旧的 AI 智能推荐提问词（保留手动上传提问词）" }

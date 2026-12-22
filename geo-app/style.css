@@ -1750,8 +1750,19 @@ body.hide-sidebar .main {
 .words-page label { font-size: 13px; font-weight: 550; color: #30425c; margin: 14px 0 7px; }
 .words-page .taskInputs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .words-page .taskInputs label { margin-top: 0; }
-.words-page .double { display: grid; grid-template-columns: minmax(300px, 32%) minmax(0, 1fr); gap: 16px; align-items: start; }
-.words-page .double > .card { display: flex; flex-direction: column; margin: 0; }
+.words-page label .req { color: #d93025; font-style: normal; margin-left: 2px; }
+.words-page .qStack { display: flex; flex-direction: column; gap: 16px; }
+.words-page .qStack > .card { display: flex; flex-direction: column; margin: 0; width: 100%; }
+.words-page .qModeLock {
+  margin: 10px 0 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: #fff7e6;
+  border: 1px solid #f5d89a;
+  color: #9a5b00;
+  font-size: 13px;
+  line-height: 1.6;
+}
 .words-page .switcher { display: flex; align-items: center; border-radius: 8px; padding: 4px; background: #f2f5fa; gap: 3px; }
 .words-page .switcher button {
   flex: 1;
@@ -1773,7 +1784,7 @@ body.hide-sidebar .main {
 .words-page .qLayout .qMain { width: 100%; margin-top: 16px; }
 .words-page .qLayout .qLine { margin: 18px 0 9px; font-size: 14px; }
 .words-page .qLayout .muted { margin: 8px 0 0; line-height: 1.7; font-size: 13px; }
-.words-page .qAdd #words { width: 100%; min-height: 176px; resize: vertical; line-height: 1.8; }
+.words-page .qAdd #words { width: 100%; min-height: 136px; resize: vertical; line-height: 1.75; }
 .words-page .recommendSettings {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
@@ -1806,23 +1817,36 @@ body.hide-sidebar .main {
   font-size: 12px;
   margin: 15px 0 6px;
 }
-.words-page .qFilters, .words-page .qOps { display: flex; gap: 12px; align-items: center; }
-.words-page .qFilters { margin-bottom: 14px; flex-wrap: wrap; }
-.words-page .qFilters select { width: auto; min-width: 125px; height: 34px; padding-block: 4px; font-size: 13px; border-color: #d8e0eb; }
+.words-page .qOps { display: flex; gap: 14px; align-items: center; justify-content: flex-end; }
 .words-page .qHeader, .words-page .qRecord {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 128px 96px 82px;
-  gap: 10px;
+  grid-template-columns: minmax(0, 2.1fr) minmax(132px, 0.75fr) minmax(120px, 0.65fr) 112px;
+  gap: 16px;
   align-items: center;
   font-size: 13px;
-  padding: 10px 12px;
+  padding: 12px 18px;
   border-bottom: 1px solid #edf1f6;
   overflow-wrap: anywhere;
 }
-.words-page .qHeader { background: #f5f8fc; color: #526480; border-radius: 7px 7px 0 0; font-weight: 500; }
-.words-page .qRecord strong { font-weight: 500; font-size: 14px; line-height: 1.55; }
+.words-page .qHeader {
+  background: #f5f8fc;
+  color: #526480;
+  border: 1px solid #e7edf5;
+  border-radius: 8px 8px 0 0;
+  font-weight: 550;
+  padding-block: 10px;
+}
+.words-page .qHeader > span:last-child { text-align: right; }
+.words-page .qRecord {
+  border-left: 1px solid #edf1f6;
+  border-right: 1px solid #edf1f6;
+  transition: background-color 0.15s ease;
+}
+.words-page .qRecord:hover { background: #f8fbff; }
+.words-page .qRecord:last-of-type { border-radius: 0 0 8px 8px; }
+.words-page .qRecord strong { font-weight: 500; font-size: 14px; line-height: 1.55; color: #1a2d4c; }
 .words-page .qRecord small { display: block; color: var(--quiet); font-size: 12px; margin-top: 3px; }
-.words-page .qIntent { min-width: 0; }
+.words-page .qIntent { min-width: 0; display: flex; align-items: center; }
 .words-page .qIntentTag {
   display: inline-block;
   font-size: 12px;
@@ -1851,17 +1875,14 @@ body.hide-sidebar .main {
 .words-page .qList .empty { margin: 24px 0; }
 
 @media (max-width: 1120px) {
-  .words-page .double { grid-template-columns: minmax(265px, 34%) minmax(0, 1fr); }
   .words-page .qHeader, .words-page .qRecord { grid-template-columns: minmax(0, 1fr) 104px 88px 72px; padding-inline: 8px; gap: 6px; }
 }
 @media (max-width: 920px) {
-  .words-page .double { grid-template-columns: 1fr; }
   .words-page .taskInputs { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 540px) {
   .words-page .qHeader { display: none; }
   .words-page .qRecord { grid-template-columns: 1fr auto; gap: 8px; }
   .words-page .qRecord > div:first-child { grid-column: 1 / -1; }
-  .words-page .qFilters select { min-width: 0; flex: 1; }
   .words-page .taskInputs { grid-template-columns: 1fr; }
 }

@@ -11,8 +11,10 @@ from app.core.question_rules import (
     ALLOWED_QUESTION_TYPES,
     DEFAULT_COUNT,
     DEFAULT_QUESTION_TYPE,
+    MANUAL_QUESTION_SOURCE,
     MAX_QUESTION_LENGTH,
     STANDARD_INTENTS,
+    normalize_question_source,
     question_text_key,
 )
 
@@ -39,7 +41,10 @@ _GENERATION_GOALS = {
 }
 _REPAIR_INSTRUCTION = """仅离线整理首轮输出，修复 JSON 语法、结构和用户意图分类。
 保留符合要求的原有提问词，可删无效项；不得新增提问词、联网或虚构事实。"""
-_GENERIC_RULE = "仅保留通用型（通用品类）提问词。面向尚未选定品牌的用户，严禁出现目标品牌名。"
+_GENERIC_RULE = (
+    "仅保留通用型（通用品类）提问词。面向尚未选定品牌的消费者，严禁出现目标品牌名，"
+    "也严禁出现具体的产品名称或系列型号（只围绕品类和日常需求自然提问）。"
+)
 _BRAND_RULE = "仅保留品牌定向型提问词。面向已了解品牌的用户，每条问题必须自然包含所填品牌名。"
 
 
@@ -84,11 +89,16 @@ def _normalize_count(value: object) -> int:
 
 def _build_user_prompt(task_meta: dict, question_type: str, count: int) -> str:
     type_label = "品牌定向型" if question_type == "brand" else "通用型"
+    product_line = (
+        f"产品名称（仅供参考背景，生成通用型提问词时严禁出现此名称或具体型号）：{task_meta['product']}\n"
+        if question_type == "generic"
+        else f"产品名称：{task_meta['product']}\n"
+    )
     details = (
         f"任务名称：{task_meta['task_name']}\n"
         f"品类：{task_meta['category']}\n"
         f"品牌：{task_meta['brand']}\n"
-        f"产品名称：{task_meta['product']}\n"
+        f"{product_line}"
         f"提问词类型：{type_label}\n"
         f"数量上限：{count} 条"
     )
@@ -138,12 +148,49 @@ def _normalize_intent(value: object) -> str:
     return ""
 
 
-def _parse_questions(raw: str, *, brand: str, question_type: str, count: int) -> list[dict]:
+def _forbidden_generic_terms(category: str, brand: str, product: str) -> list[str]:
+    """构造通用型提问词中严禁出现的词集合（目标品牌 + 具体产品名/系列型号，但不误伤纯品类词）。"""
+    terms: list[str] = []
+    cat_key = question_text_key(category)
+    brand_key = question_text_key(brand)
+    prod_key = question_text_key(product)
+
+    if brand_key:
+        terms.append(brand_key)
+
+    generic_prod_aliases = {cat_key, f"家用{cat_key}", f"商用{cat_key}"} if cat_key else set()
+    if prod_key and prod_key not in generic_prod_aliases:
+        terms.append(prod_key)
+        # 提取去掉品类后缀与“系列/款/型/版”后的具体型号或系列名（例如“云溪系列空调” -> “云溪”）
+        stem = prod_key
+        if brand_key and stem.startswith(brand_key):
+            stem = stem[len(brand_key):]
+        if cat_key and stem.endswith(cat_key):
+            stem = stem[: -len(cat_key)]
+        for suffix in ("系列", "旗舰版", "尊享版", "标准版", "青春版", "升级版", "pro", "max", "plus", "款", "型", "版"):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+        if len(stem) >= 2 and stem not in generic_prod_aliases and stem not in ("家用", "商用", "智能", "新款", "全自动"):
+            terms.append(stem)
+
+    return list(dict.fromkeys(terms))
+
+
+def _parse_questions(
+    raw: str,
+    *,
+    category: str = "",
+    brand: str,
+    product: str = "",
+    question_type: str,
+    count: int,
+) -> list[dict]:
     items = llm_client.recover_audit_json(raw).get("questions")
     if not isinstance(items, list) or not items:
         raise ValueError("缺少提问词列表")
 
-    brand_key = brand.casefold()
+    brand_key = question_text_key(brand)
+    forbidden_terms = _forbidden_generic_terms(category, brand, product) if question_type == "generic" else []
     questions: dict[str, dict] = {}
     for entry in items:
         if not isinstance(entry, dict):
@@ -155,8 +202,12 @@ def _parse_questions(raw: str, *, brand: str, question_type: str, count: int) ->
         intent = _normalize_intent(entry.get("intent"))
         if not intent:
             continue
-        if brand_key and (brand_key in text.casefold()) != (question_type == "brand"):
-            continue
+        if question_type == "brand":
+            if brand_key and brand_key not in text_key:
+                continue
+        else:
+            if any(term in text_key for term in forbidden_terms):
+                continue
         questions[text_key] = {"text": text, "type": question_type, "intent": intent}
         if len(questions) >= count:
             break
@@ -180,7 +231,9 @@ async def _call_question_model(system_prompt: str, user_prompt: str, *, json_mod
 
 
 async def _generate_questions(task_meta: dict, *, question_type: str, count: int) -> tuple[list[dict], str]:
+    category = task_meta["category"]
     brand = task_meta["brand"]
+    product = task_meta["product"]
     rules = _output_rules(question_type, count)
     prompt = _build_user_prompt(task_meta, question_type, count)
     logger.info(
@@ -192,14 +245,22 @@ async def _generate_questions(task_meta: dict, *, question_type: str, count: int
     generation_prompt = f"{_GENERATION_INSTRUCTION}\n{_GENERATION_GOALS[question_type]}{rules}"
     raw, model = await _call_question_model(generation_prompt, prompt, json_mode=False)
     try:
-        return _parse_questions(raw, brand=brand, question_type=question_type, count=count), model
+        return (
+            _parse_questions(raw, category=category, brand=brand, product=product, question_type=question_type, count=count),
+            model,
+        )
     except ValueError:
         logger.warning("提问词首轮结果未通过校验，执行一次离线修复")
 
     repair_prompt = prompt + "\n" + wrap_xml_block("首轮输出", raw)
     repaired, _ = await _call_question_model(_REPAIR_INSTRUCTION + rules, repair_prompt, json_mode=True)
     try:
-        return _parse_questions(repaired, brand=brand, question_type=question_type, count=count), model
+        return (
+            _parse_questions(
+                repaired, category=category, brand=brand, product=product, question_type=question_type, count=count
+            ),
+            model,
+        )
     except ValueError as exc:
         raise QuestionRecommendationError("QUESTION_OUTPUT_INVALID", "推荐结果不符合要求，请重新生成") from exc
 
@@ -226,11 +287,10 @@ async def recommend_questions_async(
     requested_count = _normalize_count(count)
     if not isinstance(replace, bool):
         raise QuestionRecommendationError("INVALID_REQUEST", "重新推荐标记 replace 必须是布尔值")
-    if not task_meta["product"] and not task_meta["category"]:
-        raise QuestionRecommendationError("INVALID_REQUEST", "请至少填写品类或产品名称中的一项")
+    if not all(task_meta.values()):
+        raise QuestionRecommendationError("INVALID_REQUEST", "请完整填写任务名称、品类、品牌和产品名称")
 
-    effective_type = requested_type if task_meta["brand"] else DEFAULT_QUESTION_TYPE
-    items, model = await _generate_questions(task_meta, question_type=effective_type, count=requested_count)
+    items, model = await _generate_questions(task_meta, question_type=requested_type, count=requested_count)
     logger.info("提问词校验完成，开始入库: count=%d", len(items))
     try:
         questions = await asyncio.to_thread(
@@ -248,8 +308,8 @@ async def recommend_questions_async(
         saved_count += int(question.pop("inserted"))
     return {
         "model": model,
-        "has_brand": bool(task_meta["brand"]),
-        "question_type": effective_type,
+        "has_brand": True,
+        "question_type": requested_type,
         "saved_count": saved_count,
         "questions": questions,
     }
@@ -265,7 +325,7 @@ async def sync_questions_async(
     product: str = "",
     questions: object = None,
 ) -> dict:
-    """校验并全量同步当前任务的提问词清单（支持手动上传新增、编辑、删除）。"""
+    """校验并全量同步当前任务的提问词清单（支持手动上传新增、编辑、删除；严格禁止同任务混用 AI 与手动上传）。"""
     task_meta = {
         "task_name": _clean_field(task_name, "任务名称", 255),
         "category": _clean_field(category, "品类", 128),
@@ -277,6 +337,7 @@ async def sync_questions_async(
 
     brand_key = task_meta["brand"].casefold()
     cleaned: list[dict] = []
+    incoming_sources: set[str] = set()
     for entry in questions:
         if not isinstance(entry, dict):
             raise QuestionRecommendationError("INVALID_REQUEST", "提问词项必须是对象")
@@ -297,8 +358,13 @@ async def sync_questions_async(
 
         raw_intent = entry.get("intent") if entry.get("intent") is not None else entry.get("dimension")
         intent = _normalize_intent(raw_intent) if raw_intent else ""
+        source = normalize_question_source(entry.get("source"), MANUAL_QUESTION_SOURCE)
+        incoming_sources.add(source)
 
-        cleaned.append({"text": text, "type": q_type, "intent": intent, "source": entry.get("source")})
+        cleaned.append({"text": text, "type": q_type, "intent": intent, "source": source})
+
+    if len(incoming_sources) > 1:
+        raise QuestionRecommendationError("INVALID_REQUEST", "同一任务不支持混用 AI 智能推荐与手动上传，请新建任务")
 
     try:
         synced = await asyncio.to_thread(storage.sync_task_questions, user_id, task_id, task_meta, cleaned)
