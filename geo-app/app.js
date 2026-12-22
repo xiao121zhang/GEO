@@ -32,20 +32,24 @@ try {
 }
 
 let mode = 'manual';
-let recommending = false;
+const pendingQuestionWrites = new Map();
 const Q_TYPES = [
   { value: 'generic', label: '通用型' },
   { value: 'brand', label: '品牌定向型' }
 ];
 const Q_INTENTS = ['购买决策', '产品对比', '功能了解', '场景适配', '痛点避坑', '价格预算', '操作指导', '故障解决'];
-const Q_SOURCES = ['AI 智能推荐', '手动上传'];
+const Q_AI_SOURCE = 'AI 智能推荐';
+const Q_MANUAL_SOURCE = '手动上传';
+const Q_SOURCES = [Q_AI_SOURCE, Q_MANUAL_SOURCE];
+const Q_AI_SOURCE_ALIASES = new Set([Q_AI_SOURCE, '智能推荐', '系统推荐']);
 const Q_COUNTS = [3, 5, 10];
+const Q_DEFAULT_COUNT = 5;
 let qFilterType = '';
 let qFilterIntent = '';
 let qFilterSource = '';
 let qPage = 1;
-let recommendType = 'generic';
-let recommendCount = 5;
+let recommendType = Q_TYPES[0].value;
+let recommendCount = Q_DEFAULT_COUNT;
 let busy = false;
 let generating = false;
 let scriptHistoryCache = [];
@@ -251,7 +255,6 @@ function newTask() {
   currentTaskId = state.taskId;
   sessionStorage.setItem('geoTaskId', currentTaskId);
   qReset();
-  save();
   page = 1;
   render();
   window.scrollTo(0, 0);
@@ -554,22 +557,23 @@ function render() {
 }
 
 function qTypeLabel(type) {
-  return type === 'brand' ? '品牌定向型' : '通用型';
+  return (Q_TYPES.find(option => option.value === type) || Q_TYPES[0]).label;
 }
 
-function qNorm(s) {
-  return String(s || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu, '');
+function questionTextKey(text) {
+  // White_Space 加上 Python isspace() 的额外控制符及 BOM，与后端只用于比较的键保持一致。
+  return String(text || '').normalize('NFKC').toLowerCase().replace(/[\p{White_Space}\p{P}\u001c-\u001f\ufeff]/gu, '');
 }
 
 function wordType(word) {
-  if (word.type === 'generic' || word.type === 'brand') return word.type;
-  const brand = qNorm(state.brand);
-  return brand && qNorm(word.text).includes(brand) ? 'brand' : 'generic';
+  if (Q_TYPES.some(option => option.value === word.type)) return word.type;
+  const brand = questionTextKey(state.brand);
+  return brand && questionTextKey(word.text).includes(brand) ? 'brand' : 'generic';
 }
 
 function normalizeSource(raw) {
   const text = String(raw || '').trim();
-  return text === 'AI 智能推荐' || text === '智能推荐' || text === '系统推荐' ? 'AI 智能推荐' : '手动上传';
+  return Q_AI_SOURCE_ALIASES.has(text) ? Q_AI_SOURCE : Q_MANUAL_SOURCE;
 }
 
 function qReset() {
@@ -595,6 +599,7 @@ function normalizeIntent(raw) {
 }
 
 function qRows() {
+  const disabled = pendingQuestionWrites.has(currentTaskId) ? 'disabled' : '';
   const data = state.words.map((w, i) => ({
     w,
     i,
@@ -625,7 +630,7 @@ function qRows() {
         <div><strong>${esc(w.text)}</strong><small>${esc(source)}</small></div>
         <div class="qIntent">${intent ? `<span class="qIntentTag">${esc(intent)}</span>` : '<span class="muted">—</span>'}</div>
         <span class="qBadge ${type === 'brand' ? 'qBrand' : ''}">${qTypeLabel(type)}</span>
-        <div class="qOps"><button type="button" class="link" onclick="editWord(${i})">编辑</button><button type="button" class="link subtle" onclick="removeWord(${i})">删除</button></div>
+        <div class="qOps"><button type="button" class="link" onclick="editWord(${i})" ${disabled}>编辑</button><button type="button" class="link subtle" onclick="removeWord(${i})" ${disabled}>删除</button></div>
       </div>`)
     .join('');
 
@@ -652,7 +657,7 @@ function qRefresh(n) {
 }
 
 function hasCurrentAIRecommendation() {
-  return state.words.some(w => normalizeSource(w.source) === 'AI 智能推荐');
+  return state.words.some(w => normalizeSource(w.source) === Q_AI_SOURCE);
 }
 
 function qAI() {
@@ -662,30 +667,33 @@ function qAI() {
   const countOpts = Q_COUNTS.map(
     n => `<option value="${n}" ${recommendCount === n ? 'selected' : ''}>${n} 条</option>`
   ).join('');
-  const isRerecommend = hasCurrentAIRecommendation();
+  const pendingWrite = pendingQuestionWrites.get(currentTaskId);
+  const disabled = pendingWrite ? 'disabled' : '';
+  const actionLabel = hasCurrentAIRecommendation() ? '重新推荐' : '生成推荐提问词';
+  const progressLabel = pendingWrite === 'recommend' ? '智能生成中…' : '清单同步中…';
 
-  return `<div class="qLine row between"><b>推荐设置</b><span class="tag">联网推荐</span></div>
+  return `<div class="qLine row between"><b>推荐设置</b><span class="tag">${Q_AI_SOURCE}</span></div>
     <div class="recommendSettings">
-      <label>提问词类型<select id="recommendType" onchange="changeRecommendation()" ${recommending ? 'disabled' : ''}>${typeOpts}</select></label>
-      <label>生成数量<select id="recommendCount" onchange="changeRecommendation()" ${recommending ? 'disabled' : ''}>${countOpts}</select></label>
+      <label>提问词类型<select id="recommendType" onchange="changeRecommendation()" ${disabled}>${typeOpts}</select></label>
+      <label>生成数量上限<select id="recommendCount" onchange="changeRecommendation()" ${disabled}>${countOpts}</select></label>
     </div>
-    <div class="qFlow"><span>联网检索</span> → <span>模型归纳</span> → <span>去重筛选</span></div>
-    <p class="muted">基于任务信息联网分析卖点、痛点与目标用户，生成后直接展示在右侧提问词清单并自动入库；点击「重新推荐」将在原任务基础上更新。</p>
-    <button type="button" class="primary qMain" onclick="recommend()" ${recommending ? 'disabled' : ''}>${
-      recommending ? '联网生成中…' : isRerecommend ? '重新推荐' : '生成推荐提问词'
-    }</button>`;
+    <div class="qFlow"><span>任务信息</span> → <span>模型推荐</span> → <span>去重筛选</span></div>
+    <p class="muted">根据任务信息生成提问词，校验并入库后显示在清单中；实际条数可能少于所选上限。重新推荐会保留手动上传的提问词。</p>
+    <button type="button" class="primary qMain" onclick="recommend()" ${disabled}>${pendingWrite ? progressLabel : actionLabel}</button>`;
 }
 
 function changeRecommendation() {
   capture();
   if ($('recommendType')) recommendType = $('recommendType').value;
-  if ($('recommendCount')) recommendCount = Number($('recommendCount').value) || 5;
+  if ($('recommendCount')) recommendCount = Number($('recommendCount').value) || Q_DEFAULT_COUNT;
   render();
 }
 
 function wordsPage() {
   const name = esc(state.name || '新建分析任务');
   const manual = mode === 'manual';
+  const pendingWrite = pendingQuestionWrites.get(currentTaskId);
+  const disabled = pendingWrite ? 'disabled' : '';
   const hasRules = Boolean(state.rules || getActiveRuleFiles().length || getMergedRules().length);
   const ready = state.confirmed && hasRules;
   const completed = [
@@ -739,7 +747,7 @@ function wordsPage() {
         </div>
         <textarea id="words" aria-label="批量输入提问词" placeholder="每行一个问题，例如：&#10;卧室空调怎么选更省电？&#10;海尔云溪空调适合小户型吗？" oninput="state.manualDraft=this.value">${esc(state.manualDraft || '')}</textarea>
         <p class="muted">支持 TXT、CSV，读取首列并自动去重。</p>
-        <button type="button" class="primary qMain" onclick="addWords()">＋ 添加提问词</button>` : qAI()}
+        <button type="button" class="primary qMain" onclick="addWords()" ${disabled}>${pendingWrite ? '处理中…' : '＋ 添加提问词'}</button>` : qAI()}
     </section>
     <section class="card qList">
       <div class="row between cardTop">
@@ -748,8 +756,8 @@ function wordsPage() {
       </div>
       <div id="qRows">${qRows()}</div>
       <div class="actions">
-        <button type="button" class="outline" onclick="confirmWords(3)">${icon('upload')} 使用已有规则</button>
-        <button type="button" class="primary" onclick="confirmWords()">${state.confirmed ? '进入视频采集' : '确认提问词并进入采集'} ${icon('arrow')}</button>
+        <button type="button" class="outline" onclick="confirmWords(3)" ${disabled}>${icon('upload')} 使用已有规则</button>
+        <button type="button" class="primary" onclick="confirmWords()" ${disabled}>${state.confirmed ? '进入视频采集' : '确认提问词并进入采集'} ${icon('arrow')}</button>
       </div>
     </section>
   </div>`;
@@ -764,7 +772,6 @@ function capture() {
   if (category !== (state.category || '') || brand !== state.brand || product !== state.product) invalidate();
   Object.assign(state, { category, brand, product });
   if ($('words')) state.manualDraft = $('words').value;
-  save();
 }
 
 function switchMode(m) {
@@ -795,7 +802,6 @@ async function importQ(input) {
     if (lines.length && /^(提问词|问题|问题内容|question)$/i.test(lines[0])) lines.shift();
     if (!lines.length) return toast('未读取到提问词');
     state.manualDraft = $('words').value = [$('words').value.trim(), ...lines].filter(Boolean).join('\n');
-    save();
     toast(`已读取 ${lines.length} 条，请检查后添加`);
   } catch (e) {
     toast('文件读取失败，请检查格式');
@@ -804,14 +810,14 @@ async function importQ(input) {
   }
 }
 
-function pushWords(words) {
-  const seen = new Set(state.words.map(word => qNorm(word.text)));
+function collectNewQuestions(words, currentWords) {
+  const seen = new Set(currentWords.map(word => questionTextKey(word.text)));
   const added = [];
   let skipped = 0;
   for (const word of words) {
-    const rawText = (typeof word === 'string' ? word : word.text || '').trim();
-    const key = qNorm(rawText);
-    if (!rawText) continue;
+    const text = word.text.trim();
+    if (!text) continue;
+    const key = questionTextKey(text);
     if (!key || seen.has(key)) {
       skipped += 1;
       continue;
@@ -819,186 +825,206 @@ function pushWords(words) {
     seen.add(key);
     added.push({
       id: word.id ?? null,
-      text: rawText,
+      text,
       source: normalizeSource(word.source),
-      type: wordType({ text: rawText, type: word.type }),
+      type: wordType(word),
       intent: normalizeIntent(word.intent)
     });
-  }
-  if (added.length) {
-    state.words.unshift(...added);
-    qReset();
-    invalidate();
   }
   return { added, skipped };
 }
 
-async function syncTaskQuestionsToServer() {
-  const task = state;
-  const taskId = currentTaskId;
-  const payloadQuestions = task.words.map(w => ({
-    text: w.text,
-    type: wordType(w),
-    intent: normalizeIntent(w.intent),
-    source: normalizeSource(w.source)
-  }));
-  try {
-    const response = await apiFetch('/api/questions', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        task_id: taskId,
-        task_name: task.name,
-        category: task.category,
-        brand: task.brand,
-        product: task.product,
-        questions: payloadQuestions
-      })
-    });
-    if (response.status === 401) return { ok: false, unauthorized: true };
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data.ok) {
-      return { ok: false, error: data.error || '提问词同步入库失败' };
-    }
-    if (task === state && taskId === currentTaskId && data.record_id) {
-      state.words.forEach(w => {
-        w.id = data.record_id;
-      });
-    }
-    return { ok: true, count: data.count };
-  } catch (e) {
-    return { ok: false, error: '提问词同步入库失败，请检查网络后重试' };
-  }
+function isCurrentQuestionTask(task, taskId) {
+  return task === state && taskId === currentTaskId;
 }
 
-async function addWords() {
-  capture();
-  const { added, skipped } = pushWords(state.manualDraft.split('\n').map(text => ({ text, source: '手动上传' })));
-  if (!added.length) {
-    toast('没有可添加的新提问词，请检查空行或重复项');
-    return;
-  }
-  state.manualDraft = '';
-  save();
-  render();
-  const synced = await syncTaskQuestionsToServer();
-  if (synced.unauthorized) return;
-  if (!synced.ok) {
-    toast(synced.error);
-    return;
-  }
-  toast(`已新增并入库 ${added.length} 条${skipped ? `，跳过 ${skipped} 条重复或无效内容` : ''}`);
+function questionTaskPayload(task, taskId) {
+  return { task_id: taskId, task_name: task.name, category: task.category, brand: task.brand, product: task.product };
 }
 
-async function recommend() {
-  if (recommending) return;
-  capture();
-  if (!state.product && !state.category) return toast('请至少填写品类或产品名称中的一项');
-  const isRerecommend = hasCurrentAIRecommendation();
+async function runQuestionWrite(kind, write) {
   const task = state;
   const taskId = currentTaskId;
-  const reqType = recommendType;
-  const reqCount = recommendCount;
-  recommending = true;
-  render();
+  // PUT 写入整份清单：同一任务有写入在途时，不用旧清单发起另一次写入。
+  if (pendingQuestionWrites.has(taskId)) return false;
+  pendingQuestionWrites.set(taskId, kind);
   try {
-    const response = await apiFetch('/api/questions/recommend', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        task_id: taskId,
-        task_name: task.name,
-        category: task.category,
-        brand: task.brand,
-        product: task.product,
-        question_type: reqType,
-        count: reqCount,
-        replace: isRerecommend
-      })
-    });
-    if (response.status === 401) return;
-    const data = await response.json();
-    if (task !== state || taskId !== currentTaskId) return;
-    if (!response.ok || !data.ok || !Array.isArray(data.questions)) {
-      return toast(data.error || '提问词推荐失败，请稍后重试');
-    }
-    if (isRerecommend) {
-      // 重新推荐：保留当前任务手动上传的提问词，用新一批 AI 推荐词替换旧的 AI 推荐词
-      state.words = state.words.filter(w => normalizeSource(w.source) !== 'AI 智能推荐');
-    }
-    const { added } = pushWords(data.questions);
-    save();
-    const typeText = qTypeLabel(data.question_type);
-    const fallbackNote = reqType === 'brand' && !data.has_brand ? '（未填品牌，已按通用型生成）' : '';
-    const actionLabel = isRerecommend ? '已重新推荐并更新' : '已生成并入库';
-    toast(`${actionLabel} ${added.length} 条${typeText}提问词${fallbackNote}`);
-  } catch (error) {
-    if (task === state && taskId === currentTaskId) toast('提问词推荐失败，请检查网络后重试');
+    if (page === 1) render();
+    return await write(task, taskId);
   } finally {
-    recommending = false;
-    if (page === 1) {
+    pendingQuestionWrites.delete(taskId);
+    if (page === 1 && isCurrentQuestionTask(task, taskId)) {
       capture();
       render();
     }
   }
 }
 
-function editWord(i) {
+async function syncTaskQuestionsToServer(words, onSaved) {
+  const questions = words.map(word => ({
+    text: word.text,
+    type: wordType(word),
+    intent: normalizeIntent(word.intent),
+    source: normalizeSource(word.source)
+  }));
+  return runQuestionWrite('sync', async (task, taskId) => {
+    try {
+      const response = await apiFetch('/api/questions', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...questionTaskPayload(task, taskId), questions })
+      });
+      if (response.status === 401) return false;
+      const data = await response.json();
+      if (!isCurrentQuestionTask(task, taskId)) return false;
+      if (!response.ok || !data.ok || !Array.isArray(data.questions)) {
+        toast(data.error || '提问词同步入库失败');
+        return false;
+      }
+      task.words = data.questions;
+      invalidate();
+      onSaved?.(data);
+      return true;
+    } catch {
+      if (isCurrentQuestionTask(task, taskId)) toast('提问词同步入库失败，请检查网络后重试');
+      return false;
+    }
+  });
+}
+
+async function addWords() {
+  if (pendingQuestionWrites.has(currentTaskId)) return false;
   capture();
-  const word = state.words[i];
+  const draft = state.manualDraft;
+  const manualWords = draft.split('\n').map(text => ({ text, source: Q_MANUAL_SOURCE }));
+  const { added, skipped } = collectNewQuestions(manualWords, state.words);
+  if (!added.length) {
+    toast('没有可添加的新提问词，请检查空行或重复项');
+    return true;
+  }
+  const addedKeys = new Set(added.map(word => questionTextKey(word.text)));
+  return syncTaskQuestionsToServer([...added, ...state.words], data => {
+    const input = $('words');
+    // 不清除等待同步时新输入的草稿。
+    if (state.manualDraft === draft && (!input || input.value === draft)) {
+      state.manualDraft = '';
+      if (input) input.value = '';
+    }
+    qReset();
+    const savedCount = data.questions.filter(word => addedKeys.has(questionTextKey(word.text))).length;
+    toast(`已新增并入库 ${savedCount} 条${skipped ? `，跳过 ${skipped} 条重复或无效内容` : ''}`);
+  });
+}
+
+async function recommend() {
+  if (pendingQuestionWrites.has(currentTaskId)) return;
+  capture();
+  if (!state.product && !state.category) return toast('请至少填写品类或产品名称中的一项');
+  const replace = hasCurrentAIRecommendation();
+  const requestedType = recommendType;
+  const requestedCount = recommendCount;
+  return runQuestionWrite('recommend', async (task, taskId) => {
+    try {
+      const response = await apiFetch('/api/questions/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...questionTaskPayload(task, taskId),
+          question_type: requestedType,
+          count: requestedCount,
+          replace
+        })
+      });
+      if (response.status === 401) return;
+      const data = await response.json();
+      if (!isCurrentQuestionTask(task, taskId)) return;
+      if (!response.ok || !data.ok || !Array.isArray(data.questions)) {
+        return toast(data.error || '提问词推荐失败，请稍后重试');
+      }
+      const retainedWords = replace ? task.words.filter(word => normalizeSource(word.source) !== Q_AI_SOURCE) : task.words;
+      const { added } = collectNewQuestions(data.questions, retainedWords);
+      if (replace || added.length) {
+        task.words = [...added, ...retainedWords];
+        qReset();
+        invalidate();
+      }
+      const fallbackNote = requestedType === 'brand' && !data.has_brand ? '（未填品牌，已按通用型生成）' : '';
+      const actionLabel = replace ? '已重新推荐，本次入库' : '已完成推荐，本次入库';
+      toast(`${actionLabel} ${data.saved_count} 条${qTypeLabel(data.question_type)}提问词${fallbackNote}`);
+    } catch {
+      if (isCurrentQuestionTask(task, taskId)) toast('提问词推荐失败，请检查网络后重试');
+    }
+  });
+}
+
+function editWord(index) {
+  if (pendingQuestionWrites.has(currentTaskId) || !state.words[index]) return;
+  capture();
+  const word = state.words[index];
   const intent = normalizeIntent(word.intent);
-  const intentOpts = Q_INTENTS.map(v => `<option value="${v}" ${intent === v ? 'selected' : ''}>${v}</option>`).join('');
+  const intentOpts = Q_INTENTS.map(value => `<option value="${value}" ${intent === value ? 'selected' : ''}>${value}</option>`).join('');
   modal(
     '编辑提问词',
     field('editQ', '提问词', word.text) +
       `<label for="editIntent">用户意图（选填）</label><select id="editIntent"><option value="">不指定</option>${intentOpts}</select>` +
-      `<div class="actions"><button type="button" class="primary" onclick="commitWord(${i})">保存修改</button></div>`
+      `<div class="actions"><button type="button" class="primary" onclick="commitWord(${index})">保存修改</button></div>`
   );
   $('editQ').focus();
 }
 
-async function commitWord(i) {
-  const text = $('editQ').value.trim();
-  const intent = normalizeIntent($('editIntent')?.value);
-  const key = qNorm(text);
-  if (!key || state.words.some((w, j) => j !== i && qNorm(w.text) === key)) {
+async function commitWord(index) {
+  if (pendingQuestionWrites.has(currentTaskId) || !state.words[index]) return;
+  capture();
+  const editor = $('editQ');
+  if (!editor) return;
+  const text = editor.value.trim();
+  const intentInput = $('editIntent');
+  const intent = normalizeIntent(intentInput?.value);
+  const key = questionTextKey(text);
+  if (!key || state.words.some((word, wordIndex) => wordIndex !== index && questionTextKey(word.text) === key)) {
     return toast('提问词为空或已重复');
   }
-  const prev = state.words[i];
-  const changed = prev.text !== text || normalizeIntent(prev.intent) !== intent;
-  if (changed) {
-    state.words[i] = { ...prev, text, intent, type: wordType({ text }), source: normalizeSource(prev.source) };
-    invalidate();
-    save();
+  const previous = state.words[index];
+  if (previous.text === text && normalizeIntent(previous.intent) === intent) {
+    closeModal();
+    render();
+    return;
   }
-  closeModal();
-  render();
-  if (changed) {
-    const synced = await syncTaskQuestionsToServer();
-    if (!synced.ok && !synced.unauthorized) toast(synced.error);
+  const words = state.words.slice();
+  words[index] = { ...previous, text, intent, type: wordType({ text }) };
+  editor.readOnly = true;
+  if (intentInput) intentInput.disabled = true;
+  try {
+    return await syncTaskQuestionsToServer(words, () => {
+      if ($('editQ') === editor) closeModal();
+    });
+  } finally {
+    editor.readOnly = false;
+    if (intentInput) intentInput.disabled = false;
   }
 }
 
-async function removeWord(i) {
+async function removeWord(index) {
+  if (pendingQuestionWrites.has(currentTaskId) || !state.words[index]) return;
   if (!confirm('确认删除这条提问词？')) return;
   capture();
-  state.words.splice(i, 1);
-  invalidate();
-  save();
-  render();
-  const synced = await syncTaskQuestionsToServer();
-  if (!synced.ok && !synced.unauthorized) toast(synced.error);
+  return syncTaskQuestionsToServer(state.words.filter((_, wordIndex) => wordIndex !== index));
 }
 
 async function confirmWords(dest = 2) {
+  if (pendingQuestionWrites.has(currentTaskId)) return;
   capture();
-  if (mode === 'manual' && state.manualDraft.trim()) await addWords();
-  if ((!state.product && !state.category) || !state.words.length) {
+  const task = state;
+  const draft = task.manualDraft;
+  if (mode === 'manual' && draft.trim()) {
+    if (!(await addWords())) return;
+    if (task !== state || (task.manualDraft.trim() && task.manualDraft !== draft)) return;
+  }
+  if ((!task.product && !task.category) || !task.words.length) {
     toast('请填写品类或产品名称，并添加提问词');
     return;
   }
-  state.confirmed = true;
-  save();
+  task.confirmed = true;
   if (!ENABLED_PAGES.has(dest)) render();
   go(dest);
 }

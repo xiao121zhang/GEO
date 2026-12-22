@@ -64,10 +64,10 @@ from app.core.storage import (
     list_script_diagnosis,
     list_script_history,
     list_video_diagnosis,
-    normalize_task_id,
     save_rule_document,
     update_script_history,
 )
+from app.core.task_scope import MAX_TASK_ID_LENGTH, normalize_task_id
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_VIDEO_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
@@ -227,8 +227,12 @@ async def request_context_middleware(request: Request, call_next):
 
 
 def _extract_task_id(request: Request, explicit: str = "") -> str:
-    raw = explicit or request.headers.get("X-Task-Id") or request.query_params.get("task_id") or ""
-    return normalize_task_id(raw)
+    task_id = (
+        explicit.strip()
+        or request.headers.get("X-Task-Id", "").strip()
+        or request.query_params.get("task_id", "").strip()
+    )
+    return normalize_task_id(task_id)
 
 
 def _public_user(user: dict) -> dict:
@@ -381,8 +385,8 @@ async def _parse_question_request_body(request: Request) -> tuple[dict, str]:
     except ValueError as exc:
         raise QuestionRecommendationError("INVALID_REQUEST", "请求体必须是有效的 JSON 对象") from exc
     explicit_task_id = body.get("task_id", "")
-    if not isinstance(explicit_task_id, str) or len(explicit_task_id.strip()) > 64:
-        raise QuestionRecommendationError("INVALID_REQUEST", "任务 ID 必须是 64 字以内的文本")
+    if not isinstance(explicit_task_id, str) or len(explicit_task_id.strip()) > MAX_TASK_ID_LENGTH:
+        raise QuestionRecommendationError("INVALID_REQUEST", f"任务 ID 必须是 {MAX_TASK_ID_LENGTH} 字以内的文本")
     return body, _extract_task_id(request, explicit_task_id)
 
 
@@ -402,9 +406,9 @@ async def api_recommend_questions(request: Request) -> JSONResponse:
             category=body.get("category", ""),
             brand=body.get("brand", ""),
             product=body.get("product", ""),
-            question_type=body.get("question_type", "generic"),
-            count=body.get("count", 5),
-            replace=bool(body.get("replace", False)),
+            question_type=body.get("question_type"),
+            count=body.get("count"),
+            replace=body.get("replace", False),
         )
     except QuestionRecommendationError as exc:
         status_code = _QUESTION_ERROR_STATUS.get(exc.code, 500)

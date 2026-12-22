@@ -7,9 +7,9 @@
 ## 核心功能
 
 ### 0. 提问词智能推荐与管理
-- **联网自主推导与两类生成**：用户输入任务信息（任务名称、品类、品牌、产品名称）并选择提问词类型（通用型 / 品牌定向型）与数量（`3 / 5 / 10` 条）后，后端 LLM 开启联网搜索自主分析卖点、痛点与目标用户，生成贴合豆包口语习惯的提问词（未填写品牌时自动按通用型处理）。
+- **AI 推荐与两类生成**：用户输入任务信息（任务名称、品类、品牌、产品名称）并选择提问词类型及数量上限（`3 / 5 / 10` 条），由 LLM 生成提问词。是否联网取决于配置和模型能力；未填品牌时按通用型处理，筛选后的有效条数可能少于上限。
 - **8 大通用用户意图归类**：自动为每条提问词归类至 8 个跨品类通用大类（`购买决策`、`产品对比`、`功能了解`、`场景适配`、`痛点避坑`、`价格预算`、`操作指导`、`故障解决`），右侧清单支持按「来源 / 类型 / 用户意图」三维度联动筛选。
-- **同任务重新推荐与全量同步入库**：支持「重新推荐」在同一任务记录上原地替换 AI 推荐词并保留手动上传词；手动上传（批量输入 / TXT / CSV）、编辑与删除实时同步写入 `geo_questions` 单任务记录（`question_text / question_type / dimension / source` 4 列 JSON 列表严格下标一一对应）。
+- **同任务重新推荐与全量同步入库**：支持「重新推荐」在同一任务记录上原地替换 AI 推荐词并保留手动上传词；同一页面的同一任务在写入期间不接受重复提交，手动上传（批量输入 / TXT / CSV）、编辑与删除在同步成功后更新清单，并写入 `geo_questions` 单任务记录（`question_text / question_type / dimension / source` 4 列 JSON 列表严格下标一一对应）。
 
 ### 1. 多格式文档解析与规则结构化编译
 - **多格式解析**：支持 `.txt` / `.md` / `.csv` / `.json` / `.pdf` / `.docx` / `.xlsx` / `.xls`（参考资料额外支持 `.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp` 图片多模态转写）。
@@ -76,7 +76,7 @@ GEO视频分析/
 │   │   └── reference_integrity.py    # 参考资料数值/规格算术矛盾与完整性校验
 │   ├── questions/                    # 提问词智能推荐与管理模块
 │   │   ├── __init__.py
-│   │   └── recommender.py            # 联网智能推荐、8 大通用意图归并、重新推荐替换与清单同步
+│   │   └── recommender.py            # 智能推荐、意图归类、重新推荐替换与清单同步
 │   ├── scripts/                      # 短视频脚本生成模块
 │   │   ├── __init__.py
 │   │   ├── prompts.py                # 脚本生成系统/用户提示词、5 大框架与 XML 分块工具
@@ -153,6 +153,8 @@ python main.py
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py" -v
+node --check geo-app/app.js
+node --test tests/test_question_frontend.cjs
 ```
 
 ---
@@ -239,7 +241,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 | `/api/auth` | `GET` | 校验当前 Bearer Token 并返回当前用户信息 |
 | `/api/auth` | `POST` | 统一认证入口（JSON 字段 `action`: `login` / `register` / `logout`） |
 | `/api/bootstrap` | `GET` | 返回服务健康状态、当前用户、`task_id` 及当前任务已上传规则文件列表 |
-| `/api/questions/recommend` | `POST` | 联网分析卖点/痛点/目标用户并生成指定类型与数量（`3/5/10`）的提问词；传 `replace=true` 时在同任务原地更新 AI 推荐词并保留手动上传词 |
+| `/api/questions/recommend` | `POST` | 按类型和数量上限（`3/5/10`）推荐提问词；`saved_count` 是新入库数；传布尔值 `replace: true` 在同任务更新 AI 推荐词并保留手动上传词 |
 | `/api/questions` | `PUT` | 全量同步当前任务的提问词清单（支持手动上传新增、编辑、删除与删空清理） |
 | `/api/rules` | `POST` | `multipart/form-data`（字段 `rules_file`，上限 20MB）：解析、结构化编译规则并持久化 |
 | `/api/rules` | `DELETE` | 传 `?name=<文件名>` 删除单个规则文件；不传参数则清空当前任务的全部规则文件 |

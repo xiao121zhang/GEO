@@ -16,10 +16,16 @@ import threading
 
 import config
 from app.core.auth import hash_password
+from app.core.question_rules import (
+    AI_QUESTION_SOURCE,
+    MANUAL_QUESTION_SOURCE,
+    normalize_question_source,
+    question_text_key,
+)
+from app.core.task_scope import DEFAULT_TASK_ID, normalize_task_id
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_TASK_ID = "default"
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_TARGETS: set[tuple] = set()
 
@@ -33,11 +39,6 @@ def _current_db_target() -> tuple:
 def normalize_user_id(user_id: str | int | None) -> str:
     cleaned = str(user_id or "").strip()[:64]
     return cleaned or config.ADMIN_USERNAME
-
-
-def normalize_task_id(task_id: str | None) -> str:
-    cleaned = (task_id or "").strip()[:64]
-    return cleaned or DEFAULT_TASK_ID
 
 
 def _use_mysql() -> bool:
@@ -323,20 +324,9 @@ def _parse_question_list_field(raw) -> list[str]:
         return []
     try:
         parsed = json.loads(text)
-        if isinstance(parsed, list):
-            return [str(x) for x in parsed]
     except (TypeError, json.JSONDecodeError):
-        pass
-    return [text]
-
-
-def _normalize_question_source(raw, default: str = "AI 智能推荐") -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return default
-    if text in ("AI 智能推荐", "智能推荐", "系统推荐"):
-        return "AI 智能推荐"
-    return "手动上传"
+        return [text]
+    return [str(item) for item in parsed] if isinstance(parsed, list) else [text]
 
 
 def _align_question_lists(
@@ -350,9 +340,9 @@ def _align_question_lists(
     aligned_types = [types[i] if i < len(types) and types[i] else "generic" for i in range(n)]
     aligned_intents = [intents[i] if i < len(intents) else "" for i in range(n)]
     src_list = sources or []
-    default_src = _normalize_question_source(src_list[0], "AI 智能推荐") if len(src_list) == 1 else "AI 智能推荐"
+    default_src = normalize_question_source(src_list[0], AI_QUESTION_SOURCE) if len(src_list) == 1 else AI_QUESTION_SOURCE
     aligned_sources = [
-        _normalize_question_source(src_list[i], default_src) if i < len(src_list) else default_src
+        normalize_question_source(src_list[i], default_src) if i < len(src_list) else default_src
         for i in range(n)
     ]
     return texts, aligned_types, aligned_intents, aligned_sources
@@ -995,15 +985,16 @@ def _dedupe_question_items(items: list[dict], *, default_source: str) -> list[di
     seen: set[str] = set()
     for item in items:
         text = str(item.get("text") or "").strip()
-        if not text or text in seen:
+        text_key = question_text_key(text)
+        if not text_key or text_key in seen:
             continue
-        seen.add(text)
+        seen.add(text_key)
         deduped.append(
             {
                 "text": text,
                 "type": "brand" if str(item.get("type") or "").strip().lower() == "brand" else "generic",
                 "intent": str(item.get("intent") or item.get("dimension") or "").strip(),
-                "source": _normalize_question_source(item.get("source"), default_source),
+                "source": normalize_question_source(item.get("source"), default_source),
             }
         )
     return deduped
@@ -1028,7 +1019,7 @@ def save_recommended_questions(
     metadata = tuple(task_meta.get(field) or "" for field in ("task_name", "category", "brand", "product"))
     now = _now_str()
 
-    deduped_items = _dedupe_question_items(items, default_source="AI 智能推荐")
+    deduped_items = _dedupe_question_items(items, default_source=AI_QUESTION_SOURCE)
     if not deduped_items:
         return []
 
@@ -1074,7 +1065,7 @@ def save_recommended_questions(
             if replace_ai:
                 texts, types, intents, sources = [], [], [], []
                 for t, tp, intent, src in zip(old_texts, old_types, old_intents, old_sources):
-                    if src != "AI 智能推荐":
+                    if src != AI_QUESTION_SOURCE:
                         texts.append(t)
                         types.append(tp)
                         intents.append(intent)
@@ -1082,11 +1073,12 @@ def save_recommended_questions(
             else:
                 texts, types, intents, sources = old_texts, old_types, old_intents, old_sources
 
-            existing_set = set(texts)
+            existing_keys = {question_text_key(text) for text in texts}
             inserted_texts = set()
             for item in deduped_items:
-                if item["text"] not in existing_set:
-                    existing_set.add(item["text"])
+                text_key = question_text_key(item["text"])
+                if text_key not in existing_keys:
+                    existing_keys.add(text_key)
                     inserted_texts.add(item["text"])
                     texts.append(item["text"])
                     types.append(item["type"])
@@ -1126,7 +1118,7 @@ def sync_task_questions(user_id: str, task_id: str, task_meta: dict, items: list
     metadata = tuple(task_meta.get(field) or "" for field in ("task_name", "category", "brand", "product"))
     now = _now_str()
 
-    deduped_items = _dedupe_question_items(items, default_source="手动上传")
+    deduped_items = _dedupe_question_items(items, default_source=MANUAL_QUESTION_SOURCE)
     lookup_sql = _sql("SELECT id FROM geo_questions WHERE user_id = ? AND task_id = ?")
     delete_sql = _sql("DELETE FROM geo_questions WHERE id = ?")
     insert_sql = _sql(_QUESTIONS_INSERT_SQL)

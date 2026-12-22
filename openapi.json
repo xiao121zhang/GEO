@@ -14,7 +14,7 @@
   "tags": [
     { "name": "认证", "description": "用户登录、自助注册、登出与登录态校验" },
     { "name": "系统与规则", "description": "启动健康检查与自定义规则文档管理" },
-    { "name": "提问词管理", "description": "联网推荐通用品类及品牌定向提问词" },
+    { "name": "提问词管理", "description": "智能推荐并同步通用品类及品牌定向提问词" },
     { "name": "脚本生成与管理", "description": "参考资料预解析、并发脚本生成、Word 导出与历史记录 CRUD" },
     { "name": "脚本诊断", "description": "短视频脚本 GEO 诊断与历史查询" },
     { "name": "视频诊断与拍摄清单", "description": "成片双轨取证诊断、历史查询与拍摄执行清单生成" }
@@ -64,16 +64,31 @@
         },
         "required": ["ok", "error", "request_id"]
       },
-      "RecommendedQuestion": {
+      "QuestionType": {
+        "type": "string",
+        "enum": ["generic", "brand"],
+        "description": "generic 通用型，brand 品牌定向型"
+      },
+      "QuestionSource": {
+        "type": "string",
+        "enum": ["AI 智能推荐", "手动上传"]
+      },
+      "TaskQuestion": {
         "type": "object",
         "required": ["id", "text", "type", "intent", "source"],
         "properties": {
           "id": { "type": "integer", "format": "int64", "example": 101 },
           "text": { "type": "string", "minLength": 1, "maxLength": 255, "example": "有宝宝的家庭适合用什么空调？" },
-          "type": { "type": "string", "enum": ["generic", "brand"], "description": "generic 通用型，brand 品牌定向型" },
-          "intent": { "type": "string", "minLength": 1, "maxLength": 64, "description": "用户意图归类大类（如购买决策、产品对比、功能了解、场景适配、痛点避坑、价格预算、操作指导、故障解决）", "example": "购买决策" },
-          "source": { "type": "string", "enum": ["AI 智能推荐", "手动上传"] }
+          "type": { "$ref": "#/components/schemas/QuestionType" },
+          "intent": { "type": "string", "enum": ["", "购买决策", "产品对比", "功能了解", "场景适配", "痛点避坑", "价格预算", "操作指导", "故障解决"], "maxLength": 64, "description": "标准用户意图，清单中未指定或无法归类时为空字符串", "example": "购买决策" },
+          "source": { "$ref": "#/components/schemas/QuestionSource" }
         }
+      },
+      "RecommendedQuestion": {
+        "allOf": [
+          { "$ref": "#/components/schemas/TaskQuestion" },
+          { "type": "object", "properties": { "intent": { "type": "string", "minLength": 1 } } }
+        ]
       },
       "CompiledRuleItem": {
         "type": "object",
@@ -296,7 +311,7 @@
                 "type": "object",
                 "required": ["questions"],
                 "properties": {
-                  "task_id": { "type": "string", "maxLength": 64 },
+                  "task_id": { "type": "string", "maxLength": 64, "description": "非空值优先于 X-Task-Id" },
                   "task_name": { "type": "string", "maxLength": 255 },
                   "category": { "type": "string", "maxLength": 128 },
                   "brand": { "type": "string", "maxLength": 128 },
@@ -308,9 +323,9 @@
                       "required": ["text"],
                       "properties": {
                         "text": { "type": "string", "minLength": 1, "maxLength": 255 },
-                        "type": { "type": "string", "enum": ["generic", "brand"] },
+                        "type": { "$ref": "#/components/schemas/QuestionType" },
                         "intent": { "type": "string", "maxLength": 64 },
-                        "source": { "type": "string", "enum": ["AI 智能推荐", "手动上传"] }
+                        "source": { "$ref": "#/components/schemas/QuestionSource" }
                       }
                     }
                   }
@@ -333,7 +348,7 @@
                     "task_id": { "type": "string" },
                     "record_id": { "type": "integer", "nullable": true },
                     "count": { "type": "integer", "minimum": 0 },
-                    "questions": { "type": "array", "items": { "$ref": "#/components/schemas/RecommendedQuestion" } }
+                    "questions": { "type": "array", "items": { "$ref": "#/components/schemas/TaskQuestion" } }
                   }
                 }
               }
@@ -349,7 +364,7 @@
       "post": {
         "tags": ["提问词管理"],
         "summary": "智能推荐提问词并入库",
-        "description": "品类与产品名称至少填一项。联网分析卖点、痛点和目标用户，按所选类型与数量生成带用户意图的提问词。未填写品牌时按通用型处理。按用户、任务及提问词去重；重复推荐复用已有 ID，不重复计入 saved_count。",
+        "description": "品类与产品名称至少填一项。按任务信息推荐带用户意图的提问词，联网能力取决于模型与配置。未填写品牌时按通用型处理。count 是有效结果上限，不保证返回足额。按用户和任务去重，忽略全半角、大小写、空白和标点；已存在的词不计入 saved_count。",
         "security": [{ "bearerAuth": [] }],
         "parameters": [
           { "$ref": "#/components/parameters/HeaderTaskId" },
@@ -366,13 +381,13 @@
                   { "required": ["product"], "properties": { "product": { "type": "string", "pattern": "\\S" } } }
                 ],
                 "properties": {
-                  "task_id": { "type": "string", "maxLength": 64, "description": "优先于 X-Task-Id", "example": "task_demo_001" },
+                  "task_id": { "type": "string", "maxLength": 64, "description": "非空值优先于 X-Task-Id", "example": "task_demo_001" },
                   "task_name": { "type": "string", "maxLength": 255, "example": "海尔空调 GEO 推广" },
                   "category": { "type": "string", "maxLength": 128, "example": "家用电器" },
                   "brand": { "type": "string", "maxLength": 128, "example": "海尔" },
                   "product": { "type": "string", "maxLength": 255, "example": "家用空调" },
-                  "question_type": { "type": "string", "enum": ["generic", "brand"], "default": "generic", "description": "提问词类型：generic 通用型 / brand 品牌定向型" },
-                  "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "生成数量：3、5 或 10" },
+                  "question_type": { "allOf": [{ "$ref": "#/components/schemas/QuestionType" }], "default": "generic" },
+                  "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "校验后有效提问词的数量上限" },
                   "replace": { "type": "boolean", "default": false, "description": "重新推荐时为 true，在同一任务记录上替换旧的 AI 智能推荐提问词（保留手动上传提问词）" }
                 }
               }
@@ -381,7 +396,7 @@
         },
         "responses": {
           "200": {
-            "description": "推荐完成，返回本批提问词及其持久化 ID",
+            "description": "推荐完成，返回本批有效候选及任务记录 ID；新入库条数以 saved_count 为准",
             "content": {
               "application/json": {
                 "schema": {
@@ -392,7 +407,7 @@
                     "request_id": { "type": "string", "example": "a1b2c3d4" },
                     "model": { "type": "string", "description": "首轮生成模型", "example": "deepseek:deepseek-chat" },
                     "has_brand": { "type": "boolean", "example": true },
-                    "question_type": { "type": "string", "enum": ["generic", "brand"], "description": "实际生效的提问词类型", "example": "generic" },
+                    "question_type": { "$ref": "#/components/schemas/QuestionType" },
                     "saved_count": { "type": "integer", "minimum": 0, "description": "本次新入库数量", "example": 5 },
                     "questions": { "type": "array", "minItems": 1, "items": { "$ref": "#/components/schemas/RecommendedQuestion" } }
                   }
