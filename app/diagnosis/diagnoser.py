@@ -10,7 +10,11 @@ from typing import Any
 
 from app.core.llm_client import request_audit_json
 from app.scripts.prompts import wrap_xml_block
-from app.documents.rule_compiler import _SCRIPT_UNCONTROLLABLE_RE, format_rules_for_stage
+from app.documents.rule_compiler import (
+    _SCRIPT_UNCONTROLLABLE_RE,
+    extract_rule_levels,
+    format_rules_for_stage,
+)
 from app.core.runtime import log_ref, track_event
 from app.core.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_script_diagnosis
 from app.diagnosis.video_pipeline import diagnose_video_file_async
@@ -181,15 +185,32 @@ def _rule_dedup_key(rule_name: str) -> str:
     return re.sub(r"[\s\-_·、，。]+", "", body).lower()
 
 
+_LEVEL_SEVERITY = {"veto": 3, "core": 2, "manual": 2, "bonus": 1}
+
+
+def _resolve_item_level(rule_id: str, status: str, rule_levels: dict[str, str], bonus_set: set[str]) -> str:
+    if rule_id and rule_id in rule_levels:
+        return rule_levels[rule_id]
+    if rule_id and rule_id in bonus_set:
+        return "bonus"
+    if rule_id.startswith("M"):
+        return "manual"
+    if status == "optional":
+        return "bonus"
+    return "core"
+
+
 def _normalize_script_items(
     items: list[dict[str, Any]],
     *,
     min_line: int = 1,
     max_line: int = 1,
     bonus_rule_ids: set[str] | list[str] | None = None,
+    rule_levels: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     bonus_set = set(bonus_rule_ids or ())
-    raw_rows: list[tuple[str, dict[str, Any]]] = []
+    levels_map = dict(rule_levels or {})
+    raw_rows: list[tuple[str, str, dict[str, Any]]] = []
     for idx, item in enumerate(items):
         ok = bool(item.get("ok"))
         rule_id = _extract_item_rule_id(item)
@@ -229,11 +250,16 @@ def _normalize_script_items(
         else:
             loc_display = base_loc
 
-        dedup_key = rule_id or _rule_dedup_key(rule_name)
+        level = _resolve_item_level(rule_id, status, levels_map, bonus_set)
+        name_key = _rule_dedup_key(rule_name)
+        dedup_key = rule_id or name_key
         raw_rows.append(
             (
                 dedup_key,
+                name_key,
                 {
+                    "rule_id": rule_id,
+                    "level": level,
                     "rule": rule_name,
                     "loc": loc_display,
                     "line_start": ls,
@@ -246,35 +272,96 @@ def _normalize_script_items(
             )
         )
 
-    # 确定性兜底 3：优先按 rule_id 去重（防止同名不同要求规则被误合并），无 rule_id 时按规则名去重
+    # 确定性兜底 3：按 rule_id 去重，并合并跨来源（上传 Rxxx vs 手动 Mxxx）同名重复规则
     deduped: list[dict[str, Any]] = []
     key_to_idx: dict[str, int] = {}
-    for key, row in raw_rows:
-        if not key or key not in key_to_idx:
-            key_to_idx[key] = len(deduped)
+    name_to_idx: dict[str, int] = {}
+
+    def _merge_rows(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+        if _LEVEL_SEVERITY.get(incoming.get("level", "core"), 2) > _LEVEL_SEVERITY.get(existing.get("level", "core"), 2):
+            existing["level"] = incoming["level"]
+        if _STATUS_PRIORITY.get(incoming["status"], 0) > _STATUS_PRIORITY.get(existing["status"], 0):
+            merged = dict(incoming)
+            merged["level"] = existing["level"]
+            return merged
+        if not incoming["ok"] and not existing["ok"]:
+            if incoming["why"] and incoming["why"] not in existing["why"]:
+                existing["why"] = f"{existing['why']}；{incoming['why']}"
+            if incoming["advice"] and incoming["advice"] not in existing["advice"]:
+                existing["advice"] = f"{existing['advice']}；{incoming['advice']}"
+            if incoming["line_start"] is not None:
+                existing["line_start"] = (
+                    min(existing["line_start"], incoming["line_start"])
+                    if existing["line_start"] is not None
+                    else incoming["line_start"]
+                )
+            if incoming["line_end"] is not None:
+                existing["line_end"] = (
+                    max(existing["line_end"], incoming["line_end"])
+                    if existing["line_end"] is not None
+                    else incoming["line_end"]
+                )
+        return existing
+
+    for key, name_key, row in raw_rows:
+        target_idx: int | None = None
+        if key and key in key_to_idx:
+            target_idx = key_to_idx[key]
+        elif name_key and name_key in name_to_idx:
+            prev = deduped[name_to_idx[name_key]]
+            prev_rid = str(prev.get("rule_id") or "")
+            curr_rid = str(row.get("rule_id") or "")
+            # 上传规则(R)与手动规则(M)跨来源同名，或其中一条无编号时合并，避免误合同一文档不同 R 规则
+            if not prev_rid or not curr_rid or prev_rid[:1] != curr_rid[:1]:
+                target_idx = name_to_idx[name_key]
+
+        if target_idx is None:
+            idx_new = len(deduped)
+            if key:
+                key_to_idx[key] = idx_new
+            if name_key and name_key not in name_to_idx:
+                name_to_idx[name_key] = idx_new
             deduped.append(row)
             continue
-        existing = deduped[key_to_idx[key]]
-        if _STATUS_PRIORITY.get(row["status"], 0) > _STATUS_PRIORITY.get(existing["status"], 0):
-            deduped[key_to_idx[key]] = row
-        elif not row["ok"] and not existing["ok"]:
-            if row["why"] and row["why"] not in existing["why"]:
-                existing["why"] = f"{existing['why']}；{row['why']}"
-            if row["advice"] and row["advice"] not in existing["advice"]:
-                existing["advice"] = f"{existing['advice']}；{row['advice']}"
-            if row["line_start"] is not None:
-                existing["line_start"] = (
-                    min(existing["line_start"], row["line_start"])
-                    if existing["line_start"] is not None
-                    else row["line_start"]
-                )
-            if row["line_end"] is not None:
-                existing["line_end"] = (
-                    max(existing["line_end"], row["line_end"])
-                    if existing["line_end"] is not None
-                    else row["line_end"]
-                )
+
+        deduped[target_idx] = _merge_rows(deduped[target_idx], row)
     return deduped
+
+
+def _build_diagnosis_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """按严重级别汇总整改任务，便于前端快速展示“先改什么、改几处”。"""
+    issues = [r for r in items if r.get("status") == "issue"]
+    veto_issues = [r for r in issues if r.get("level") == "veto"]
+    core_issues = [r for r in issues if r.get("level") != "veto"]
+    ordered_issues = sorted(
+        issues,
+        key=lambda r: (
+            -_LEVEL_SEVERITY.get(str(r.get("level") or "core"), 2),
+            r.get("line_start") if r.get("line_start") is not None else (r.get("start") if r.get("start") is not None else 99999),
+        ),
+    )
+    priority_actions = [
+        {
+            "level": r.get("level") or "core",
+            "rule": r.get("rule") or "",
+            "loc": r.get("loc") or "全文",
+            "line_start": r.get("line_start"),
+            "line_end": r.get("line_end"),
+            "start": r.get("start"),
+            "advice": r.get("advice") or "",
+        }
+        for r in ordered_issues[:8]
+    ]
+    return {
+        "total": len(items),
+        "issue_count": len(issues),
+        "veto_issue_count": len(veto_issues),
+        "core_issue_count": len(core_issues),
+        "optional_count": sum(1 for r in items if r.get("status") == "optional"),
+        "unverifiable_count": sum(1 for r in items if r.get("status") == "unverifiable"),
+        "pass_count": sum(1 for r in items if r.get("status") == "pass"),
+        "priority_actions": priority_actions,
+    }
 
 
 def _validate_shooting_sheet(obj: dict[str, Any]) -> list[str]:
@@ -399,8 +486,8 @@ async def diagnose_script_async(
     user_id: str | None = None,
 ) -> dict[str, Any]:
     """结构化单篇脚本诊断：单次规则筛选编号、带行号输入、4 级 JSON 自愈与四态分类。"""
-    text = (script_text or "").strip()
-    if not text:
+    text = str(script_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
         raise ValueError("脚本内容为空，请先输入或选择需要诊断的脚本")
 
     started = time.perf_counter()
@@ -437,7 +524,7 @@ async def diagnose_script_async(
     required_rule_ids = list(active_rule_ids) + manual_rule_ids
     clean_rule_chars = sum(len(r["content"]) for r in rules_payload)
 
-    raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    raw_lines = text.split("\n")
     total_lines = len(raw_lines)
     numbered_script = "\n".join(f"L{ln}: {content}" for ln, content in enumerate(raw_lines, start=1))
 
@@ -493,15 +580,19 @@ async def diagnose_script_async(
     except Exception as exc:
         raise RuntimeError(f"脚本诊断大模型调用失败：{exc}") from exc
 
+    rule_levels = extract_rule_levels(rules_payload)
     items = _normalize_script_items(
         obj["items"],
         min_line=1,
         max_line=total_lines,
         bonus_rule_ids=bonus_rule_ids,
+        rule_levels=rule_levels,
     )
+    summary = _build_diagnosis_summary(items)
 
     issues_count = sum(1 for r in items if r.get("status") == "issue")
     record_id: int | None = None
+    save_warning = ""
     try:
         record_id = await asyncio.to_thread(
             save_script_diagnosis,
@@ -515,6 +606,7 @@ async def diagnose_script_async(
         )
     except Exception:
         logger.exception("脚本诊断结果入库失败: task=%s model=%s", tid, model_used)
+        save_warning = "诊断已完成，但历史记录保存失败，请稍后重试或先导出报告。"
 
     total_ms = int((time.perf_counter() - started) * 1000)
     optional_count = sum(1 for r in items if r.get("status") == "optional")
@@ -546,9 +638,15 @@ async def diagnose_script_async(
 
     return {
         "ok": True,
+        "status": "ok" if record_id is not None else "partial",
+        "saved": record_id is not None,
+        "save_warning": save_warning,
         "record_id": record_id,
         "model": model_used,
         "rule_files": [d["filename"] for d in rule_docs],
+        "checked_rules": len(active_rule_ids) + len(bonus_rule_ids) + len(manual_rule_ids),
+        "skipped_rules": skipped_rules,
+        "summary": summary,
         "items": items,
     }
 
@@ -560,15 +658,17 @@ async def diagnose_video_async(
     duration_sec: float = 60.0,
     script_text: str = "",
     video_bytes: bytes | None = None,
+    video_path: Any = None,
     extra_rules: list[str] | None = None,
     task_id: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
     """视频诊断统一入口：统一走完整视频双轨取证 + 纯文本终审。"""
-    if not video_bytes:
+    if not video_bytes and video_path is None:
         raise ValueError("请先上传完整的视频文件后再进行视频诊断")
     return await diagnose_video_file_async(
         video_bytes=video_bytes,
+        video_path=video_path,
         filename=filename,
         title=title,
         script_text=script_text,

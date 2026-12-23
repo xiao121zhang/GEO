@@ -1,20 +1,21 @@
 """视频诊断双轨流水线：探测 + 两级缓存 + (分窗抽帧 VLM ∥ 音频 ASR) + 证据时间轴 + 纯文本终审。
 
 参考主流工业界多模态质检架构：
-1. 视觉轨：ffmpeg 按 6 秒窗 × 2fps 抽帧（长边 ≤ 960px），调用 qwen3-vl-plus 做纯客观记录，
+1. 视觉轨：ffmpeg 按时间窗（默认 10 秒 × 1fps，长边 ≤ 960px）抽帧，调用 qwen3-vl-plus 做纯客观记录，
    程序严格校验每条片段的 t_start/t_end 必须精确匹配真实帧标签，杜绝时间幻觉。
-2. 音频轨：ffmpeg 按 180 秒切分单声道 16kHz MP3，通过 astats 检测数字静音（-inf 直接跳过），
+2. 音频轨：ffmpeg 按 15 秒切分单声道 16kHz MP3，通过 astats 检测数字静音（-inf 直接跳过），
    调用 qwen3-asr-flash 转写口播。
-3. 两级缓存：capture_key（视频内容+取证参数）与 review_key（取证+规则+标题+脚本）分离，
+3. 两级缓存：capture_key（视频内容+取证参数+模型+Prompt指纹）与 review_key（取证+规则+标题+脚本+模型+Prompt指纹）分离，
    修改规则或标题复诊时直接复用视觉与音频证据，秒级出结果。
 4. 终审轨：合并时间轴证据、覆盖率、常驻叠字、标题、定稿脚本与 GEO 规则，走纯文本大模型（DeepSeek→Qwen）
-   通过 request_audit_json() 输出结构化报告，并强制校验包含「全片」常驻免责/合规核验行。
+   通过 request_audit_json() 输出结构化报告，并做证据缺失守卫与证据链挂载。
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import nullcontext
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -34,7 +35,12 @@ import config
 from app.core.llm_client import AuditModelError, complete_model_async, request_audit_json
 from app.core.call_log import call_batch, count_metric, record_failure
 from app.scripts.prompts import wrap_xml_block
-from app.documents.rule_compiler import RULE_COMPILER_VERSION, _VIDEO_OUT_OF_SCOPE_RE, format_rules_for_stage
+from app.documents.rule_compiler import (
+    RULE_COMPILER_VERSION,
+    _VIDEO_OUT_OF_SCOPE_RE,
+    extract_rule_levels,
+    format_rules_for_stage,
+)
 from app.core.runtime import log_ref, track_event
 from app.core.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_video_diagnosis
 
@@ -43,6 +49,12 @@ logger = logging.getLogger(__name__)
 FRAME_OBSERVATION_VERSION = 7
 AUDIO_POLICY_VERSION = "qwen3-asr-flash:mono16k-15s-v2"
 REVIEW_SCHEMA_VERSION = 15
+
+
+def _model_chain_identity(chain: list[dict[str, Any]] | None) -> str:
+    return ",".join(
+        f"{item.get('provider', '')}:{item.get('model', '')}" for item in (chain or [])
+    ) or "none"
 
 # 进程级视频诊断 Singleflight 去重表：同一 review_key 并发请求共享同一次执行，杜绝连点重复跑 VLM
 _VIDEO_INFLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -229,7 +241,7 @@ def probe_video_file(video_path: Path) -> dict[str, Any]:
             has_audio = True
 
     if duration <= 0:
-        raise RuntimeError("无法读取视频时长，请确认上传的是有效的 MP4/MOV/WebM 视频文件")
+        raise ValueError("视频文件损坏或编码格式不可读，请重新导出为 MP4、MOV 或 WebM 后再上传")
     if duration > config.VIDEO_MAX_DURATION_SECONDS:
         raise ValueError(f"视频时长（{int(duration)}秒）超过系统限制（{config.VIDEO_MAX_DURATION_SECONDS}秒）")
 
@@ -645,6 +657,7 @@ async def _transcribe_audio_async(
     has_audio: bool,
     cache_dir: Path,
     encode_sem: asyncio.Semaphore,
+    audio_policy: str = AUDIO_POLICY_VERSION,
 ) -> dict[str, Any]:
     """分段（15 秒）提取音频并调用 qwen3-asr-flash 转写口播，兼顾前 15 秒结论与口播违规定位精度。"""
     if not has_audio:
@@ -666,7 +679,7 @@ async def _transcribe_audio_async(
         if c_cache.exists():
             try:
                 cached = json.loads(c_cache.read_text(encoding="utf-8"))
-                if cached.get("audio_policy") == AUDIO_POLICY_VERSION and cached.get("ok"):
+                if cached.get("audio_policy") == audio_policy and cached.get("ok"):
                     count_metric("audio_cache_hits")
                     return cached
             except Exception as exc:
@@ -687,7 +700,7 @@ async def _transcribe_audio_async(
                     "text": "",
                     "silent": True,
                     "ok": True,
-                    "audio_policy": AUDIO_POLICY_VERSION,
+                    "audio_policy": audio_policy,
                 }
                 c_cache.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
                 count_metric("silent_chunks")
@@ -727,7 +740,7 @@ async def _transcribe_audio_async(
                     "text": (text or "").strip(),
                     "silent": False,
                     "ok": True,
-                    "audio_policy": AUDIO_POLICY_VERSION,
+                    "audio_policy": audio_policy,
                 }
                 c_cache.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
                 count_metric("audio_completed")
@@ -1140,12 +1153,32 @@ def _validate_video_review(
             m_loc = re.match(r"^(\d+:\d{2})\s*[–\-~]\s*(\d+:\d{2})$", raw_loc)
             if m_loc:
                 lo_t = _parse_stamp_m_ss(m_loc.group(1))
-                if lo_t is None or lo_t > dur_limit:
+                hi_t = _parse_stamp_m_ss(m_loc.group(2))
+                if lo_t is None or lo_t < 0 or lo_t > dur_limit:
                     issues.append(f"items[{idx}].loc 起始时间超出视频时长（{fmt_stamp_m_ss(duration)}）")
-            elif _parse_valid_start(it.get("start"), duration) is None:
-                issues.append(
-                    f"items[{idx}] 非全片项缺少有效时间定位（loc 需为 M:SS–M:SS 或 start 在 0~{round(duration, 1)}s 范围内）"
-                )
+                if hi_t is None or hi_t < 0 or hi_t > dur_limit:
+                    issues.append(f"items[{idx}].loc 结束时间超出视频时长（{fmt_stamp_m_ss(duration)}）")
+                if lo_t is not None and hi_t is not None and hi_t < lo_t:
+                    issues.append(f"items[{idx}].loc 结束时间早于起始时间")
+            else:
+                raw_start = it.get("start")
+                raw_end = it.get("end")
+                try:
+                    start_num = None if raw_start in (None, "") else float(raw_start)
+                except (TypeError, ValueError):
+                    start_num = None
+                try:
+                    end_num = None if raw_end in (None, "") else float(raw_end)
+                except (TypeError, ValueError):
+                    end_num = None
+                if start_num is None or start_num < 0 or start_num > dur_limit:
+                    issues.append(
+                        f"items[{idx}] 非全片项缺少有效时间定位（loc 需为 M:SS–M:SS 或 start 在 0~{round(duration, 1)}s 范围内）"
+                    )
+                if end_num is not None and (end_num < 0 or end_num > dur_limit):
+                    issues.append(f"items[{idx}] 结束时间超出视频时长（{fmt_stamp_m_ss(duration)}）")
+                if start_num is not None and end_num is not None and end_num < start_num:
+                    issues.append(f"items[{idx}] 结束时间早于起始时间")
 
     if required_rule_ids:
         missing = [rid for rid in required_rule_ids if rid not in seen_ids]
@@ -1156,12 +1189,146 @@ def _validate_video_review(
     return issues
 
 
+def _video_item_interval(item: dict[str, Any], duration: float) -> tuple[float, float] | None:
+    loc = str(item.get("loc") or "").strip()
+    if not loc or loc in ("全片", "拟发布标题") or loc.startswith("全片"):
+        return None
+    m = re.match(r"^(\d+:\d{2})\s*[–\-~]\s*(\d+:\d{2})$", loc)
+    if m:
+        start = _parse_stamp_m_ss(m.group(1))
+        end = _parse_stamp_m_ss(m.group(2))
+        if start is not None and end is not None:
+            return max(0.0, start), min(float(duration), max(start, end))
+    start = item.get("start")
+    try:
+        start_num = float(start)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, min(float(duration), start_num)), min(float(duration), max(start_num, start_num + 6.0))
+
+
+def _apply_video_evidence_guards(
+    items: list[dict[str, Any]],
+    *,
+    duration: float,
+    unavailable_intervals: list[dict[str, Any]],
+    audio_status: str,
+) -> list[dict[str, Any]]:
+    """当规则对应证据缺失时禁止静默判为通过，保留结果但标记为无法核实。"""
+    # 仅在音频取证异常或关闭时视为音频证据缺失；absent/no_speech 是已观测到的“无音轨/无口播”事实，不应误伤。
+    audio_unavailable = audio_status in {"unavailable", "incomplete", "disabled"}
+    # 排除视觉轨硬字幕及宽泛单字“说”，避免误伤纯画面/静音视频里的字幕与说明类规则。
+    audio_rule_re = re.compile(r"口播|旁白|音频|声音|语音|配音|念白|口述", re.I)
+    for item in items:
+        if item.get("status") not in {"pass", "optional"}:
+            continue
+        interval = _video_item_interval(item, duration)
+        overlaps_unavailable = False
+        if interval is not None:
+            start, end = interval
+            overlaps_unavailable = any(
+                start < float(u.get("end", 0)) and end > float(u.get("start", 0))
+                for u in unavailable_intervals
+            )
+        elif item.get("loc") == "全片" and unavailable_intervals:
+            overlaps_unavailable = True
+        audio_dependent = audio_unavailable and audio_rule_re.search(
+            f"{item.get('rule', '')} {item.get('why', '')}"
+        )
+        if overlaps_unavailable or audio_dependent:
+            item["ok"] = False
+            item["status"] = "unverifiable"
+            reason = "对应时间段存在未完成的画面取证，无法确认该规则是否达标。" if overlaps_unavailable else "音频/口播证据不可用，无法确认该规则是否达标。"
+            item["why"] = f"{item.get('why', '').rstrip('。')}；{reason}"
+            item["advice"] = item.get("advice") or "请补充可用的成片或音频证据后重新诊断。"
+    return items
+
+
+_CHANNEL_LABEL = {
+    "asr": "口播",
+    "ocr": "字幕",
+    "element": "画面要素",
+    "description": "画面",
+    "overlay": "常驻叠字",
+}
+
+
+def _attach_video_evidence(
+    items: list[dict[str, Any]],
+    compact_evidence: list[dict[str, Any]],
+    duration: float,
+) -> list[dict[str, Any]]:
+    """为每条视频诊断项关联对应时间段的原始视听证据片段，补齐前端证据链。"""
+    if not compact_evidence:
+        return items
+    for item in items:
+        if item.get("loc") == "拟发布标题":
+            item["evidence"] = []
+            continue
+        interval = _video_item_interval(item, duration)
+        matched: list[dict[str, str]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        if interval is not None:
+            s_lo, s_hi = interval[0] - 2.0, interval[1] + 2.0
+            candidates = [
+                e
+                for e in compact_evidence
+                if s_lo <= float(e.get("start") or 0.0) <= s_hi
+            ]
+        else:
+            # 全片规则优先摘录高价值证据（口播/字幕/画面要素/常驻叠字）
+            candidates = [
+                e for e in compact_evidence if e.get("channel") in ("asr", "ocr", "element", "overlay")
+            ] or compact_evidence
+
+        for e in candidates:
+            ch = str(e.get("channel") or "info")
+            text = str(e.get("text") or "").strip()
+            if not text:
+                continue
+            tc = str(e.get("timecode") or fmt_stamp_m_ss(float(e.get("start") or 0.0)))
+            dedup = (ch, text[:40])
+            if dedup in seen_keys:
+                continue
+            seen_keys.add(dedup)
+            matched.append(
+                {
+                    "timecode": tc,
+                    "channel": ch,
+                    "channel_label": _CHANNEL_LABEL.get(ch, ch),
+                    "text": text[:140] + ("…" if len(text) > 140 else ""),
+                }
+            )
+            if len(matched) >= 4:
+                break
+        item["evidence"] = matched
+    return items
+
+
+def _hash_file_sha256(path: Path) -> tuple[str, int]:
+    """流式分块计算文件 SHA-256 与字节大小，避免大视频一次性读入内存。"""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
 def _normalize_video_items(
     items: list[dict[str, Any]],
     duration: float,
     bonus_rule_ids: set[str] | list[str] | None = None,
+    rule_levels: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    from app.diagnosis.diagnoser import _resolve_item_level, _rule_dedup_key
+
     bonus_set = set(bonus_rule_ids or ())
+    levels_map = dict(rule_levels or {})
     raw_rows: list[tuple[str, dict[str, Any]]] = []
     for idx, item in enumerate(items):
         raw_loc = str(item.get("loc") or "").strip()
@@ -1215,10 +1382,13 @@ def _normalize_video_items(
             ok = False
             status = "unverifiable"
 
+        level = _resolve_item_level(rule_id, status, levels_map, bonus_set)
         raw_rows.append(
             (
                 rule_id,
                 {
+                    "rule_id": rule_id,
+                    "level": level,
                     "rule": rule_name,
                     "start": s,
                     "loc": loc,
@@ -1231,7 +1401,6 @@ def _normalize_video_items(
         )
 
     # 去重策略：防止同一规则既判 pass 又判 issue，同时保留同一规则在不同时间点的多条违规记录
-    from app.diagnosis.diagnoser import _rule_dedup_key
 
     # 先判断每个 rule_key 是否存在非 pass 项
     has_non_pass: set[str] = set()
@@ -1266,7 +1435,8 @@ def _normalize_video_items(
 
 async def diagnose_video_file_async(
     *,
-    video_bytes: bytes,
+    video_bytes: bytes | None = None,
+    video_path: Path | None = None,
     filename: str,
     title: str,
     script_text: str = "",
@@ -1274,9 +1444,18 @@ async def diagnose_video_file_async(
     task_id: str | None = None,
     user_id: str | None = None,
 ) -> dict[str, Any]:
-    """完整双轨视频诊断：探测 + 两级缓存 + (6秒窗2fps视觉VLM ∥ 180秒ASR) + 时间轴 + 纯文本终审。"""
+    """完整双轨视频诊断：探测 + 两级缓存 + (分窗抽帧 VLM ∥ 15秒分段 ASR) + 时间轴 + 纯文本终审。"""
     clean_title = (title or "").strip()
-    if not video_bytes:
+    if video_path is not None:
+        if not video_path.exists():
+            raise ValueError("视频文件为空，请重新选择视频")
+        video_sha, video_size = await asyncio.to_thread(_hash_file_sha256, video_path)
+        if video_size <= 0:
+            raise ValueError("视频文件为空，请重新选择视频")
+    elif video_bytes:
+        video_size = len(video_bytes)
+        video_sha = hashlib.sha256(video_bytes).hexdigest()
+    else:
         raise ValueError("视频文件为空，请重新选择视频")
 
     started = time.perf_counter()
@@ -1284,7 +1463,7 @@ async def diagnose_video_file_async(
     uid = normalize_user_id(user_id)
     logger.info(
         "视频双轨诊断开始: user=%s task=%s bytes=%d title_chars=%d manual_rules=%d",
-        log_ref(uid), tid, len(video_bytes), len(clean_title), len(extra_rules or []),
+        log_ref(uid), tid, video_size, len(clean_title), len(extra_rules or []),
     )
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
     manual_rules = [str(r).strip() for r in (extra_rules or []) if str(r).strip()]
@@ -1293,17 +1472,20 @@ async def diagnose_video_file_async(
     for idx_m, mr in enumerate(manual_rules, start=1):
         if len(mr) > 300:
             raise ValueError(f"第 {idx_m} 条手动补充规则超过 300 字上限，请精简后再试")
-    video_sha = hashlib.sha256(video_bytes).hexdigest()
     cache_dir = config.VIDEO_CACHE_DIR / video_sha[:24]
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     vl_chain = config.get_model_chain("multimodal")
-    vl_model_name = vl_chain[0]["model"] if vl_chain else "none"
+    asr_chain = config.get_model_chain("asr") if config.VIDEO_ASR_ENABLED else []
+    vl_model_name = _model_chain_identity(vl_chain)
+    audio_policy_key = f"{AUDIO_POLICY_VERSION}|{_model_chain_identity(asr_chain)}"
     window_sec = config.VIDEO_REVIEW_WINDOW_SECONDS
     fps = config.VIDEO_REVIEW_FPS
+    obs_prompt_sig = hashlib.sha256(FRAME_OBSERVATION_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
+    review_prompt_sig = hashlib.sha256(VIDEO_FINAL_REVIEW_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
 
     capture_key = hashlib.sha256(
-        json.dumps([video_sha, FRAME_OBSERVATION_VERSION, vl_model_name, window_sec, fps]).encode("utf-8")
+        json.dumps([video_sha, FRAME_OBSERVATION_VERSION, obs_prompt_sig, vl_model_name, window_sec, fps], sort_keys=True).encode("utf-8")
     ).hexdigest()[:24]
 
     from app.diagnosis.diagnoser import _clean_rule_doc_for_script
@@ -1342,13 +1524,14 @@ async def diagnose_video_file_async(
         rule_chars,
     )
     text_chain = config.get_model_chain("text")
-    primary_text_model = text_chain[0]["model"] if text_chain else "none"
+    primary_text_model = _model_chain_identity(text_chain)
     review_key = hashlib.sha256(
         json.dumps(
             {
                 "capture_key": capture_key,
-                "audio_policy": AUDIO_POLICY_VERSION if config.VIDEO_ASR_ENABLED else "disabled",
+                "audio_policy": audio_policy_key if config.VIDEO_ASR_ENABLED else "disabled",
                 "review_version": REVIEW_SCHEMA_VERSION,
+                "review_prompt_sig": review_prompt_sig,
                 "compiler_version": RULE_COMPILER_VERSION,
                 "text_model": primary_text_model,
                 "title": clean_title,
@@ -1367,6 +1550,8 @@ async def diagnose_video_file_async(
         try:
             cached_resp = json.loads(review_cache_file.read_text(encoding="utf-8"))
             if cached_resp.get("ok") and cached_resp.get("items"):
+                from app.diagnosis.diagnoser import _build_diagnosis_summary
+
                 resp_copy = {
                     "ok": True,
                     "model": cached_resp.get("model", ""),
@@ -1374,7 +1559,11 @@ async def diagnose_video_file_async(
                     "rule_files": [d["filename"] for d in rule_docs],
                     "items": cached_resp["items"],
                     "coverage": cached_resp.get("coverage"),
+                    "checked_rules": len(active_rule_ids) + len(bonus_rule_ids) + len(manual_rule_ids),
+                    "skipped_rules": skipped_rules,
+                    "summary": cached_resp.get("summary") or _build_diagnosis_summary(cached_resp["items"]),
                 }
+                save_warning = ""
                 try:
                     resp_copy["record_id"] = await asyncio.to_thread(
                         save_video_diagnosis,
@@ -1392,7 +1581,12 @@ async def diagnose_video_file_async(
                     )
                 except Exception:
                     logger.exception("视频诊断缓存命中后入库失败: task=%s key=%s", tid, review_key)
+                    save_warning = "诊断已完成，但历史记录保存失败，请稍后重试或先导出报告。"
                 saved = resp_copy.get("record_id") is not None
+                resp_copy["status"] = "ok" if saved else "partial"
+                resp_copy["saved"] = saved
+                resp_copy["save_warning"] = save_warning
+                resp_copy["cache_hit"] = True
                 elapsed_ms = int((time.perf_counter() - started) * 1000)
                 logger.info(
                     "视频诊断命中终审缓存 (%dms): user=%s task=%s saved=%s review_key=%s items=%d",
@@ -1428,6 +1622,7 @@ async def diagnose_video_file_async(
     async def _execute_dual_track() -> dict[str, Any]:
         return await _diagnose_video_file_core(
             video_bytes=video_bytes,
+            video_path=video_path,
             filename=filename,
             clean_title=clean_title,
             script_text=script_text,
@@ -1439,6 +1634,8 @@ async def diagnose_video_file_async(
             title_is_placeholder=title_is_placeholder,
             cache_dir=cache_dir,
             vl_chain=vl_chain,
+            audio_policy_key=audio_policy_key,
+            skipped_rules=skipped_rules,
             window_sec=window_sec,
             fps=fps,
             capture_key=capture_key,
@@ -1459,7 +1656,8 @@ async def diagnose_video_file_async(
 
 async def _diagnose_video_file_core(
     *,
-    video_bytes: bytes,
+    video_bytes: bytes | None = None,
+    video_path: Path | None = None,
     filename: str,
     clean_title: str,
     script_text: str,
@@ -1478,12 +1676,18 @@ async def _diagnose_video_file_core(
     started: float,
     tid: str,
     uid: str,
+    audio_policy_key: str = AUDIO_POLICY_VERSION,
+    skipped_rules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    # 2. 落盘临时视频并探测元数据
+    # 2. 使用已流式落盘文件或按需落盘临时视频并探测元数据
     suffix = Path(filename or "video.mp4").suffix.lower() or ".mp4"
-    with tempfile.TemporaryDirectory(prefix="geo_video_src_") as src_tmp:
-        src_path = Path(src_tmp) / f"source{suffix}"
-        src_path.write_bytes(video_bytes)
+    tmp_ctx = nullcontext(None) if video_path is not None else tempfile.TemporaryDirectory(prefix="geo_video_src_")
+    with tmp_ctx as src_tmp:
+        if video_path is not None:
+            src_path = video_path
+        else:
+            src_path = Path(src_tmp) / f"source{suffix}"
+            src_path.write_bytes(video_bytes or b"")
 
         probe_started = time.perf_counter()
         meta = await asyncio.to_thread(probe_video_file, src_path)
@@ -1559,6 +1763,7 @@ async def _diagnose_video_file_core(
                     has_audio=meta["has_audio"],
                     cache_dir=cache_dir,
                     encode_sem=encode_sem,
+                    audio_policy=audio_policy_key,
                 ),
             )
 
@@ -1643,15 +1848,18 @@ async def _diagnose_video_file_core(
         trace_name="video_final_review",
         task_id=tid,
     )
-    items = _normalize_video_items(review_obj["items"], duration, bonus_rule_ids=bonus_rule_ids)
+    rule_levels = extract_rule_levels(rules_payload)
+    items = _normalize_video_items(
+        review_obj["items"],
+        duration,
+        bonus_rule_ids=bonus_rule_ids,
+        rule_levels=rule_levels,
+    )
 
     real_frames_used = sum(
         int(p.get("real_frames") or 0) for p in pieces if not p.get("unavailable")
     )
-    if real_frames_used <= 0:
-        real_frames_used = tl["valid_segments"] * max(1, int(round(window_sec * fps)))
 
-    issues_count = sum(1 for r in items if r.get("status") == "issue")
     coverage = {
         "coverage_percent": tl["coverage_percent"],
         "valid_segments": tl["valid_segments"],
@@ -1659,13 +1867,34 @@ async def _diagnose_video_file_core(
         "unavailable_intervals": tl["unavailable_intervals"],
         "audio_status": audio["status"],
         "audio_notice": audio.get("notice", ""),
+        "sampling": {
+            "window_seconds": window_sec,
+            "fps": fps,
+            "basis": "valid_windows",
+            "full_frame": False,
+        },
         "incomplete": bool(tl["unavailable_intervals"]) or audio["status"] in ("unavailable", "incomplete"),
     }
+    items = _apply_video_evidence_guards(
+        items,
+        duration=duration,
+        unavailable_intervals=coverage["unavailable_intervals"],
+        audio_status=coverage["audio_status"],
+    )
+    items = _attach_video_evidence(items, compact_evidence, duration)
+    issues_count = sum(1 for r in items if r.get("status") == "issue")
+    from app.diagnosis.diagnoser import _build_diagnosis_summary
+
+    summary = _build_diagnosis_summary(items)
     response = {
         "ok": True,
+        "status": "partial" if coverage["incomplete"] else "ok",
         "model": model_used,
         "duration": duration,
         "rule_files": [d["filename"] for d in rule_docs],
+        "checked_rules": len(required_rule_ids) + len(bonus_rule_ids),
+        "skipped_rules": skipped_rules or [],
+        "summary": summary,
         "items": items,
         "coverage": coverage,
     }
@@ -1673,13 +1902,16 @@ async def _diagnose_video_file_core(
     # 仅在无音频/视觉异常缺失时写入终审缓存
     can_cache = not coverage["incomplete"]
     saved_cache = False
+    cache_warning = ""
     if can_cache:
         try:
             review_cache_file.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
             saved_cache = True
         except Exception:
             logger.exception("视频终审缓存写入失败: task=%s model=%s", tid, model_used)
+            cache_warning = "诊断完成，但复诊缓存写入失败。"
 
+    save_warning = ""
     try:
         response["record_id"] = await asyncio.to_thread(
             save_video_diagnosis,
@@ -1695,7 +1927,12 @@ async def _diagnose_video_file_core(
         )
     except Exception:
         logger.exception("视频诊断结果入库失败: task=%s model=%s", tid, model_used)
+        save_warning = "诊断已完成，但历史记录保存失败，请稍后重试或先导出报告。"
     saved = response.get("record_id") is not None
+    response["status"] = "ok" if saved and not coverage["incomplete"] else "partial"
+    response["saved"] = saved
+    response["saved_cache"] = saved_cache
+    response["save_warning"] = "；".join(x for x in (save_warning, cache_warning) if x)
 
     total_ms = int((time.perf_counter() - started) * 1000)
     optional_count = sum(1 for r in items if r.get("status") == "optional")

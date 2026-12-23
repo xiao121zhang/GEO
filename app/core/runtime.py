@@ -20,6 +20,9 @@ _llm_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.S
 _doc_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
     weakref.WeakKeyDictionary()
 )
+_video_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] [req=%(request_id)s] [%(filename)s:%(lineno)d %(funcName)s] %(message)s"
 LOG_MAX_BYTES = 5 * 1024 * 1024  # 单文件 5MB
@@ -154,6 +157,16 @@ def get_doc_semaphore() -> asyncio.Semaphore:
     if sem is None:
         sem = asyncio.Semaphore(config.DOC_PARSE_CONCURRENCY)
         _doc_semaphores[loop] = sem
+    return sem
+
+
+def get_video_semaphore() -> asyncio.Semaphore:
+    """限制同一进程内同时执行的完整视频诊断任务，保护内存与转码资源。"""
+    loop = asyncio.get_running_loop()
+    sem = _video_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(config.VIDEO_REQUEST_CONCURRENCY)
+        _video_semaphores[loop] = sem
     return sem
 
 

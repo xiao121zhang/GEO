@@ -459,6 +459,7 @@ _STAGE_LABEL_INV = {v: k for k, v in _STAGE_LABEL.items()}
 _LEVEL_ORDER = {"veto": 0, "core": 1, "bonus": 2}
 _LEVEL_LABEL = {"veto": "一票否决", "core": "核心规则", "bonus": "建议/加分"}
 _LEVEL_LABEL_INV = {v: k for k, v in _LEVEL_LABEL.items()}
+STRUCTURED_RULES_STORAGE_VERSION = 2
 
 _LIST_RULE_FULL_RE = re.compile(
     r"^\s*(R\d{3})\s*[：:]\s*\[([^\]]+)\]\s*\[([^\]]+)\]\s*([^：:]+?)[：:]\s*(.+?)(?:（判定[：:](.*)）)?\s*$"
@@ -471,7 +472,12 @@ _LIST_RULE_SIMPLE_RE = re.compile(r"^\s*(R\d{3})\s*[：:]\s*(.+)$")
 
 
 def serialize_structured_rules_for_db(blob: dict[str, Any] | list[str] | None) -> str | None:
-    """将编译后的规则序列化为带适用范围的纯文本列表 JSON：["R001：[脚本+视频] 规则名称：详细要求", ...]，不存其余内容。"""
+    """保留编译规则的完整结构，兼容旧版纯文本列表读取。
+
+    旧版只保存规则编号、阶段、名称和要求，重新读取后无法区分 veto/core/bonus，
+    也会丢失判定依据和原文来源。新格式保存完整规则对象；传入旧版字符串列表时
+    仍原样保存，确保历史接口和人工规则不被破坏。
+    """
     if isinstance(blob, list):
         items = [str(x).strip() for x in blob if str(x).strip()]
         return json.dumps(items, ensure_ascii=False, indent=2) if items else None
@@ -482,19 +488,40 @@ def serialize_structured_rules_for_db(blob: dict[str, Any] | list[str] | None) -
     rules = blob.get("rules")
     if not isinstance(rules, list) or not rules:
         return None
-    items: list[str] = []
-    for idx, r in enumerate(rules, start=1):
-        if not isinstance(r, dict):
+
+    normalized: list[dict[str, Any]] = []
+    for idx, raw_rule in enumerate(rules, start=1):
+        if not isinstance(raw_rule, dict):
             continue
-        stage = str(r.get("stage") or "both").strip().lower()
-        if stage == "ops":
-            continue
-        rid = str(r.get("id") or f"R{idx:03d}").strip()
-        stg_cn = _STAGE_LABEL.get(stage, "脚本+视频")
-        name = str(r.get("name") or f"规则 {idx}").strip()
-        req = str(r.get("requirement") or "").strip()
-        items.append(f"{rid}：[{stg_cn}] {name}：{req}" if req else f"{rid}：[{stg_cn}] {name}")
-    return json.dumps(items, ensure_ascii=False, indent=2) if items else None
+        stage = str(raw_rule.get("stage") or "both").strip().lower()
+        level = str(raw_rule.get("level") or "core").strip().lower()
+        if stage not in {"both", "script", "video", "ops"}:
+            stage = "both"
+        if level not in _LEVEL_LABEL:
+            level = "core"
+        normalized.append(
+            {
+                "id": str(raw_rule.get("id") or f"R{idx:03d}").strip(),
+                "name": str(raw_rule.get("name") or f"规则 {idx}").strip(),
+                "level": level,
+                "stage": stage,
+                "requirement": str(raw_rule.get("requirement") or "").strip(),
+                "pass_criteria": str(raw_rule.get("pass_criteria") or "").strip(),
+                "source_text": str(raw_rule.get("source_text") or "").strip(),
+            }
+        )
+    if not normalized:
+        return None
+    payload = {
+        "storage_version": STRUCTURED_RULES_STORAGE_VERSION,
+        "version": blob.get("version", RULE_COMPILER_VERSION),
+        "status": blob.get("status"),
+        "model": str(blob.get("model") or ""),
+        "error": str(blob.get("error") or ""),
+        "truncated": bool(blob.get("truncated")),
+        "rules": normalized,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def _parse_rule_list_items(items: list[Any]) -> dict[str, Any] | None:
@@ -777,3 +804,16 @@ def format_rules_for_stage(
 
     logger.debug("规则筛选汇总: stage=%s docs=%d used=%d skipped_rules=%d", ts, len(rule_docs or []), len(payload), len(skipped_rules))
     return StageRulesBundle(payload, required_ids, bonus_ids, skipped_rules)
+
+
+_PAYLOAD_RULE_LEVEL_RE = re.compile(r"\[(R\d{3})\]\[(一票否决|核心规则|建议/加分)\]")
+
+
+def extract_rule_levels(rules_payload: list[dict[str, str]] | None) -> dict[str, str]:
+    """从 format_rules_for_stage 返回的 payload 中解析 {rule_id: level} 映射（veto/core/bonus）。"""
+    levels: dict[str, str] = {}
+    for entry in rules_payload or []:
+        content = str(entry.get("content") or "")
+        for rid, lbl in _PAYLOAD_RULE_LEVEL_RE.findall(content):
+            levels[rid] = _LEVEL_LABEL_INV.get(lbl, "core")
+    return levels

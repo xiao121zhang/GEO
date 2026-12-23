@@ -15,6 +15,7 @@ const fresh = () => ({
   rules: false,
   customRules: [],
   scripts: [],
+  scriptGenerationMeta: null,
   results: [],
   report: false,
   created: new Date().toLocaleString('zh-CN')
@@ -1123,17 +1124,54 @@ function renderCustomRulesFileHintHtml() {
 
 function renderGeneratedScriptsHtml() {
   if (!state.scripts.length) return '';
+  const meta = state.scriptGenerationMeta || {};
+  const failed = Array.isArray(meta.failed_items) ? meta.failed_items : [];
+  const overlaps = Array.isArray(meta.quality?.overlaps) ? meta.quality.overlaps : [];
+  const truncInfo = meta.reference_truncate_info || null;
+  const statusNotice =
+    meta.status === 'partial'
+      ? `<div class="notice" style="margin-top:12px;border-color:#f59e0b;background:#fffbeb;color:#92400e">已生成 ${
+          Number(meta.generated_count || state.scripts.length)
+        }/${Number(meta.requested_count || state.scripts.length)} 个版本，${failed.length} 个版本失败。${
+          failed.map(item => `第${Number(item.index) || '?'}版：${esc(item.error || '生成失败')}`).join('；')
+        }</div>`
+      : '';
+  const truncateNotice = truncInfo
+    ? `<div class="notice" style="margin-top:8px;border-color:#f59e0b;background:#fffbeb;color:#92400e">参考资料超出上下文上限已截断：原文约 ${Number(
+        truncInfo.original_chars || 0
+      )} 字，保留前 ${Number(truncInfo.kept_chars || 0)} 字，截断约 ${Number(
+        truncInfo.dropped_chars || 0
+      )} 字${truncInfo.omitted_preview ? `（被截断起始内容：「${esc(truncInfo.omitted_preview)}…」）` : ''}。</div>`
+    : '';
+  const overlapNotice = overlaps.length
+    ? `<div class="notice" style="margin-top:8px;border-color:#f59e0b;background:#fffbeb;color:#92400e">多版本查重提醒：${overlaps
+        .map(o => `第 ${Number(o.a)} 版与第 ${Number(o.b)} 版正文相似度 ${Math.round(Number(o.similarity || 0) * 100)}%`)
+        .join('；')}，建议人工调整切入角度。</div>`
+    : '';
+  const nonOverlapWarningCount = state.scripts.reduce(
+    (sum, s) => sum + (Array.isArray(s.quality_warnings) ? s.quality_warnings.filter(w => w.type !== 'cross_version_similar').length : 0),
+    0
+  );
+  const qualityNotice = nonOverlapWarningCount
+    ? `<div class="notice" style="margin-top:8px">模型输出发现 ${nonOverlapWarningCount} 项格式或创作约束提醒，请人工复核后再发布。</div>`
+    : '';
   return (
-    `<div class="row between" style="margin-top:18px"><h2 style="margin:0">本次生成结果（${state.scripts.length} 条）</h2><button class="link" onclick="clearCurrentScripts()">清空当前展示</button></div>` +
+    `<div class="row between" style="margin-top:18px"><h2 style="margin:0">本次生成结果（${state.scripts.length} 条）</h2><button class="link" onclick="clearCurrentScripts()">清空当前展示</button></div>${statusNotice}${truncateNotice}${overlapNotice}${qualityNotice}` +
     state.scripts
-      .map(
-        (s, i) =>
-          `<div class="card"><div class="row between"><h2>脚本 ${i + 1}${s.target ? ' · ' + esc(s.target) : ''}</h2><div class="row"><span class="tag">${esc(
-            s.duration
-          )}</span></div></div><textarea id="script${i}" style="min-height:220px" onchange="updateScript(${i},this.value)">${esc(
-            s.text
-          )}</textarea><p class="muted">已同步保存至 MySQL 数据库</p><div class="actions"><button onclick="copyScript(${i})">复制脚本</button><button onclick="downloadScriptDocx(${i})">下载 Word</button><button onclick="openScriptInDiagnosis(${i})">进入脚本诊断 →</button><button class="primary" onclick="saveScriptEdit(${i})">保存修改</button></div></div>`
-      )
+      .map((s, i) => {
+        const warnings = (Array.isArray(s.quality_warnings) ? s.quality_warnings : []).filter(
+          w => w.type !== 'cross_version_similar'
+        );
+        const warningHtml = warnings.length
+          ? `<div class="notice" style="margin:8px 0">${warnings.map(w => esc(w.message || '请人工复核')).join('<br>')}</div>`
+          : '';
+        const modeLabel = s.mode === 'llm' ? `${s.provider || ''}:${s.model || ''}` : s.mode === 'mock' ? '模拟稿' : s.mode || '';
+        return `<div class="card"><div class="row between"><h2>脚本 ${i + 1}${s.target ? ' · ' + esc(s.target) : ''}</h2><div class="row"><span class="tag">${esc(
+          s.duration
+        )}</span>${modeLabel ? `<span class="tag">${esc(modeLabel)}</span>` : ''}</div></div>${warningHtml}<textarea id="script${i}" style="min-height:220px" onchange="updateScript(${i},this.value)">${esc(
+          s.text
+        )}</textarea><p class="muted">已同步保存至数据库</p><div class="actions"><button onclick="copyScript(${i})">复制脚本</button><button onclick="downloadScriptDocx(${i})">下载 Word</button><button onclick="openScriptInDiagnosis(${i})">进入脚本诊断 →</button><button class="primary" onclick="saveScriptEdit(${i})">保存修改</button></div></div>`;
+      })
       .join('')
   );
 }
@@ -1723,6 +1761,15 @@ async function generate() {
       err.requestId = reqId;
       throw err;
     }
+    state.scriptGenerationMeta = {
+      status: data.status || 'ok',
+      mode: data.mode || '',
+      requested_count: data.requested_count || Number(count),
+      generated_count: data.generated_count || (data.scripts || []).length,
+      failed_items: Array.isArray(data.failed_items) ? data.failed_items : [],
+      quality: data.quality || null,
+      reference_truncate_info: data.received?.reference_truncate_info || null
+    };
     state.scripts = (data.scripts || []).map(s => ({
       id: s.id ?? null,
       target: s.target || targetQuestion,
@@ -1730,7 +1777,8 @@ async function generate() {
       text: s.text || '',
       mode: s.mode || data.mode || 'mock',
       provider: s.provider || '',
-      model: s.model || ''
+      model: s.model || '',
+      quality_warnings: Array.isArray(s.quality_warnings) ? s.quality_warnings : []
     }));
     generating = false;
     if ($('generateBtn')) {
@@ -1740,10 +1788,16 @@ async function generate() {
     refreshGeneratedScriptsUI();
     const truncTip = data.received?.reference_truncated ? '（参考文档较长已自动截断）' : '';
     const modelTip = (data.models_used || []).join(', ');
+    const generatedCount = Number(data.generated_count || (data.scripts || []).length);
+    const requestedCount = Number(data.requested_count || count);
+    const partialTip = data.status === 'partial' ? `，已完成 ${generatedCount}/${requestedCount} 个版本` : '';
+    const qualityTip = data.quality?.warning_count ? `，有 ${data.quality.warning_count} 项需人工复核` : '';
     toast(
       data.mode === 'llm'
-        ? `脚本已生成（${modelTip}）${truncTip}`
-        : `后端模拟脚本已生成${truncTip}`
+        ? `脚本已生成（${modelTip}）${partialTip}${qualityTip}${truncTip}`
+        : data.mode === 'mock'
+          ? `后端模拟脚本已生成${partialTip}${qualityTip}${truncTip}`
+          : `脚本已生成${partialTip}${qualityTip}${truncTip}`
     );
   } catch (err) {
     generating = false;
@@ -1766,6 +1820,7 @@ async function generate() {
 
 function clearCurrentScripts() {
   state.scripts = [];
+  state.scriptGenerationMeta = null;
   refreshGeneratedScriptsUI();
 }
 
@@ -2405,6 +2460,7 @@ const diagState = {
   scriptVersion: 1,
   scriptApproved: false,
   scriptReview: null, // [{rule, loc, line_start, line_end, ok, status, why, advice}]
+  scriptMeta: null,
   scriptModel: '',
   scriptBusy: false,
   onlyIssuesScript: false,
@@ -2418,6 +2474,7 @@ const diagState = {
   videoTitle: '',
   videoApproved: false,
   videoReview: null, // [{rule, start, loc, ok, status, why, advice}]
+  videoMeta: null,
   videoCoverage: null, // {coverage_percent, valid_segments, total_segments, unavailable_intervals, audio_status, audio_notice, incomplete}
   videoModel: '',
   videoBusy: false,
@@ -2433,6 +2490,7 @@ function resetDiagnosisState() {
   diagState.scriptVersion = 1;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
+  diagState.scriptMeta = null;
   diagState.scriptModel = '';
   diagState.scriptBusy = false;
   diagState.onlyIssuesScript = false;
@@ -2446,6 +2504,7 @@ function resetDiagnosisState() {
   diagState.videoTitle = '';
   diagState.videoApproved = false;
   diagState.videoReview = null;
+  diagState.videoMeta = null;
   diagState.videoCoverage = null;
   diagState.videoModel = '';
   diagState.videoBusy = false;
@@ -2465,10 +2524,14 @@ function openScriptInDiagnosis(idx) {
   diagState.scriptVersion = 1;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
+  diagState.scriptMeta = null;
   diagState.onlyIssuesScript = false;
   diagState.shotItems = [];
   diagState.shotChecks = {};
   diagState.videoTitle = '';
+  diagState.videoMeta = null;
+  diagState.videoReview = null;
+  diagState.videoCoverage = null;
   go(5);
 }
 
@@ -2484,6 +2547,7 @@ function selectDiagnosisScript(val) {
   diagState.scriptVersion = 1;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
+  diagState.scriptMeta = null;
   diagState.onlyIssuesScript = false;
   diagState.shotItems = [];
   diagState.shotChecks = {};
@@ -2494,6 +2558,10 @@ function selectDiagnosisScript(val) {
 function onDiagDraftInput(val) {
   if (diagState.scriptApproved) return;
   diagState.scriptText = val;
+  diagState.scriptMeta = null;
+  diagState.videoMeta = null;
+  diagState.videoReview = null;
+  diagState.videoCoverage = null;
   if (diagState.scriptIndex >= 0 && state.scripts[diagState.scriptIndex]) {
     state.scripts[diagState.scriptIndex].text = val;
   }
@@ -2771,6 +2839,85 @@ function getScriptItemStatus(r) {
   return r?.ok ? 'pass' : 'issue';
 }
 
+function renderSkippedRulesDetailsHtml(skipped) {
+  if (!Array.isArray(skipped) || !skipped.length) return '';
+  const itemsHtml = skipped
+    .map(
+      s =>
+        `<li style="margin:3px 0"><strong>${esc(s.name || '未命名规则')}</strong>：${esc(
+          s.reason || '当前阶段无法核实'
+        )}${s.filename ? ` <span class="muted">（${esc(s.filename)}）</span>` : ''}</li>`
+    )
+    .join('');
+  return `<details style="margin-top:6px"><summary style="cursor:pointer">已跳过 ${skipped.length} 条当前阶段不适用或无法核实的规则（点击展开明细）</summary><ul style="margin:6px 0 0 18px;padding:0;font-size:12px;line-height:1.5">${itemsHtml}</ul></details>`;
+}
+
+function summarizeDiagCounts(rows) {
+  let issues = 0;
+  let optionals = 0;
+  let unverifiables = 0;
+  let passed = 0;
+  for (const r of rows) {
+    const st = getScriptItemStatus(r);
+    if (st === 'issue') issues += 1;
+    else if (st === 'optional') optionals += 1;
+    else if (st === 'unverifiable') unverifiables += 1;
+    else passed += 1;
+  }
+  return { issues, optionals, unverifiables, passed };
+}
+
+function renderDiagAdviceHtml(r, st) {
+  if (st === 'pass') return '<span class="pass">符合</span>';
+  if (st === 'optional') return `<span class="tag" style="margin-right:6px;">可选优化</span>${esc(r.advice)}`;
+  if (st === 'unverifiable') return `<span class="tag" style="margin-right:6px;">无法核实</span>${esc(r.advice)}`;
+  return esc(r.advice);
+}
+
+function renderPrioritySummaryHtml(rows, summary, isVideo) {
+  const issueRows = rows.filter(r => getScriptItemStatus(r) === 'issue');
+  if (!issueRows.length) return '';
+  const vetoCount =
+    summary && typeof summary.veto_issue_count === 'number'
+      ? summary.veto_issue_count
+      : issueRows.filter(r => r.level === 'veto').length;
+  const coreCount =
+    summary && typeof summary.core_issue_count === 'number'
+      ? summary.core_issue_count
+      : issueRows.length - vetoCount;
+  const actions = Array.isArray(summary?.priority_actions) && summary.priority_actions.length
+    ? summary.priority_actions
+    : issueRows.slice(0, 5);
+  const listHtml = actions
+    .slice(0, 5)
+    .map(a => {
+      const badge = a.level === 'veto' ? '<span class="tag" style="background:#fee2e2;color:#b91c1c;margin-right:4px">红线优先</span>' : '';
+      const locText = esc(a.loc || (isVideo ? '全片' : '全文'));
+      let locPart = `（${locText}）`;
+      if (!isVideo && a.line_start) {
+        locPart = `（<button type="button" class="link" style="padding:0;font-size:12px" onclick="locateScriptLines(${
+          Number(a.line_start) || 1
+        }, ${Number(a.line_end) || Number(a.line_start) || 1})">${locText}</button>）`;
+      } else if (isVideo && a.start !== null && a.start !== undefined && a.loc !== '全片' && a.loc !== '拟发布标题') {
+        locPart = `（<button type="button" class="link" style="padding:0;font-size:12px" onclick="seekDiagnosisVideo(${
+          Number(a.start) || 0
+        })">${locText}</button>）`;
+      }
+      return `<li style="margin:3px 0">${badge}<strong>${esc(a.rule || '')}</strong>${locPart}：${esc(a.advice || '')}</li>`;
+    })
+    .join('');
+  return `<div class="notice" style="margin:8px 0 10px;border-color:#fca5a5;background:#fef2f2;color:#7f1d1d"><strong>优先整改汇总：</strong>共 ${
+    issueRows.length
+  } 处必改项${vetoCount ? `（含 ${vetoCount} 项红线一票否决` + (coreCount ? `、${coreCount} 项核心规则）` : '）') : ''}，建议按以下顺序修改：<ol style="margin:6px 0 0 18px;padding:0;font-size:12px;line-height:1.55">${listHtml}</ol></div>`;
+}
+
+function renderRuleLevelBadge(level) {
+  if (level === 'veto') {
+    return '<span class="tag" style="background:#fee2e2;color:#b91c1c;margin-right:6px">红线</span>';
+  }
+  return '';
+}
+
 function renderScriptReviewPanel() {
   const rows = diagState.scriptReview;
   if (diagState.scriptBusy) {
@@ -2779,16 +2926,22 @@ function renderScriptReviewPanel() {
   if (!rows) {
     return `<div class="blank">${icon('doc')}<h2>脚本待诊断</h2><p class="muted">在左侧确认或粘贴脚本内容后，点击下方「开始脚本诊断」。</p></div>`;
   }
-  const issues = rows.filter(r => getScriptItemStatus(r) === 'issue').length;
-  const optionals = rows.filter(r => getScriptItemStatus(r) === 'optional').length;
-  const unverifiables = rows.filter(r => getScriptItemStatus(r) === 'unverifiable').length;
-  const passed = rows.filter(r => getScriptItemStatus(r) === 'pass').length;
+  const { issues, optionals, unverifiables, passed } = summarizeDiagCounts(rows);
   const visible = rows.filter(r => !diagState.onlyIssuesScript || getScriptItemStatus(r) === 'issue');
-  return `<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
+  const meta = diagState.scriptMeta || {};
+  const skipped = Array.isArray(meta.skipped_rules) ? meta.skipped_rules : [];
+  const metaNotice =
+    meta.save_warning || skipped.length
+      ? `<div class="notice" style="margin:8px 0">${meta.save_warning ? `<div>${esc(meta.save_warning)}</div>` : ''}${renderSkippedRulesDetailsHtml(
+          skipped
+        )}</div>`
+      : '';
+  const summaryHtml = renderPrioritySummaryHtml(rows, meta.summary || null, false);
+  return `${metaNotice}<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_脚本诊断报告.md', buildDiagMarkdown(false))">${icon(
     'collect'
-  )} 导出 .md</button></div></div><div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div>${summaryHtml}<div class="row filtersD"><button class="${
     !diagState.onlyIssuesScript ? 'chosen' : ''
   }" onclick="setDiagFilter(false, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesScript ? 'chosen' : ''
@@ -2803,17 +2956,10 @@ function renderScriptReviewPanel() {
             Number(r.line_end) || Number(r.line_start) || 1
           })">${esc(r.loc)}</button>`
         : `<span class="muted loc">${esc(r.loc)}</span>`;
-      const adviceHtml =
-        st === 'pass'
-          ? '<span class="pass">符合</span>'
-          : st === 'optional'
-            ? `<span class="tag" style="margin-right:6px;">可选优化</span>${esc(r.advice)}`
-            : st === 'unverifiable'
-              ? `<span class="tag" style="margin-right:6px;">无法核实</span>${esc(r.advice)}`
-              : esc(r.advice);
-      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locBtn}</td><td>${esc(
-        r.why
-      )}</td><td>${adviceHtml}</td></tr>`;
+      const adviceHtml = renderDiagAdviceHtml(r, st);
+      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${renderRuleLevelBadge(r.level)}${esc(
+        r.rule
+      )}</div>${locBtn}</td><td>${esc(r.why)}</td><td>${adviceHtml}</td></tr>`;
     })
     .join('')}</tbody></table></div>${
     diagState.onlyIssuesScript && !issues ? '<p class="empty">没有待修改项，全部核心与红线规则均已达标！</p>' : ''
@@ -2822,8 +2968,8 @@ function renderScriptReviewPanel() {
 
 async function runScriptDiagnosis() {
   if (diagState.scriptBusy) return;
-  const text = (diagState.scriptText || '').trim();
-  if (!text) {
+  const text = String(diagState.scriptText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!text.trim()) {
     toast('请先在左侧输入或选择待诊断的脚本');
     return;
   }
@@ -2843,9 +2989,23 @@ async function runScriptDiagnosis() {
       throw new Error(data.error || `诊断失败（HTTP ${resp.status}）`);
     }
     diagState.scriptReview = data.items || [];
+    diagState.scriptMeta = {
+      status: data.status || 'ok',
+      saved: data.saved !== false,
+      save_warning: data.save_warning || '',
+      checked_rules: Number(data.checked_rules || 0),
+      skipped_rules: Array.isArray(data.skipped_rules) ? data.skipped_rules : [],
+      summary: data.summary || null
+    };
     diagState.scriptModel = data.model || '';
     diagState.onlyIssuesScript = false;
-    toast(`脚本诊断完成（共检查 ${diagState.scriptReview.length} 项）`);
+    toast(
+      data.status === 'partial' && data.save_warning
+        ? data.save_warning
+        : `脚本诊断完成（共检查 ${diagState.scriptReview.length} 项）${
+            data.skipped_rules?.length ? `，另有 ${data.skipped_rules.length} 条规则将在后续阶段核查` : ''
+          }`
+    );
   } catch (err) {
     toast(err.message || '脚本诊断失败，请检查后端服务');
   } finally {
@@ -2881,20 +3041,25 @@ function extractScriptTitle(scriptText, linkedScript) {
 
 async function approveDiagScript() {
   if (!diagState.scriptText.trim()) return;
-  diagState.scriptApproved = true;
-  // 若关联了已入库脚本，同步将诊断页修订后的定稿正文写回数据库，避免刷新丢失
+  // 若关联了已入库脚本，必须先确认写回成功，再进入视频诊断，避免页面状态与历史记录不一致。
   const linked = diagState.scriptIndex >= 0 ? state.scripts[diagState.scriptIndex] : null;
   if (linked && linked.id !== null && linked.id !== undefined) {
     try {
-      await apiFetch('/api/scripts', {
+      const resp = await apiFetch('/api/scripts', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id: linked.id, text: diagState.scriptText })
       });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `定稿保存失败（HTTP ${resp.status}）`);
+      }
     } catch (e) {
-      // 同步失败不阻塞进入视频诊断
+      toast(e.message || '定稿保存失败，请重试；当前草稿尚未确认定稿');
+      return;
     }
   }
+  diagState.scriptApproved = true;
   // 编导确认进入视频诊断时，自动同步当前脚本标题至拟发布标题
   const syncedTitle = extractScriptTitle(diagState.scriptText, linked);
   if (syncedTitle) {
@@ -3004,6 +3169,10 @@ function loadScriptDiagHistory(idx) {
   diagState.scriptVersion = 1;
   diagState.scriptApproved = false;
   diagState.scriptReview = Array.isArray(rec.items) ? rec.items : [];
+  diagState.scriptMeta = null;
+  diagState.videoMeta = null;
+  diagState.videoReview = null;
+  diagState.videoCoverage = null;
   diagState.scriptModel = rec.model_used || '';
   diagState.onlyIssuesScript = false;
   diagState.shotItems = [];
@@ -3287,14 +3456,18 @@ function renderVideoReviewPanel() {
   if (!rows) {
     return `<div class="blank">${icon('video')}<h2>成片待诊断</h2><p class="muted">填写拟发布标题后，点击下方「开始视频诊断」启动全片抽帧 + 口播转写双轨 GEO 诊断。</p></div>`;
   }
-  const issues = rows.filter(r => getScriptItemStatus(r) === 'issue').length;
-  const optionals = rows.filter(r => getScriptItemStatus(r) === 'optional').length;
-  const unverifiables = rows.filter(r => getScriptItemStatus(r) === 'unverifiable').length;
-  const passed = rows.filter(r => getScriptItemStatus(r) === 'pass').length;
+  const { issues, optionals, unverifiables, passed } = summarizeDiagCounts(rows);
   const visible = rows.filter(r => !diagState.onlyIssuesVideo || getScriptItemStatus(r) === 'issue');
 
   const cov = diagState.videoCoverage;
+  const videoMeta = diagState.videoMeta || {};
+  const skipped = Array.isArray(videoMeta.skipped_rules) ? videoMeta.skipped_rules : [];
   let covWarnHtml = '';
+  if (videoMeta.save_warning || skipped.length) {
+    covWarnHtml += `<div class="notice" style="margin:8px 0">${
+      videoMeta.save_warning ? `<div>${esc(videoMeta.save_warning)}</div>` : ''
+    }${renderSkippedRulesDetailsHtml(skipped)}</div>`;
+  }
   if (cov && cov.incomplete) {
     const parts = [];
     if (Array.isArray(cov.unavailable_intervals) && cov.unavailable_intervals.length) {
@@ -3303,22 +3476,27 @@ function renderVideoReviewPanel() {
     if (cov.audio_status === 'unavailable' || cov.audio_status === 'incomplete') {
       parts.push(cov.audio_notice || '音频转写不完整或不可用');
     }
-    covWarnHtml = `<div style="margin:8px 0 10px;padding:8px 12px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb;color:#92400e;font-size:12px;line-height:1.6;"><strong>⚠️ 部分取证不完整：</strong>${esc(
-      parts.join('；') || '部分画面或音频取证失败，诊断结果仅供参考。'
+    covWarnHtml += `<div style="margin:8px 0 10px;padding:8px 12px;border:1px solid #f59e0b;border-radius:8px;background:#fffbeb;color:#92400e;font-size:12px;line-height:1.6;"><strong>⚠️ 部分取证不完整：</strong>${esc(
+      parts.join('；') || '部分画面或音频取证失败，相关规则不会被视为已验证。'
     )}</div>`;
   }
 
-  return `<div class="panelHead row between"><h2>${icon('doc')} GEO 视频诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(true))">${icon(
+  const sampling = cov?.sampling;
+  const samplingHtml = sampling
+    ? `<div class="muted small" style="margin:6px 0 10px">取证范围：按 ${Number(sampling.window_seconds) || 10} 秒窗口、约 ${Number(sampling.fps) || 1} fps 抽样；覆盖率按有效窗口统计，不等同于逐帧核验。</div>`
+    : '';
+  const summaryHtml = renderPrioritySummaryHtml(rows, videoMeta.summary || null, true);
+  return `${samplingHtml}<div class="panelHead row between"><h2>${icon('doc')} GEO 视频诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(true))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_视频诊断报告.md', buildDiagMarkdown(true))">${icon(
     'collect'
-  )} 导出 .md</button></div></div>${covWarnHtml}<div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div>${covWarnHtml}${summaryHtml}<div class="row filtersD"><button class="${
     !diagState.onlyIssuesVideo ? 'chosen' : ''
   }" onclick="setDiagFilter(true, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesVideo ? 'chosen' : ''
   }" onclick="setDiagFilter(true, true)"><i class="dot warn"></i>建议修改 ${issues}</button>${
     optionals ? `<span class="muted">可选优化 ${optionals}</span>` : ''
-  }${unverifiables ? `<span class="muted">无法核实 ${unverifiables}</span>` : ''}<span><i class="dot"></i>符合 ${passed}</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
+  }${unverifiables ? `<span class="muted">无法核实 ${unverifiables}</span>` : ''}<span><i class="dot"></i>符合 ${passed}</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明与证据依据</th><th>修改建议</th></tr></thead><tbody>${visible
     .map(r => {
       const st = getScriptItemStatus(r);
       const dotCls = st === 'issue' ? 'warn' : '';
@@ -3328,17 +3506,21 @@ function renderVideoReviewPanel() {
         : `<button class="link loc" onclick="seekDiagnosisVideo(${Number(r.start) || 0})">${icon('play')}${esc(
             r.loc
           )}</button>`;
-      const adviceHtml =
-        st === 'pass'
-          ? '<span class="pass">符合</span>'
-          : st === 'optional'
-            ? `<span class="tag" style="margin-right:6px;">可选优化</span>${esc(r.advice)}`
-            : st === 'unverifiable'
-              ? `<span class="tag" style="margin-right:6px;">无法核实</span>${esc(r.advice)}`
-              : esc(r.advice);
-      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(r.rule)}</div>${locHtml}</td><td>${esc(
-        r.why
-      )}</td><td>${adviceHtml}</td></tr>`;
+      const adviceHtml = renderDiagAdviceHtml(r, st);
+      const evidenceList = Array.isArray(r.evidence) ? r.evidence : [];
+      const evidenceHtml = evidenceList.length
+        ? `<details style="margin-top:6px;font-size:12px;color:#4b5563"><summary style="cursor:pointer;color:#6b7280">查看取证依据（${evidenceList.length} 条）</summary><ul style="margin:4px 0 0 16px;padding:0;line-height:1.5">${evidenceList
+            .map(
+              e =>
+                `<li><span class="muted">[${esc(e.timecode || '')} · ${esc(
+                  e.channel_label || e.channel || '证据'
+                )}]</span> ${esc(e.text || '')}</li>`
+            )
+            .join('')}</ul></details>`
+        : '';
+      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${renderRuleLevelBadge(r.level)}${esc(
+        r.rule
+      )}</div>${locHtml}</td><td>${esc(r.why)}${evidenceHtml}</td><td>${adviceHtml}</td></tr>`;
     })
     .join('')}</tbody></table></div>${
     diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待修改项，核心与红线规则均已达标！</p>' : ''
@@ -3362,6 +3544,7 @@ function pickDiagnosisVideo(file) {
   diagState.videoSeconds = 0;
   diagState.videoApproved = false;
   diagState.videoReview = null;
+  diagState.videoMeta = null;
   diagState.videoCoverage = null;
   // 保留已从脚本同步或用户手填的拟发布标题；仅为空时按「脚本标题 → 有意义的中文文件名」自动补齐
   if (!String(diagState.videoTitle || '').trim()) {
@@ -3390,6 +3573,7 @@ function clearDiagnosisVideo() {
   diagState.videoTitle = '';
   diagState.videoSeconds = 0;
   diagState.videoReview = null;
+  diagState.videoMeta = null;
   diagState.videoCoverage = null;
   diagState.videoApproved = false;
   render();
@@ -3450,10 +3634,20 @@ async function runVideoDiagnosis() {
       throw new Error(data.error || `视频诊断失败（HTTP ${resp.status}）`);
     }
     diagState.videoReview = data.items || [];
+    diagState.videoMeta = {
+      status: data.status || 'ok',
+      saved: data.saved !== false,
+      save_warning: data.save_warning || '',
+      checked_rules: Number(data.checked_rules || 0),
+      skipped_rules: Array.isArray(data.skipped_rules) ? data.skipped_rules : [],
+      summary: data.summary || null
+    };
     diagState.videoCoverage = data.coverage || null;
     diagState.videoModel = data.model || '';
     diagState.onlyIssuesVideo = false;
-    if (data.coverage && data.coverage.incomplete) {
+    if (data.save_warning) {
+      toast(data.save_warning);
+    } else if (data.coverage && data.coverage.incomplete) {
       toast(`视频诊断完成（存在部分取证缺失，请留意顶部提示）`);
     } else {
       toast(`视频诊断完成（共检查 ${diagState.videoReview.length} 项）`);

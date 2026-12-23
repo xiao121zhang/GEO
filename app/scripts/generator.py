@@ -10,12 +10,18 @@ import re
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
 import config
 from app.core.llm_client import AuditModelError, complete_model_async
 from app.core.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
 from app.documents.doc_parser import MAX_DOC_CHARS, extract_document_text
-from app.scripts.prompts import SCRIPT_FRAMEWORKS, SCRIPT_SYSTEM_PROMPT, build_script_user_prompt
+from app.scripts.prompts import (
+    SCRIPT_FRAMEWORKS,
+    SCRIPT_SYSTEM_PROMPT,
+    build_script_user_prompt,
+    get_duration_word_bounds,
+)
 from app.documents.reference_compiler import compile_reference_async
 from app.documents.rule_compiler import format_rules_for_stage
 from app.core.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
@@ -174,7 +180,9 @@ def parse_rules_json(raw: str) -> list[str]:
     return result
 
 
-def _merge_reference(reference_text: str, file_text: str, filename: str) -> tuple[str, bool]:
+def _merge_reference_with_info(
+    reference_text: str, file_text: str, filename: str
+) -> tuple[str, bool, dict[str, Any] | None]:
     text = reference_text.strip()
     ftext = file_text.strip()
     if not ftext:
@@ -189,15 +197,24 @@ def _merge_reference(reference_text: str, file_text: str, filename: str) -> tupl
         merged = f"{text}\n\n【附件参考资料：{filename}】\n{ftext}"
 
     truncated = False
+    truncate_info: dict[str, Any] | None = None
     if len(merged) > MAX_DOC_CHARS:
         truncated = True
         original_len = len(merged)
+        omitted = merged[MAX_DOC_CHARS:].strip()
+        omitted_preview = re.sub(r"\s+", " ", omitted)[:80]
+        truncate_info = {
+            "original_chars": original_len,
+            "kept_chars": MAX_DOC_CHARS,
+            "dropped_chars": original_len - MAX_DOC_CHARS,
+            "omitted_preview": omitted_preview,
+        }
         logger.warning("合并后的参考资料共 %d 字超过上限 %d，已自动截断", original_len, MAX_DOC_CHARS)
         merged = (
             merged[:MAX_DOC_CHARS].rstrip()
             + f"\n\n[注：参考资料总计 {original_len} 字，已截断至前 {MAX_DOC_CHARS} 字以防超出模型上下文上限]"
         )
-    return merged, truncated
+    return merged, truncated, truncate_info
 
 
 def _prepare_llm_request(
@@ -415,6 +432,69 @@ def _check_cross_version_similarity(scripts: list[dict]) -> list[tuple[int, int,
     return overlaps
 
 
+def _normalize_match_text(text: str) -> str:
+    """去除常见中英文标点与空白，用于提问词保留等容错比对。"""
+    return re.sub(r"[\s？?！!。，,、；;：:（）()「」“”\"'【】\[\]]+", "", str(text or "")).lower()
+
+
+_SCRIPT_CLAIM_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:%|％|亿|万|倍|dB|Hz|mAh|GB|TB|W|kW|mm|cm|mg|ml|mL|CFU|cfu)"
+)
+
+
+def _quality_check_script(
+    text: str,
+    *,
+    target_question: str = "",
+    duration: str = "60秒",
+    reference: str = "",
+    requirements: str = "",
+) -> list[dict[str, Any]]:
+    """对模型输出做不改写内容的确定性检查，返回警告而不是阻断生成。"""
+    warnings: list[dict[str, Any]] = []
+    raw = str(text or "")
+    body = _extract_spoken_body(raw)
+    if not re.search(r"脚本正文[：:]", raw):
+        warnings.append({"type": "missing_spoken_body", "message": "未识别到脚本正文分区，请人工核对输出格式。"})
+    tq = target_question.strip()
+    if tq and tq not in raw and _normalize_match_text(tq) not in _normalize_match_text(raw):
+        warnings.append({"type": "target_question_not_preserved", "message": "发布文案或标题未原样保留本次提问词，请人工核对。"})
+    measured = len(re.sub(r"[^\w\u4e00-\u9fff]+", "", body, flags=re.UNICODE))
+    min_chars, max_chars = get_duration_word_bounds(duration)
+    if measured < min_chars or measured > max_chars:
+        warnings.append(
+            {
+                "type": "spoken_length_out_of_range",
+                "message": f"口播正文约 {measured} 字，建议范围为 {min_chars}～{max_chars} 字。",
+                "actual": measured,
+                "min": min_chars,
+                "max": max_chars,
+            }
+        )
+    if reference.strip():
+        source_pool = f"{reference}\n{requirements}\n{tq}"
+        source_nums = {
+            re.sub(r"\s+", "", m.group(0)).replace("％", "%").lower()
+            for m in _SCRIPT_CLAIM_NUM_RE.finditer(source_pool)
+        }
+        unmatched: list[str] = []
+        for m in _SCRIPT_CLAIM_NUM_RE.finditer(body):
+            tok_raw = m.group(0).strip()
+            tok_norm = re.sub(r"\s+", "", tok_raw).replace("％", "%").lower()
+            if tok_norm not in source_nums and tok_raw not in unmatched:
+                unmatched.append(tok_raw)
+        if unmatched:
+            sample = "、".join(unmatched[:4])
+            warnings.append(
+                {
+                    "type": "unverified_numbers",
+                    "message": f"脚本正文包含参考资料中未直接出现的参数/数值（{sample}），请核对是否准确。",
+                    "values": unmatched[:6],
+                }
+            )
+    return warnings
+
+
 async def generate_scripts_async(
     fields: dict[str, str],
     files: dict[str, dict],
@@ -466,12 +546,22 @@ async def generate_scripts_async(
             parsed_doc["truncated"],
         )
 
-    merged_reference, merged_truncated = _merge_reference(
+    merged_reference, merged_truncated, truncate_info = _merge_reference_with_info(
         reference_text,
         parsed_doc["text"] if parsed_doc else "",
         parsed_doc["filename"] if parsed_doc else "",
     )
     reference_truncated = bool((parsed_doc and parsed_doc["truncated"]) or merged_truncated)
+    if reference_truncated and truncate_info is None and parsed_doc:
+        truncate_info = {
+            "original_chars": int(parsed_doc.get("original_char_count") or parsed_doc.get("char_count") or len(merged_reference)),
+            "kept_chars": int(parsed_doc.get("char_count") or len(merged_reference)),
+            "dropped_chars": max(
+                0,
+                int(parsed_doc.get("original_char_count") or 0) - int(parsed_doc.get("char_count") or 0),
+            ),
+            "omitted_preview": "",
+        }
 
     if not merged_reference:
         raise ValueError("请填写参考资料或上传参考资料文件")
@@ -481,24 +571,36 @@ async def generate_scripts_async(
 
     model_chain = config.get_model_chain("text")
     use_live_pipeline = bool(model_chain) and (_call_llm_script_async is _ORIG_CALL_LLM_ASYNC)
+    if not model_chain and not config.is_test_runtime():
+        raise RuntimeError("脚本生成模型未配置或当前不可用，无法生成真实脚本")
 
     # 进程级幂等防重（仅真实生产链路启用，避免连点重复跑整批 LLM）
     inflight_key = ""
     if use_live_pipeline:
+        reference_digest = hashlib.sha256(merged_reference.encode("utf-8")).hexdigest()
+        rules_digest = hashlib.sha256(
+            json.dumps(
+                [
+                    {"filename": d.get("filename", ""), "content": d.get("markdown_text", "")}
+                    for d in rule_docs
+                ],
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
         sig = hashlib.sha256(
             json.dumps(
                 [
                     uid,
                     tid,
                     target_question,
-                    merged_reference[:4000],
-                    len(merged_reference),
+                    reference_digest,
                     requirements,
                     duration,
                     script_type,
                     count,
                     rules_list,
-                    [d["filename"] for d in rule_docs],
+                    rules_digest,
                 ],
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -671,6 +773,13 @@ async def generate_scripts_async(
                 )
 
             text = normalize_script_output(text, reference=effective_reference)
+            quality_warnings = _quality_check_script(
+                text,
+                target_question=target_question,
+                duration=duration,
+                reference=merged_reference,
+                requirements=requirements,
+            )
 
             return {
                 "status": "passed",
@@ -681,6 +790,7 @@ async def generate_scripts_async(
                 "mode": item_mode,
                 "provider": item_provider,
                 "model": item_model,
+                "quality_warnings": quality_warnings,
             }
 
         with call_batch(
@@ -721,10 +831,31 @@ async def generate_scripts_async(
 
         # 跨版本查重（<5ms）
         overlaps = _check_cross_version_similarity(scripts)
+        overlap_entries: list[dict[str, Any]] = []
         if overlaps:
             logger.warning("检测到多版本脚本正文高度雷同: task=%s overlaps=%s", tid, overlaps)
+            for idx_a, idx_b, sim in overlaps:
+                pct = int(round(sim * 100))
+                overlap_entries.append({"a": idx_a, "b": idx_b, "similarity": sim})
+                for target_idx, other_idx in ((idx_a - 1, idx_b), (idx_b - 1, idx_a)):
+                    if 0 <= target_idx < len(scripts):
+                        scripts[target_idx].setdefault("quality_warnings", []).append(
+                            {
+                                "type": "cross_version_similar",
+                                "message": f"与第 {other_idx} 版口播正文相似度达 {pct}%，建议人工调整表达角度。",
+                                "other_index": other_idx,
+                                "similarity": sim,
+                            }
+                        )
 
-        overall_mode = "llm" if scripts and all(s["mode"] == "llm" for s in scripts) else "mock"
+        modes = {str(s.get("mode") or "") for s in scripts}
+        if modes == {"llm"}:
+            overall_mode = "llm"
+        elif modes == {"mock"}:
+            overall_mode = "mock"
+        else:
+            overall_mode = "mixed"
+        quality_warning_count = sum(len(s.get("quality_warnings") or []) for s in scripts)
         used_providers: list[str] = []
         for s in scripts:
             tag = f"{s['provider']}:{s['model']}"
@@ -750,15 +881,27 @@ async def generate_scripts_async(
         logger.info("脚本保存完成: task=%s requested=%d generated=%d saved=%d", tid, count, len(scripts), len(saved_ids))
         return {
             "ok": True,
+            "status": "partial" if failed_items else "ok",
             "task_id": tid,
             "mode": overall_mode,
             "models_used": used_providers,
             "saved_ids": saved_ids,
+            "requested_count": count,
+            "generated_count": len(scripts),
+            "failed_count": len(failed_items),
+            "failed_items": failed_items,
+            "quality": {
+                "warning_count": quality_warning_count,
+                "scripts_with_warnings": sum(1 for s in scripts if s.get("quality_warnings")),
+                "overlaps": overlap_entries,
+                "needs_manual_review": bool(quality_warning_count or failed_items or overall_mode != "llm"),
+            },
             "received": {
                 "target_question": target_question,
                 "has_reference_file": bool(ref_file),
                 "reference_filename": parsed_doc["filename"] if parsed_doc else None,
                 "reference_truncated": reference_truncated,
+                "reference_truncate_info": truncate_info,
                 "duration": duration,
                 "script_type": script_type,
                 "count": count,

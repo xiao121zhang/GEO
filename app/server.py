@@ -15,8 +15,11 @@ from datetime import datetime, timezone
 import json
 import logging
 import math
+import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 import uuid
@@ -43,6 +46,7 @@ from app.documents.doc_parser import extract_document_text, parse_rules_from_doc
 from app.documents.reference_compiler import schedule_reference_prewarm
 from app.core.runtime import (
     get_doc_semaphore,
+    get_video_semaphore,
     get_request_id,
     log_ref,
     reset_request_id,
@@ -144,6 +148,33 @@ async def _read_upload_limited(upload: StarletteUploadFile, max_bytes: int, limi
             raise ValueError(f"上传的文件超过 {limit_label} 限制")
         buf.extend(chunk)
     return bytes(buf)
+
+
+async def _stream_upload_to_tempfile(
+    upload: StarletteUploadFile,
+    max_bytes: int,
+    limit_label: str,
+    suffix: str = ".mp4",
+) -> Path:
+    """按 1MB 分块将大视频流式写入临时文件并校验大小上限，避免 200MB 视频常驻内存。"""
+    safe_suffix = suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", suffix or "") else ".mp4"
+    fd, tmp_name = tempfile.mkstemp(prefix="geo_upload_", suffix=safe_suffix)
+    tmp_path = Path(tmp_name)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"上传的文件超过 {limit_label} 限制")
+                await asyncio.to_thread(fh.write, chunk)
+        return tmp_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
@@ -1066,6 +1097,7 @@ async def api_diagnose_video(request: Request):
     max_video_bytes = MAX_VIDEO_UPLOAD_BYTES
 
     form = None
+    tmp_video_path: Path | None = None
     try:
         if "multipart/form-data" not in content_type:
             raise ValueError("视频诊断需上传完整视频文件（multipart/form-data）")
@@ -1082,16 +1114,21 @@ async def api_diagnose_video(request: Request):
 
         form = await request.form()
         fields: dict[str, str] = {}
-        video_file: dict | None = None
+        video_filename = ""
         for key, val in form.multi_items():
             if isinstance(val, StarletteUploadFile):
-                if val.filename and key in ("video_file", "file"):
-                    data = await _read_upload_limited(val, max_video_bytes, "200MB")
-                    video_file = {"filename": val.filename, "content": data}
+                if val.filename and key in ("video_file", "file") and tmp_video_path is None:
+                    video_filename = val.filename
+                    tmp_video_path = await _stream_upload_to_tempfile(
+                        val,
+                        max_video_bytes,
+                        "200MB",
+                        suffix=Path(val.filename).suffix.lower() or ".mp4",
+                    )
             else:
                 fields[key] = str(val)
 
-        if not video_file:
+        if tmp_video_path is None:
             raise ValueError("缺少上传视频字段：video_file")
         task_id = _extract_task_id(request, fields.get("task_id", ""))
         duration_sec = _parse_video_duration(fields.get("duration"), 60.0)
@@ -1105,16 +1142,17 @@ async def api_diagnose_video(request: Request):
             except json.JSONDecodeError:
                 extra_rules = [line.strip() for line in extra_rules_raw.splitlines() if line.strip()]
 
-        res = await diagnose_video_async(
-            title=fields.get("title", ""),
-            filename=video_file["filename"],
-            duration_sec=duration_sec,
-            script_text=fields.get("script_text", ""),
-            video_bytes=video_file["content"],
-            extra_rules=extra_rules,
-            task_id=task_id,
-            user_id=user["username"],
-        )
+        async with get_video_semaphore():
+            res = await diagnose_video_async(
+                title=fields.get("title", ""),
+                filename=video_filename,
+                duration_sec=duration_sec,
+                script_text=fields.get("script_text", ""),
+                video_path=tmp_video_path,
+                extra_rules=extra_rules,
+                task_id=task_id,
+                user_id=user["username"],
+            )
         return _json_resp(res, status_code=200)
     except (ValueError, json.JSONDecodeError) as exc:
         logger.warning("视频诊断参数校验失败: task=%s type=%s", task_id, type(exc).__name__)
@@ -1141,6 +1179,8 @@ async def api_diagnose_video(request: Request):
     finally:
         if form is not None:
             await form.close()
+        if tmp_video_path is not None:
+            tmp_video_path.unlink(missing_ok=True)
 
 
 @fastapi_app.post("/api/diagnosis/shooting-sheet")
