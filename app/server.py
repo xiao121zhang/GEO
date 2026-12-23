@@ -39,7 +39,8 @@ from app.core.auth import (
     verify_access_token,
     verify_password,
 )
-from app.diagnosis.diagnoser import diagnose_script_async, diagnose_video_async, generate_shooting_sheet_async
+from app.diagnosis.diagnoser import diagnose_script_async, generate_shooting_sheet_async
+from app.diagnosis.video import diagnose_video_file_async
 from app.questions.recommender import QuestionRecommendationError, recommend_questions_async, sync_questions_async
 from app.documents.rule_compiler import compile_rules_async, summarize_compiled_rules
 from app.documents.doc_parser import extract_document_text, parse_rules_from_document
@@ -1143,10 +1144,9 @@ async def api_diagnose_video(request: Request):
                 extra_rules = [line.strip() for line in extra_rules_raw.splitlines() if line.strip()]
 
         async with get_video_semaphore():
-            res = await diagnose_video_async(
+            res = await diagnose_video_file_async(
                 title=fields.get("title", ""),
                 filename=video_filename,
-                duration_sec=duration_sec,
                 script_text=fields.get("script_text", ""),
                 video_path=tmp_video_path,
                 extra_rules=extra_rules,

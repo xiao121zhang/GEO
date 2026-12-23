@@ -1,0 +1,65 @@
+/* 新原型：7步流程条、脚本诊断与视频诊断样式 */
+.track {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 15px 20px;
+  margin: 16px 0;
+  background: white;
+  border: 1px solid #e2e8f2;
+  border-radius: 12px;
+  overflow-x: auto;
+}
+
+.stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: none;
+  color: #67768e;
+  font-size: 13px;
+  border: none;
+  padding: 4px 2px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.stop b {
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  background: #f1f4f9;
+  color: #697991;
+  font: 600 12px Arial, sans-serif;
+  display: grid;
+  place-items: center;
+}
+
+.stop.on {
+  font-weight: 650;
+  color: #2361df;
+}
+
+.stop.on b {
+  background: #2361df;
+  color: #fff;
+  box-shadow: 0 0 0 4px #eaf1ff;
+}
+
+.stop.disabled {
+  color: #aeb8c7;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.stop.disabled b {
+  background: #f3f5f8;
+  color: #b4becc;
+}
+
+.track em {
+  height: 1px;
+  background: #dce4f1;
+  flex: 1;
+  min-width: 10px;
+}

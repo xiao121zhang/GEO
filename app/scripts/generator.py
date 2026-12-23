@@ -27,11 +27,11 @@ from app.documents.rule_compiler import format_rules_for_stage
 from app.core.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
 from app.core.storage import (
     list_rule_documents,
-    normalize_task_id,
     normalize_user_id,
     save_generated_scripts,
     save_rule_document,
 )
+from app.core.task_scope import normalize_task_id
 
 logger = logging.getLogger(__name__)
 

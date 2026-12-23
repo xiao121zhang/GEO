@@ -1,0 +1,262 @@
+.scope {
+  padding: 11px 18px;
+  margin: 0 0 16px;
+  background: white;
+  border: 1px solid #e2e8f2;
+  border-radius: 12px;
+}
+
+.scope label {
+  font-size: 13px;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.scope select {
+  width: auto;
+  max-width: min(380px, 42vw);
+  font-size: 13px;
+  padding: 7px 12px;
+}
+
+.columns {
+  display: grid;
+  grid-template-columns: minmax(240px, 34fr) minmax(0, 66fr);
+  gap: 16px;
+  align-items: stretch;
+}
+
+.columns .card {
+  margin: 0;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.panelHead {
+  margin-bottom: 14px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.panelHead h2 {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.panelHead h2 .ico {
+  color: #2361df;
+}
+
+#diagDraft {
+  min-height: 360px;
+  flex: auto;
+  resize: vertical;
+  width: 100%;
+  line-height: 1.9;
+  font-size: 14px;
+  border: 1px solid #e0e7f0;
+  padding: 13px 14px;
+  background: #fbfcfe;
+}
+
+.editorFoot {
+  margin-top: 11px;
+}
+
+.filtersD {
+  gap: 9px;
+  color: #67768e;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+
+.filtersD button {
+  border: 1px solid transparent;
+  font-size: 12px;
+  background: #f5f7fa;
+  padding: 5px 10px;
+  color: #56657c;
+}
+
+.filtersD button.chosen {
+  color: #2361df;
+  background: #edf3ff;
+  border-color: #d9e7ff;
+  font-weight: 600;
+}
+
+.dot {
+  background: #14a779;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: 1px;
+  flex: none;
+}
+
+.dot.warn {
+  background: #ed953a;
+}
+
+.checksWrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.checks {
+  font-size: 13px;
+  line-height: 1.65;
+  color: #35435d;
+  table-layout: fixed;
+  min-width: 520px;
+}
+
+.checks th {
+  color: #53637d;
+  font-size: 12px;
+  padding: 10px;
+  background: #f4f7fb;
+}
+
+.checks th:first-child {
+  width: 26%;
+}
+
+.checks th:nth-child(2) {
+  width: 34%;
+}
+
+.checks td {
+  padding: 12px 10px;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.ruleTitle {
+  display: flex;
+  align-items: baseline;
+  font-weight: 600;
+  color: #263953;
+}
+
+.loc {
+  font-size: 12px;
+  margin: 4px 0 0 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pass {
+  font-size: 12px;
+  color: #07835d;
+  background: #e8f8f1;
+  padding: 3px 9px;
+  border-radius: 5px;
+  display: inline-block;
+}
+
+.apply {
+  display: inline-block;
+  font-size: 12px;
+  margin-top: 6px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: #ecf3ff;
+}
+
+.footnote {
+  margin-top: auto;
+  padding-top: 14px;
+  color: #70809a;
+  font-size: 12px;
+}
+
+#bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 15px;
+  padding: 13px 18px;
+  background: white;
+  border: 1px solid #e2e8f2;
+  border-radius: 12px;
+  position: sticky;
+  bottom: 10px;
+  box-shadow: 0 4px 17px rgba(22, 49, 101, 0.06);
+  z-index: 2;
+}
+
+.blank {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 330px;
+  text-align: center;
+  flex: auto;
+  gap: 12px;
+}
+
+.blank > .ico,
+.drop > .ico {
+  height: 48px;
+  width: 48px;
+  color: #2361df;
+  padding: 10px;
+  background: #eaf1ff;
+  border-radius: 13px;
+}
+
+.drop {
+  background: #f8fbff;
+  border: 1.5px dashed #9bbcf8;
+  border-radius: 12px;
+  text-align: center;
+  padding: 48px 20px;
+  margin: 14px 0;
+  cursor: pointer;
+}
+
+.drop:hover,
+.drop.over {
+  background: #eff5ff;
+  border-color: #2361df;
+}
+
+#screen {
+  border-radius: 9px;
+  overflow: hidden;
+  background: #102140;
+}
+
+#screen video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+}
+
+.fileRow {
+  font-size: 12px;
+  color: #67768e;
+  padding: 10px 0 4px;
+}
+
+.scriptPreview {
+  white-space: pre-wrap;
+  background: #f7f9fc;
+  border-radius: 8px;
+  line-height: 1.8;
+  margin-top: 10px;
+  padding: 14px;
+  font-size: 13px;
+}

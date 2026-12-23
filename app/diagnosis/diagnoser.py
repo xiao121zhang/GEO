@@ -1,4 +1,4 @@
-"""GEO 脚本诊断引擎（带行号定位、4 级 JSON 自愈、防提示注入、四态分类）与视频诊断统一入口。"""
+"""GEO 脚本诊断引擎（带行号定位、4 级 JSON 自愈、防提示注入、四态分类）。"""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ import time
 from typing import Any
 
 from app.core.llm_client import request_audit_json
-from app.scripts.prompts import wrap_xml_block
+from app.core.prompt_text import wrap_xml_block
 from app.documents.rule_compiler import (
     _SCRIPT_UNCONTROLLABLE_RE,
     extract_rule_levels,
     format_rules_for_stage,
 )
 from app.core.runtime import log_ref, track_event
-from app.core.storage import list_rule_documents, normalize_task_id, normalize_user_id, save_script_diagnosis
-from app.diagnosis.video_pipeline import diagnose_video_file_async
+from app.core.storage import list_rule_documents, normalize_user_id, save_script_diagnosis
+from app.core.task_scope import normalize_task_id
 
 logger = logging.getLogger(__name__)
 
@@ -649,30 +649,3 @@ async def diagnose_script_async(
         "summary": summary,
         "items": items,
     }
-
-
-async def diagnose_video_async(
-    *,
-    title: str,
-    filename: str = "",
-    duration_sec: float = 60.0,
-    script_text: str = "",
-    video_bytes: bytes | None = None,
-    video_path: Any = None,
-    extra_rules: list[str] | None = None,
-    task_id: str | None = None,
-    user_id: str | None = None,
-) -> dict[str, Any]:
-    """视频诊断统一入口：统一走完整视频双轨取证 + 纯文本终审。"""
-    if not video_bytes and video_path is None:
-        raise ValueError("请先上传完整的视频文件后再进行视频诊断")
-    return await diagnose_video_file_async(
-        video_bytes=video_bytes,
-        video_path=video_path,
-        filename=filename,
-        title=title,
-        script_text=script_text,
-        extra_rules=extra_rules,
-        task_id=task_id,
-        user_id=user_id,
-    )

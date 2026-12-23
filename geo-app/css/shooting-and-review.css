@@ -1,0 +1,303 @@
+/* 新原型增强：规则来源标签、拍摄执行清单双栏布局与人工核对状态 */
+.stop small {
+  color: #8c98ac;
+  font-size: 10px;
+  font-weight: 400;
+  margin-left: 2px;
+}
+
+.tag.systemTag,
+.tag.uploadTag {
+  border: 0;
+  line-height: 1.6;
+  vertical-align: middle;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.tag.uploadTag {
+  background: #e7f8f3;
+  color: #107966;
+}
+
+.tag.systemTag {
+  background: #edf3ff;
+  color: #245abc;
+}
+
+.dot.pending {
+  background: #9160d8;
+}
+
+.manualFlag {
+  color: #7b51b1;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.customMark {
+  display: inline-block;
+  background: #e8f8f4;
+  color: #117e66;
+  border-radius: 4px;
+  margin: 4px 0 0 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.reqText {
+  font-weight: 600;
+  color: #243957;
+  margin-bottom: 4px;
+}
+
+.ruleLine {
+  padding: 11px 0;
+  border-bottom: 1px solid #edf1f6;
+}
+
+.ruleLine:last-child {
+  border-bottom: 0;
+}
+
+.ruleLine p {
+  margin: 5px 0 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #4c5d77;
+  overflow-wrap: anywhere;
+}
+
+.production {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.production .card {
+  margin: 0;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.production .panelHead {
+  min-height: 44px;
+  align-items: flex-start;
+}
+
+.production .blank {
+  flex: 1;
+  min-height: 240px;
+}
+
+.production .drop {
+  flex: 1;
+  min-height: 240px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px 20px;
+  margin: 0 0 12px;
+}
+
+.production .drop h2,
+.production .drop p {
+  margin: 0;
+}
+
+.production .uploadCard > p.small {
+  margin: 0;
+}
+
+.shotProgress {
+  background: #f4f8fe;
+  padding: 11px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: #405678;
+}
+
+.shotProgress .bar {
+  width: 52%;
+  height: 6px;
+  margin: 0;
+}
+
+.shotList {
+  max-height: 50vh;
+  overflow: auto;
+  margin-top: 4px;
+}
+
+.shotRow {
+  display: flex;
+  gap: 11px;
+  padding: 14px 7px 14px 2px;
+  border-bottom: 1px solid #edf1f6;
+  align-items: flex-start;
+}
+
+.shotRow input[type='checkbox'] {
+  flex: none;
+  margin-top: 4px;
+  accent-color: #2867e8;
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.shotRow > div {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.shotRow label {
+  cursor: pointer;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #22344e;
+  display: inline;
+}
+
+.shotRow .tag {
+  margin-left: 6px;
+}
+
+.shotRow p {
+  margin: 5px 0 0;
+  color: #52637d;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.shotRow p.shotAction {
+  color: #1c498e;
+}
+
+.shotRow details {
+  margin-top: 7px;
+}
+
+.shotRow summary {
+  font-size: 12px;
+  color: #536e93;
+  cursor: pointer;
+}
+
+.shotLinks {
+  margin: 14px 0 6px;
+  gap: 14px;
+}
+
+.diagSummaryBox {
+  background: #f7faff;
+  border: 1px solid #dde8fb;
+  border-radius: 9px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #2c3e58;
+}
+
+.diagSummaryBox > div + div {
+  margin-top: 6px;
+}
+
+.diagLeverage ul {
+  margin: 4px 0 0 18px;
+  padding: 0;
+}
+
+.diagLeverage li {
+  margin: 2px 0;
+}
+
+.evidenceQuote {
+  font-size: 12px;
+  color: #466085;
+  background: #f3f7fd;
+  border-left: 2px solid #8eb3f3;
+  padding: 4px 8px;
+  border-radius: 0 5px 5px 0;
+  margin-bottom: 6px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 1120px) {
+  .columns,
+  .production {
+    grid-template-columns: 1fr;
+  }
+
+  .production .uploadCard {
+    position: static;
+  }
+
+  .shotList {
+    max-height: 360px;
+  }
+}
+
+@media (max-width: 850px) {
+  .track {
+    gap: 6px;
+    padding: 10px 12px;
+  }
+
+  .stop {
+    gap: 5px;
+    font-size: 12px;
+  }
+
+  .stop b {
+    width: 20px;
+    height: 20px;
+    font-size: 11px;
+  }
+
+  .track em {
+    min-width: 6px;
+  }
+
+  .scope {
+    padding: 10px 12px;
+  }
+
+  .scope select {
+    max-width: 100%;
+  }
+
+  .checks {
+    font-size: 12px;
+    min-width: 460px;
+  }
+
+  .checks th,
+  .checks td {
+    padding: 9px 7px;
+  }
+
+  .checks th:first-child {
+    width: 28%;
+  }
+
+  .checks th:nth-child(2) {
+    width: 37%;
+  }
+
+  #bottom {
+    flex-wrap: wrap;
+    padding: 11px 12px;
+  }
+}

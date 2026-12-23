@@ -1,0 +1,42 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font: 14px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft Yahei", sans-serif;
+  color: #202b40;
+  background: #f5f7fb;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 1px solid #dce3ed;
+  background: white;
+  border-radius: 7px;
+  padding: 9px 15px;
+  color: #39465b;
+}
+
+button:hover {
+  border-color: #3878ed;
+  color: #2563eb;
+}
+
+button.primary {
+  background: #2867e8;
+  color: white;
+  border-color: #2867e8;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
