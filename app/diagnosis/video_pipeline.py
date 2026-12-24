@@ -9,5 +9,5 @@ from app.diagnosis.video import timeline as _timeline
 from app.diagnosis.video import vision as _vision
 
 for _module in (_audio, _ffmpeg, _pipeline, _prompts, _review, _timeline, _vision):
-    globals().update({name: getattr(_module, name) for name in dir(_module) if name.startswith("_") and name != "__name__"})
-    globals().update({name: getattr(_module, name) for name in getattr(_module, "__dict__", {}) if not name.startswith("_")})
+    # 保留旧的私有辅助函数导入，但不能覆盖本模块的 __spec__、__file__ 等元数据。
+    globals().update({name: value for name, value in vars(_module).items() if not name.startswith("__")})

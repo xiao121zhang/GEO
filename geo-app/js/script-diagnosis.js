@@ -153,19 +153,14 @@ function renderScriptReviewPanel() {
   const { issues, optionals, unverifiables, passed } = summarizeDiagCounts(rows);
   const visible = rows.filter(r => !diagState.onlyIssuesScript || getScriptItemStatus(r) === 'issue');
   const meta = diagState.scriptMeta || {};
-  const skipped = Array.isArray(meta.skipped_rules) ? meta.skipped_rules : [];
-  const metaNotice =
-    meta.save_warning || skipped.length
-      ? `<div class="notice" style="margin:8px 0">${meta.save_warning ? `<div>${esc(meta.save_warning)}</div>` : ''}${renderSkippedRulesDetailsHtml(
-          skipped
-        )}</div>`
-      : '';
-  const summaryHtml = renderPrioritySummaryHtml(rows, meta.summary || null, false);
+  const metaNotice = meta.save_warning
+    ? `<div class="notice" style="margin:8px 0">${esc(meta.save_warning)}</div>`
+    : '';
   return `${metaNotice}<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_脚本诊断报告.md', buildDiagMarkdown(false))">${icon(
     'collect'
-  )} 导出 .md</button></div></div>${summaryHtml}<div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div><div class="row filtersD"><button class="${
     !diagState.onlyIssuesScript ? 'chosen' : ''
   }" onclick="setDiagFilter(false, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesScript ? 'chosen' : ''
@@ -181,7 +176,7 @@ function renderScriptReviewPanel() {
           })">${esc(r.loc)}</button>`
         : `<span class="muted loc">${esc(r.loc)}</span>`;
       const adviceHtml = renderDiagAdviceHtml(r, st);
-      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${renderRuleLevelBadge(r.level)}${esc(
+      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(
         r.rule
       )}</div>${locBtn}</td><td>${esc(r.why)}</td><td>${adviceHtml}</td></tr>`;
     })
@@ -216,19 +211,14 @@ async function runScriptDiagnosis() {
     diagState.scriptMeta = {
       status: data.status || 'ok',
       saved: data.saved !== false,
-      save_warning: data.save_warning || '',
-      checked_rules: Number(data.checked_rules || 0),
-      skipped_rules: Array.isArray(data.skipped_rules) ? data.skipped_rules : [],
-      summary: data.summary || null
+      save_warning: data.save_warning || ''
     };
     diagState.scriptModel = data.model || '';
     diagState.onlyIssuesScript = false;
     toast(
       data.status === 'partial' && data.save_warning
         ? data.save_warning
-        : `脚本诊断完成（共检查 ${diagState.scriptReview.length} 项）${
-            data.skipped_rules?.length ? `，另有 ${data.skipped_rules.length} 条规则将在后续阶段核查` : ''
-          }`
+        : `脚本诊断完成（共检查 ${diagState.scriptReview.length} 项）`
     );
   } catch (err) {
     toast(err.message || '脚本诊断失败，请检查后端服务');

@@ -1,0 +1,100 @@
+"""持久化存储包：按表领域拆分为 connection / users / rules / questions / scripts / diagnosis，对外保持原接口兼容。"""
+
+from app.core.storage_migrations import _merge_legacy_question_rows as _merge_legacy_question_rows
+
+from .connection import (
+    ALLOWED_DOC_TYPES,
+    DEFAULT_TASK_ID,
+    _INITIALIZED_TARGETS,
+    _INIT_LOCK,
+    _build_scope_where,
+    _connect,
+    _current_db_target,
+    _execute,
+    _fetch_all,
+    _fetch_one,
+    _format_dt,
+    _now_str,
+    _parse_json_field,
+    _sql,
+    _use_mysql,
+    get_store_summary,
+    init_db,
+    normalize_doc_type,
+    normalize_task_id,
+    normalize_user_id,
+)
+from .diagnosis import (
+    list_script_diagnosis,
+    list_video_diagnosis,
+    save_script_diagnosis,
+    save_video_diagnosis,
+)
+from .questions import (
+    _dedupe_question_items,
+    save_recommended_questions,
+    sync_task_questions,
+)
+from .rules import (
+    clear_custom_rules,
+    delete_rules_by_file,
+    list_rule_documents,
+    list_rule_files,
+    save_rule_document,
+)
+from .scripts import (
+    delete_script_history,
+    list_script_history,
+    save_generated_scripts,
+    update_script_history,
+)
+from .users import (
+    _normalize_user_row,
+    create_user,
+    get_user_by_id,
+    get_user_by_username,
+)
+
+__all__ = [
+    "ALLOWED_DOC_TYPES",
+    "DEFAULT_TASK_ID",
+    "_INITIALIZED_TARGETS",
+    "_INIT_LOCK",
+    "_build_scope_where",
+    "_connect",
+    "_current_db_target",
+    "_dedupe_question_items",
+    "_execute",
+    "_fetch_all",
+    "_fetch_one",
+    "_format_dt",
+    "_merge_legacy_question_rows",
+    "_normalize_user_row",
+    "_now_str",
+    "_parse_json_field",
+    "_sql",
+    "_use_mysql",
+    "clear_custom_rules",
+    "create_user",
+    "delete_rules_by_file",
+    "delete_script_history",
+    "get_store_summary",
+    "get_user_by_id",
+    "get_user_by_username",
+    "init_db",
+    "list_rule_documents",
+    "list_rule_files",
+    "list_script_diagnosis",
+    "list_script_history",
+    "list_video_diagnosis",
+    "normalize_doc_type",
+    "normalize_task_id",
+    "normalize_user_id",
+    "save_generated_scripts",
+    "save_recommended_questions",
+    "save_rule_document",
+    "save_script_diagnosis",
+    "save_video_diagnosis",
+    "sync_task_questions",
+    "update_script_history",
+]

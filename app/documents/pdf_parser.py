@@ -34,17 +34,61 @@ MIN_USABLE_CHARS = 25
 IMAGE_HEAVY_TEXT_THRESHOLD = 120
 MAX_VISION_PAGES = config.PDF_MAX_VISION_PAGES
 PDF_CACHE_MAX_ITEMS = 32
+PDF_DISK_CACHE_VERSION = 2
 _PDF_PARSE_CACHE: "OrderedDict[str, str]" = OrderedDict()
 _PDF_INFLIGHT: dict[str, threading.Event] = {}
 _PDF_CACHE_LOCK = threading.Lock()
 # PDFium 底层 C 库非线程安全，全进程内所有 pdfium 打开/取页/渲染操作必须串行加锁
 _PDFIUM_LOCK = threading.Lock()
+# 复用同步 OpenAI 客户端连接池，避免多页 PDF 视觉并发每页重复 TLS 握手
+_VISION_CLIENTS: dict[tuple[str, str], object] = {}
+_VISION_CLIENTS_LOCK = threading.Lock()
+
+
+def _pdf_disk_cache_path(file_hash: str) -> "Path":
+    from pathlib import Path
+
+    d = Path(config.DATA_DIR) / "pdf_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    vision_chain = config.get_model_chain("multimodal")
+    vmodel = vision_chain[0]["model"] if vision_chain else "none"
+    prompt_sig = hashlib.sha256(PDF_VISION_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
+    key = hashlib.sha256(
+        f"v{PDF_DISK_CACHE_VERSION}|{file_hash}|{vmodel}|{prompt_sig}".encode("utf-8")
+    ).hexdigest()[:24]
+    return d / f"pdf-{key}.txt"
+
+
+def _get_vision_client(base_url: str, api_key: str):
+    from openai import OpenAI
+
+    key = (base_url, api_key)
+    with _VISION_CLIENTS_LOCK:
+        client = _VISION_CLIENTS.get(key)
+        if client is None:
+            client = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=90.0,
+                max_retries=1,
+            )
+            _VISION_CLIENTS[key] = client
+        return client
 
 
 def clear_pdf_cache() -> None:
-    """清空 PDF 解析结果内存缓存（主要用于测试隔离）。"""
+    """清空 PDF 解析结果内存与磁盘缓存（主要用于测试隔离）。"""
+    from pathlib import Path
+
     with _PDF_CACHE_LOCK:
         _PDF_PARSE_CACHE.clear()
+    cache_dir = Path(config.DATA_DIR) / "pdf_cache"
+    if cache_dir.exists():
+        for p in cache_dir.glob("pdf-*.txt"):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _set_cached_pdf_text(file_hash: str, text: str) -> None:
@@ -484,27 +528,31 @@ def _assemble_page_outputs(page_outputs: list[tuple[int, str]]) -> str:
     return "\n\n".join(chunks)
 
 
-def _pil_to_data_url(image) -> str:
-    """将渲染后的页面图编码为高质量 JPEG Data URL，兼顾小字清晰度与传输速度。"""
+def _pil_to_data_url(image, *, max_side: int = 1600, quality: int = 85) -> str:
+    """将渲染后的页面图按需限边并编码为高质量 JPEG Data URL，兼顾小字清晰度与传输/推理速度。"""
     buf = io.BytesIO()
-    rgb = image.convert("RGB") if image.mode != "RGB" else image
-    rgb.save(buf, format="JPEG", quality=92, optimize=True)
+    img = image.convert("RGB") if image.mode != "RGB" else image
+    w, h = img.size
+    if max_side and max(w, h) > max_side:
+        ratio = max_side / float(max(w, h))
+        img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))))
+    img.save(buf, format="JPEG", quality=quality)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 
 
 def _render_page_images(pdfium_doc, page_idx: int, level: int) -> list[str]:
     """根据重试级别生成图片列表：
-    level=1: 高清晰整页图 (scale=2.2)
-    level=2: 超清整页图 (scale=3.0)
+    level=1: 高清晰整页图 (scale=1.8, 长边≤1600px，兼顾速度与小字清晰度)
+    level=2: 超清整页图 (scale=2.6, 长边≤2200px)
     level=3: 超清整页图 + 四块局部放大图（2x2 带 8% 重叠区域）
     """
     page = pdfium_doc[page_idx]
     try:
-        scale = 2.2 if level == 1 else 3.0
+        scale = 1.8 if level == 1 else 2.6
         bitmap = page.render(scale=scale)
         pil_img = bitmap.to_pil()
-        images = [_pil_to_data_url(pil_img)]
+        images = [_pil_to_data_url(pil_img, max_side=1600 if level == 1 else 2200, quality=85 if level == 1 else 90)]
 
         if level >= 3:
             w, h = pil_img.size
@@ -519,26 +567,19 @@ def _render_page_images(pdfium_doc, page_idx: int, level: int) -> list[str]:
             ]
             for box in boxes:
                 crop = pil_img.crop(box)
-                images.append(_pil_to_data_url(crop))
+                images.append(_pil_to_data_url(crop, max_side=1600, quality=88))
         return images
     finally:
         page.close()
 
 
 def _call_vision_model(provider_cfg: dict[str, str], image_urls: list[str], page_num: int, level: int) -> str:
-    """调用千问多模态模型（qwen3-vl-plus）将页面图片转写为 Markdown。"""
-    from openai import OpenAI
-
+    """调用千问多模态模型（qwen3-vl-plus）将页面图片转写为 Markdown（复用连接池）。"""
     base_url = provider_cfg["base_url"].rstrip("/")
     if base_url.endswith("/chat/completions"):
         base_url = base_url[: -len("/chat/completions")]
 
-    client = OpenAI(
-        api_key=provider_cfg["api_key"],
-        base_url=base_url,
-        timeout=90.0,
-        max_retries=1,
-    )
+    client = _get_vision_client(base_url, provider_cfg["api_key"])
 
     hint = (
         f"请完整转写第 {page_num} 页 PDF 的全部内容为 Markdown（保留标题、段落、表格、数值与单位）。"
@@ -696,9 +737,26 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
         logger.info("PDF 解析缓存命中: file_id=%s waited=%s chars=%d", file_hash[:12], waited, len(cached_text))
         return cached_text
 
+    # 生产环境复用磁盘缓存，服务重启后同一份 PDF 无需重复视觉识别（测试环境保持内存缓存隔离）
+    disk_cache = None if config.is_test_runtime() else _pdf_disk_cache_path(file_hash)
+    if disk_cache is not None and disk_cache.exists():
+        try:
+            disk_text = disk_cache.read_text(encoding="utf-8")
+            if disk_text.strip():
+                _set_cached_pdf_text(file_hash, disk_text)
+                logger.info("PDF 解析命中磁盘缓存: file_id=%s chars=%d", file_hash[:12], len(disk_text))
+                return disk_text
+        except Exception:
+            pass
+
     try:
         final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
         _set_cached_pdf_text(file_hash, final_text)
+        if disk_cache is not None:
+            try:
+                disk_cache.write_text(final_text, encoding="utf-8")
+            except Exception:
+                pass
         return final_text
     finally:
         if inflight_event is not None:
@@ -739,28 +797,40 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
     vision_tasks: list[dict] = []
 
     def _fast_parse_single_page(page_idx: int) -> dict:
-        """单页快路径解析（线程独立打开只读句柄，确保 pypdf / pypdfium2 / pymupdf 线程安全）。"""
+        """单页快路径解析：优先 PyMuPDF 单次打开提取图片数/文本/按需表格，无边框纯文字页跳过 find_tables()。"""
         page_num = page_idx + 1
         table_count = 0
         text = ""
-        source = "pypdf"
-        local_reader = PdfReader(io.BytesIO(data))
-        if local_reader.is_encrypted:
-            local_reader.decrypt("")
-        page = local_reader.pages[page_idx]
+        source = "pymupdf"
+        image_count = 0
 
+        local_mupdf = _open_mupdf(data)
         try:
-            image_count = len(page.images)
-        except Exception:
-            image_count = 0
+            if local_mupdf is not None:
+                m_page = local_mupdf[page_idx]
+                try:
+                    image_count = len(m_page.get_images(full=False))
+                except Exception:
+                    image_count = 0
+                try:
+                    text = (m_page.get_text("text") or "").strip()
+                except Exception:
+                    text = ""
+            else:
+                local_reader = PdfReader(io.BytesIO(data))
+                if local_reader.is_encrypted:
+                    local_reader.decrypt("")
+                page = local_reader.pages[page_idx]
+                try:
+                    image_count = len(page.images)
+                except Exception:
+                    image_count = 0
+                try:
+                    text = (page.extract_text(extraction_mode="layout") or "").strip()
+                except Exception:
+                    text = (page.extract_text() or "").strip()
+                source = "pypdf"
 
-        try:
-            text = (page.extract_text(extraction_mode="layout") or "").strip()
-        except Exception:
-            text = (page.extract_text() or "").strip()
-
-        local_mupdf = None
-        try:
             if not _is_text_usable(text):
                 with _PDFIUM_LOCK:
                     local_pdfium = pdfium.PdfDocument(data)
@@ -775,9 +845,15 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
                     text = pdfium_text
                     source = "pypdfium2"
 
-            if not _needs_vision(text, image_count):
-                local_mupdf = _open_mupdf(data)
-                if local_mupdf is not None:
+            # 仅当页面存在矢量线框/矩形且文字可用时才触发较慢的 find_tables()
+            if local_mupdf is not None and not _needs_vision(text, image_count):
+                m_page = local_mupdf[page_idx]
+                has_drawings = False
+                try:
+                    has_drawings = bool(m_page.get_drawings())
+                except Exception:
+                    has_drawings = True
+                if has_drawings:
                     try:
                         table_md, table_count, _ = _extract_page_with_tables(local_mupdf, page_idx, None)
                         plain_check = re.sub(r"[|*#>-]+", " ", table_md)

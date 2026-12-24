@@ -63,10 +63,10 @@ async function exportDocxFile(filename, text) {
     return;
   }
   try {
-    const resp = await apiFetch('/api/scripts', {
+    const resp = await apiFetch('/api/scripts/export', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'export_docx', filename, text: cleaned })
+      body: JSON.stringify({ filename, text: cleaned })
     });
     if (!resp.ok) {
       const data = await resp.json().catch(() => ({}));

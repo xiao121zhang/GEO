@@ -64,11 +64,12 @@ async function submitAuth() {
     $('authSubmitBtn').textContent = '提交中…';
   }
   try {
+    const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
     const payload =
       authMode === 'register'
-        ? { action: 'register', username, password, confirm_password: confirmPassword }
-        : { action: 'login', username, password };
-    const resp = await fetch('/api/auth', {
+        ? { username, password, confirm_password: confirmPassword }
+        : { username, password };
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -97,10 +98,10 @@ async function submitAuth() {
 async function logoutAccount() {
   try {
     if (authToken) {
-      await apiFetch('/api/auth', {
+      await apiFetch('/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'logout' })
+        body: JSON.stringify({})
       });
     }
   } catch (e) {

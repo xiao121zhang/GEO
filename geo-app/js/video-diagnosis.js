@@ -76,12 +76,9 @@ function renderVideoReviewPanel() {
 
   const cov = diagState.videoCoverage;
   const videoMeta = diagState.videoMeta || {};
-  const skipped = Array.isArray(videoMeta.skipped_rules) ? videoMeta.skipped_rules : [];
   let covWarnHtml = '';
-  if (videoMeta.save_warning || skipped.length) {
-    covWarnHtml += `<div class="notice" style="margin:8px 0">${
-      videoMeta.save_warning ? `<div>${esc(videoMeta.save_warning)}</div>` : ''
-    }${renderSkippedRulesDetailsHtml(skipped)}</div>`;
+  if (videoMeta.save_warning) {
+    covWarnHtml += `<div class="notice" style="margin:8px 0">${esc(videoMeta.save_warning)}</div>`;
   }
   if (cov && cov.incomplete) {
     const parts = [];
@@ -100,18 +97,17 @@ function renderVideoReviewPanel() {
   const samplingHtml = sampling
     ? `<div class="muted small" style="margin:6px 0 10px">取证范围：按 ${Number(sampling.window_seconds) || 10} 秒窗口、约 ${Number(sampling.fps) || 1} fps 抽样；覆盖率按有效窗口统计，不等同于逐帧核验。</div>`
     : '';
-  const summaryHtml = renderPrioritySummaryHtml(rows, videoMeta.summary || null, true);
   return `${samplingHtml}<div class="panelHead row between"><h2>${icon('doc')} GEO 视频诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(true))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_视频诊断报告.md', buildDiagMarkdown(true))">${icon(
     'collect'
-  )} 导出 .md</button></div></div>${covWarnHtml}${summaryHtml}<div class="row filtersD"><button class="${
+  )} 导出 .md</button></div></div>${covWarnHtml}<div class="row filtersD"><button class="${
     !diagState.onlyIssuesVideo ? 'chosen' : ''
   }" onclick="setDiagFilter(true, false)">全部 ${rows.length}</button><button class="${
     diagState.onlyIssuesVideo ? 'chosen' : ''
   }" onclick="setDiagFilter(true, true)"><i class="dot warn"></i>建议修改 ${issues}</button>${
     optionals ? `<span class="muted">可选优化 ${optionals}</span>` : ''
-  }${unverifiables ? `<span class="muted">无法核实 ${unverifiables}</span>` : ''}<span><i class="dot"></i>符合 ${passed}</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明与证据依据</th><th>修改建议</th></tr></thead><tbody>${visible
+  }${unverifiables ? `<span class="muted">无法核实 ${unverifiables}</span>` : ''}<span><i class="dot"></i>符合 ${passed}</span></div><div class="checksWrap"><table class="checks"><thead><tr><th>GEO 规则 / 时间段</th><th>问题说明</th><th>修改建议</th></tr></thead><tbody>${visible
     .map(r => {
       const st = getScriptItemStatus(r);
       const dotCls = st === 'issue' ? 'warn' : '';
@@ -122,20 +118,9 @@ function renderVideoReviewPanel() {
             r.loc
           )}</button>`;
       const adviceHtml = renderDiagAdviceHtml(r, st);
-      const evidenceList = Array.isArray(r.evidence) ? r.evidence : [];
-      const evidenceHtml = evidenceList.length
-        ? `<details style="margin-top:6px;font-size:12px;color:#4b5563"><summary style="cursor:pointer;color:#6b7280">查看取证依据（${evidenceList.length} 条）</summary><ul style="margin:4px 0 0 16px;padding:0;line-height:1.5">${evidenceList
-            .map(
-              e =>
-                `<li><span class="muted">[${esc(e.timecode || '')} · ${esc(
-                  e.channel_label || e.channel || '证据'
-                )}]</span> ${esc(e.text || '')}</li>`
-            )
-            .join('')}</ul></details>`
-        : '';
-      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${renderRuleLevelBadge(r.level)}${esc(
+      return `<tr><td><div class="ruleTitle"><i class="dot ${dotCls}"></i>${esc(
         r.rule
-      )}</div>${locHtml}</td><td>${esc(r.why)}${evidenceHtml}</td><td>${adviceHtml}</td></tr>`;
+      )}</div>${locHtml}</td><td>${esc(r.why)}</td><td>${adviceHtml}</td></tr>`;
     })
     .join('')}</tbody></table></div>${
     diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待修改项，核心与红线规则均已达标！</p>' : ''
@@ -252,10 +237,7 @@ async function runVideoDiagnosis() {
     diagState.videoMeta = {
       status: data.status || 'ok',
       saved: data.saved !== false,
-      save_warning: data.save_warning || '',
-      checked_rules: Number(data.checked_rules || 0),
-      skipped_rules: Array.isArray(data.skipped_rules) ? data.skipped_rules : [],
-      summary: data.summary || null
+      save_warning: data.save_warning || ''
     };
     diagState.videoCoverage = data.coverage || null;
     diagState.videoModel = data.model || '';

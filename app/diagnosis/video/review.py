@@ -8,7 +8,7 @@ from app.documents.rule_compiler import _VIDEO_OUT_OF_SCOPE_RE
 
 from .timeline import fmt_stamp_m_ss
 
-REVIEW_SCHEMA_VERSION = 15
+REVIEW_SCHEMA_VERSION = 17
 
 _VIDEO_OUT_OF_SCOPE_WHY_RE = re.compile(
     r"属账号侧变量|属发布(?:后)?运营信息|描述文案未在证据中提供|无法从成片证据观测"
@@ -200,77 +200,14 @@ def _apply_video_evidence_guards(
     return items
 
 
-_CHANNEL_LABEL = {
-    "asr": "口播",
-    "ocr": "字幕",
-    "element": "画面要素",
-    "description": "画面",
-    "overlay": "常驻叠字",
-}
-
-
-def _attach_video_evidence(
-    items: list[dict[str, Any]],
-    compact_evidence: list[dict[str, Any]],
-    duration: float,
-) -> list[dict[str, Any]]:
-    """为每条视频诊断项关联对应时间段的原始视听证据片段，补齐前端证据链。"""
-    if not compact_evidence:
-        return items
-    for item in items:
-        if item.get("loc") == "拟发布标题":
-            item["evidence"] = []
-            continue
-        interval = _video_item_interval(item, duration)
-        matched: list[dict[str, str]] = []
-        seen_keys: set[tuple[str, str]] = set()
-        if interval is not None:
-            s_lo, s_hi = interval[0] - 2.0, interval[1] + 2.0
-            candidates = [
-                e
-                for e in compact_evidence
-                if s_lo <= float(e.get("start") or 0.0) <= s_hi
-            ]
-        else:
-            # 全片规则优先摘录高价值证据（口播/字幕/画面要素/常驻叠字）
-            candidates = [
-                e for e in compact_evidence if e.get("channel") in ("asr", "ocr", "element", "overlay")
-            ] or compact_evidence
-
-        for e in candidates:
-            ch = str(e.get("channel") or "info")
-            text = str(e.get("text") or "").strip()
-            if not text:
-                continue
-            tc = str(e.get("timecode") or fmt_stamp_m_ss(float(e.get("start") or 0.0)))
-            dedup = (ch, text[:40])
-            if dedup in seen_keys:
-                continue
-            seen_keys.add(dedup)
-            matched.append(
-                {
-                    "timecode": tc,
-                    "channel": ch,
-                    "channel_label": _CHANNEL_LABEL.get(ch, ch),
-                    "text": text[:140] + ("…" if len(text) > 140 else ""),
-                }
-            )
-            if len(matched) >= 4:
-                break
-        item["evidence"] = matched
-    return items
-
-
 def _normalize_video_items(
     items: list[dict[str, Any]],
     duration: float,
     bonus_rule_ids: set[str] | list[str] | None = None,
-    rule_levels: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    from app.diagnosis.diagnoser import _resolve_item_level, _rule_dedup_key
+    from app.diagnosis.diagnoser import _rule_dedup_key
 
     bonus_set = set(bonus_rule_ids or ())
-    levels_map = dict(rule_levels or {})
     raw_rows: list[tuple[str, dict[str, Any]]] = []
     for idx, item in enumerate(items):
         raw_loc = str(item.get("loc") or "").strip()
@@ -324,13 +261,10 @@ def _normalize_video_items(
             ok = False
             status = "unverifiable"
 
-        level = _resolve_item_level(rule_id, status, levels_map, bonus_set)
         raw_rows.append(
             (
                 rule_id,
                 {
-                    "rule_id": rule_id,
-                    "level": level,
                     "rule": rule_name,
                     "start": s,
                     "loc": loc,

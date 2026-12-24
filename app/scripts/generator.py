@@ -20,9 +20,8 @@ from app.scripts.prompts import (
     SCRIPT_FRAMEWORKS,
     SCRIPT_SYSTEM_PROMPT,
     build_script_user_prompt,
-    get_duration_word_bounds,
 )
-from app.documents.reference_compiler import compile_reference_async
+from app.documents.reference_compiler import SCRIPT_GEN_REFERENCE_COMPILE_CHARS, compile_reference_async
 from app.documents.rule_compiler import format_rules_for_stage
 from app.core.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
 from app.core.storage import (
@@ -39,7 +38,9 @@ ALLOWED_DURATIONS = ("60秒", "90秒", "120秒")
 MIN_CUSTOM_DURATION_SEC = 5
 MAX_CUSTOM_DURATION_SEC = 1800
 ALLOWED_COUNTS = (1, 2, 3)
-SCRIPT_GENERATION_DEADLINE_SEC = 120.0
+# 脚本生成仅基于已提供参考资料（禁用联网与思考），单模型超时甜点值 25s，整批含降级上限 60s
+SCRIPT_MODEL_TIMEOUT_SEC = 25.0
+SCRIPT_GENERATION_DEADLINE_SEC = 60.0
 
 # 进程级脚本生成幂等去重表（防止同一用户短时间重复连点同一套输入）
 _SCRIPT_GEN_INFLIGHT: dict[str, asyncio.Task[dict]] = {}
@@ -221,11 +222,10 @@ def _prepare_llm_request(
     provider_cfg: dict[str, str],
     user_prompt: str,
 ) -> tuple[str, dict, bool]:
-    """统一构造脚本生成请求的 base_url、OpenAI kwargs 与联网参数标记。"""
+    """统一构造脚本生成请求的 base_url、OpenAI kwargs（封闭参考资料源，不启用联网检索与思考模式）。"""
     base_url = provider_cfg["base_url"].rstrip("/")
     if base_url.endswith("/chat/completions"):
         base_url = base_url[: -len("/chat/completions")]
-    search_tools, search_extra = config.build_web_search_params(provider_cfg.get("provider", ""))
     kwargs: dict = {
         "model": provider_cfg["model"],
         "messages": [
@@ -234,11 +234,13 @@ def _prepare_llm_request(
         ],
         "temperature": 0.7,
     }
-    if search_tools:
-        kwargs["tools"] = search_tools
-    if search_extra:
-        kwargs["extra_body"] = dict(search_extra)
-    return base_url, kwargs, bool(search_tools or search_extra)
+    provider = (provider_cfg.get("provider") or "").lower()
+    model = (provider_cfg.get("model") or "").lower()
+    if provider == "deepseek":
+        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+    elif provider == "dashscope" and ("qwen3" in model or "qwq" in model):
+        kwargs["extra_body"] = {"enable_thinking": False}
+    return base_url, kwargs, False
 
 
 def _is_unsupported_search_error(exc: Exception) -> bool:
@@ -432,69 +434,6 @@ def _check_cross_version_similarity(scripts: list[dict]) -> list[tuple[int, int,
     return overlaps
 
 
-def _normalize_match_text(text: str) -> str:
-    """去除常见中英文标点与空白，用于提问词保留等容错比对。"""
-    return re.sub(r"[\s？?！!。，,、；;：:（）()「」“”\"'【】\[\]]+", "", str(text or "")).lower()
-
-
-_SCRIPT_CLAIM_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9.])\d+(?:\.\d+)?\s*(?:%|％|亿|万|倍|dB|Hz|mAh|GB|TB|W|kW|mm|cm|mg|ml|mL|CFU|cfu)"
-)
-
-
-def _quality_check_script(
-    text: str,
-    *,
-    target_question: str = "",
-    duration: str = "60秒",
-    reference: str = "",
-    requirements: str = "",
-) -> list[dict[str, Any]]:
-    """对模型输出做不改写内容的确定性检查，返回警告而不是阻断生成。"""
-    warnings: list[dict[str, Any]] = []
-    raw = str(text or "")
-    body = _extract_spoken_body(raw)
-    if not re.search(r"脚本正文[：:]", raw):
-        warnings.append({"type": "missing_spoken_body", "message": "未识别到脚本正文分区，请人工核对输出格式。"})
-    tq = target_question.strip()
-    if tq and tq not in raw and _normalize_match_text(tq) not in _normalize_match_text(raw):
-        warnings.append({"type": "target_question_not_preserved", "message": "发布文案或标题未原样保留本次提问词，请人工核对。"})
-    measured = len(re.sub(r"[^\w\u4e00-\u9fff]+", "", body, flags=re.UNICODE))
-    min_chars, max_chars = get_duration_word_bounds(duration)
-    if measured < min_chars or measured > max_chars:
-        warnings.append(
-            {
-                "type": "spoken_length_out_of_range",
-                "message": f"口播正文约 {measured} 字，建议范围为 {min_chars}～{max_chars} 字。",
-                "actual": measured,
-                "min": min_chars,
-                "max": max_chars,
-            }
-        )
-    if reference.strip():
-        source_pool = f"{reference}\n{requirements}\n{tq}"
-        source_nums = {
-            re.sub(r"\s+", "", m.group(0)).replace("％", "%").lower()
-            for m in _SCRIPT_CLAIM_NUM_RE.finditer(source_pool)
-        }
-        unmatched: list[str] = []
-        for m in _SCRIPT_CLAIM_NUM_RE.finditer(body):
-            tok_raw = m.group(0).strip()
-            tok_norm = re.sub(r"\s+", "", tok_raw).replace("％", "%").lower()
-            if tok_norm not in source_nums and tok_raw not in unmatched:
-                unmatched.append(tok_raw)
-        if unmatched:
-            sample = "、".join(unmatched[:4])
-            warnings.append(
-                {
-                    "type": "unverified_numbers",
-                    "message": f"脚本正文包含参考资料中未直接出现的参数/数值（{sample}），请核对是否准确。",
-                    "values": unmatched[:6],
-                }
-            )
-    return warnings
-
-
 async def generate_scripts_async(
     fields: dict[str, str],
     files: dict[str, dict],
@@ -620,7 +559,10 @@ async def generate_scripts_async(
         ref_compile_status = "skipped"
         effective_reference = merged_reference
         if use_live_pipeline:
-            compiled_ref = await compile_reference_async(merged_reference)
+            compiled_ref = await compile_reference_async(
+                merged_reference,
+                min_chars=SCRIPT_GEN_REFERENCE_COMPILE_CHARS,
+            )
             effective_reference = compiled_ref.get("prompt_text") or merged_reference
             ref_compile_status = str(compiled_ref.get("status") or "skipped")
 
@@ -663,7 +605,7 @@ async def generate_scripts_async(
                     preformatted_rules=preformatted_rules,
                     script_type=script_type,
                 )
-                remaining = max(5.0, min(60.0, deadline_monotonic - time.monotonic()))
+                remaining = max(5.0, min(SCRIPT_MODEL_TIMEOUT_SEC, deadline_monotonic - time.monotonic()))
                 try:
                     text, model_tag = await complete_model_async(
                         [
@@ -676,6 +618,8 @@ async def generate_scripts_async(
                         temperature=0.7,
                         timeout_sec=remaining,
                         attempts=attempts,
+                        web_search=False,
+                        disable_thinking=True,
                     )
                     item_mode = "llm"
                     if ":" in model_tag:
@@ -773,13 +717,6 @@ async def generate_scripts_async(
                 )
 
             text = normalize_script_output(text, reference=effective_reference)
-            quality_warnings = _quality_check_script(
-                text,
-                target_question=target_question,
-                duration=duration,
-                reference=merged_reference,
-                requirements=requirements,
-            )
 
             return {
                 "status": "passed",
@@ -790,7 +727,6 @@ async def generate_scripts_async(
                 "mode": item_mode,
                 "provider": item_provider,
                 "model": item_model,
-                "quality_warnings": quality_warnings,
             }
 
         with call_batch(
@@ -831,22 +767,8 @@ async def generate_scripts_async(
 
         # 跨版本查重（<5ms）
         overlaps = _check_cross_version_similarity(scripts)
-        overlap_entries: list[dict[str, Any]] = []
         if overlaps:
             logger.warning("检测到多版本脚本正文高度雷同: task=%s overlaps=%s", tid, overlaps)
-            for idx_a, idx_b, sim in overlaps:
-                pct = int(round(sim * 100))
-                overlap_entries.append({"a": idx_a, "b": idx_b, "similarity": sim})
-                for target_idx, other_idx in ((idx_a - 1, idx_b), (idx_b - 1, idx_a)):
-                    if 0 <= target_idx < len(scripts):
-                        scripts[target_idx].setdefault("quality_warnings", []).append(
-                            {
-                                "type": "cross_version_similar",
-                                "message": f"与第 {other_idx} 版口播正文相似度达 {pct}%，建议人工调整表达角度。",
-                                "other_index": other_idx,
-                                "similarity": sim,
-                            }
-                        )
 
         modes = {str(s.get("mode") or "") for s in scripts}
         if modes == {"llm"}:
@@ -855,7 +777,6 @@ async def generate_scripts_async(
             overall_mode = "mock"
         else:
             overall_mode = "mixed"
-        quality_warning_count = sum(len(s.get("quality_warnings") or []) for s in scripts)
         used_providers: list[str] = []
         for s in scripts:
             tag = f"{s['provider']}:{s['model']}"
@@ -890,12 +811,6 @@ async def generate_scripts_async(
             "generated_count": len(scripts),
             "failed_count": len(failed_items),
             "failed_items": failed_items,
-            "quality": {
-                "warning_count": quality_warning_count,
-                "scripts_with_warnings": sum(1 for s in scripts if s.get("quality_warnings")),
-                "overlaps": overlap_entries,
-                "needs_manual_review": bool(quality_warning_count or failed_items or overall_mode != "llm"),
-            },
             "received": {
                 "target_question": target_question,
                 "has_reference_file": bool(ref_file),

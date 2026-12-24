@@ -197,9 +197,15 @@ def _is_transient_error(exc: AuditModelError) -> bool:
     return exc.provider_status in TRANSIENT_HTTP_STATUS
 
 
-def _build_extra_body(cfg: dict[str, str], json_mode: bool) -> dict[str, Any]:
-    """JSON 模式下关闭 DeepSeek / Qwen3 混合模型的思考模式，避免互斥报错。"""
-    if not json_mode:
+def _build_extra_body(
+    cfg: dict[str, str],
+    json_mode: bool,
+    *,
+    disable_thinking: bool | None = None,
+) -> dict[str, Any]:
+    """关闭 DeepSeek / Qwen3 混合模型的思考模式（JSON 模式默认关闭，非 JSON 可显式指定）。"""
+    should_disable = json_mode if disable_thinking is None else bool(disable_thinking)
+    if not should_disable:
         return {}
     provider = (cfg.get("provider") or "").lower()
     model = (cfg.get("model") or "").lower()
@@ -248,6 +254,8 @@ async def complete_model_async(
     max_tokens: int | None = None,
     timeout_sec: float | None = None,
     attempts: list[ModelAttempt] | None = None,
+    web_search: bool | None = None,
+    disable_thinking: bool | None = None,
 ) -> tuple[str, str]:
     """统一模型调用（支持 DeepSeek→Qwen 自动降级、JSON 关闭思考、finish_reason 截断检测）。
 
@@ -294,10 +302,11 @@ async def complete_model_async(
             elif long_context:
                 kwargs["max_tokens"] = 8192
 
-            extra_body = _build_extra_body(cfg, json_mode=json_mode)
+            extra_body = _build_extra_body(cfg, json_mode=json_mode, disable_thinking=disable_thinking)
             search_tools: list[dict[str, Any]] | None = None
-            # JSON 结构化审核/编译任务需封闭证据源且追求低延迟，不启用联网搜索
-            if task_type == "text" and not json_mode:
+            # JSON 结构化审核/编译任务需封闭证据源且追求低延迟，不启用联网搜索；调用方也可显式传 web_search=False 关闭
+            allow_search = (task_type == "text" and not json_mode) if web_search is None else bool(web_search)
+            if task_type == "text" and allow_search:
                 search_tools, search_extra = config.build_web_search_params(provider)
                 if search_tools:
                     kwargs["tools"] = search_tools

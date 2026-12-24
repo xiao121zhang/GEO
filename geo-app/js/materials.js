@@ -161,9 +161,8 @@ async function readMaterial(e) {
   }
   try {
     const formData = new FormData();
-    formData.append('action', 'parse_reference');
     formData.append('reference_file', file);
-    const resp = await apiFetch('/api/scripts', {
+    const resp = await apiFetch('/api/references/parse', {
       method: 'POST',
       body: formData
     });
@@ -220,9 +219,8 @@ async function readCompareMaterial(e) {
   }
   try {
     const formData = new FormData();
-    formData.append('action', 'parse_reference');
     formData.append('reference_file', file);
-    const resp = await apiFetch('/api/scripts', {
+    const resp = await apiFetch('/api/references/parse', {
       method: 'POST',
       body: formData
     });

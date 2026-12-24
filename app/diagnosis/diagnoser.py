@@ -10,11 +10,7 @@ from typing import Any
 
 from app.core.llm_client import request_audit_json
 from app.core.prompt_text import wrap_xml_block
-from app.documents.rule_compiler import (
-    _SCRIPT_UNCONTROLLABLE_RE,
-    extract_rule_levels,
-    format_rules_for_stage,
-)
+from app.documents.rule_compiler import _SCRIPT_UNCONTROLLABLE_RE, format_rules_for_stage
 from app.core.runtime import log_ref, track_event
 from app.core.storage import list_rule_documents, normalize_user_id, save_script_diagnosis
 from app.core.task_scope import normalize_task_id
@@ -185,32 +181,15 @@ def _rule_dedup_key(rule_name: str) -> str:
     return re.sub(r"[\s\-_·、，。]+", "", body).lower()
 
 
-_LEVEL_SEVERITY = {"veto": 3, "core": 2, "manual": 2, "bonus": 1}
-
-
-def _resolve_item_level(rule_id: str, status: str, rule_levels: dict[str, str], bonus_set: set[str]) -> str:
-    if rule_id and rule_id in rule_levels:
-        return rule_levels[rule_id]
-    if rule_id and rule_id in bonus_set:
-        return "bonus"
-    if rule_id.startswith("M"):
-        return "manual"
-    if status == "optional":
-        return "bonus"
-    return "core"
-
-
 def _normalize_script_items(
     items: list[dict[str, Any]],
     *,
     min_line: int = 1,
     max_line: int = 1,
     bonus_rule_ids: set[str] | list[str] | None = None,
-    rule_levels: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     bonus_set = set(bonus_rule_ids or ())
-    levels_map = dict(rule_levels or {})
-    raw_rows: list[tuple[str, str, dict[str, Any]]] = []
+    raw_rows: list[tuple[str, str, str, dict[str, Any]]] = []
     for idx, item in enumerate(items):
         ok = bool(item.get("ok"))
         rule_id = _extract_item_rule_id(item)
@@ -250,16 +229,14 @@ def _normalize_script_items(
         else:
             loc_display = base_loc
 
-        level = _resolve_item_level(rule_id, status, levels_map, bonus_set)
         name_key = _rule_dedup_key(rule_name)
         dedup_key = rule_id or name_key
         raw_rows.append(
             (
                 dedup_key,
                 name_key,
+                rule_id,
                 {
-                    "rule_id": rule_id,
-                    "level": level,
                     "rule": rule_name,
                     "loc": loc_display,
                     "line_start": ls,
@@ -274,16 +251,13 @@ def _normalize_script_items(
 
     # 确定性兜底 3：按 rule_id 去重，并合并跨来源（上传 Rxxx vs 手动 Mxxx）同名重复规则
     deduped: list[dict[str, Any]] = []
+    deduped_rids: list[str] = []
     key_to_idx: dict[str, int] = {}
     name_to_idx: dict[str, int] = {}
 
     def _merge_rows(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
-        if _LEVEL_SEVERITY.get(incoming.get("level", "core"), 2) > _LEVEL_SEVERITY.get(existing.get("level", "core"), 2):
-            existing["level"] = incoming["level"]
         if _STATUS_PRIORITY.get(incoming["status"], 0) > _STATUS_PRIORITY.get(existing["status"], 0):
-            merged = dict(incoming)
-            merged["level"] = existing["level"]
-            return merged
+            return dict(incoming)
         if not incoming["ok"] and not existing["ok"]:
             if incoming["why"] and incoming["why"] not in existing["why"]:
                 existing["why"] = f"{existing['why']}；{incoming['why']}"
@@ -303,15 +277,12 @@ def _normalize_script_items(
                 )
         return existing
 
-    for key, name_key, row in raw_rows:
+    for key, name_key, curr_rid, row in raw_rows:
         target_idx: int | None = None
         if key and key in key_to_idx:
             target_idx = key_to_idx[key]
         elif name_key and name_key in name_to_idx:
-            prev = deduped[name_to_idx[name_key]]
-            prev_rid = str(prev.get("rule_id") or "")
-            curr_rid = str(row.get("rule_id") or "")
-            # 上传规则(R)与手动规则(M)跨来源同名，或其中一条无编号时合并，避免误合同一文档不同 R 规则
+            prev_rid = deduped_rids[name_to_idx[name_key]]
             if not prev_rid or not curr_rid or prev_rid[:1] != curr_rid[:1]:
                 target_idx = name_to_idx[name_key]
 
@@ -322,46 +293,11 @@ def _normalize_script_items(
             if name_key and name_key not in name_to_idx:
                 name_to_idx[name_key] = idx_new
             deduped.append(row)
+            deduped_rids.append(curr_rid)
             continue
 
         deduped[target_idx] = _merge_rows(deduped[target_idx], row)
     return deduped
-
-
-def _build_diagnosis_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
-    """按严重级别汇总整改任务，便于前端快速展示“先改什么、改几处”。"""
-    issues = [r for r in items if r.get("status") == "issue"]
-    veto_issues = [r for r in issues if r.get("level") == "veto"]
-    core_issues = [r for r in issues if r.get("level") != "veto"]
-    ordered_issues = sorted(
-        issues,
-        key=lambda r: (
-            -_LEVEL_SEVERITY.get(str(r.get("level") or "core"), 2),
-            r.get("line_start") if r.get("line_start") is not None else (r.get("start") if r.get("start") is not None else 99999),
-        ),
-    )
-    priority_actions = [
-        {
-            "level": r.get("level") or "core",
-            "rule": r.get("rule") or "",
-            "loc": r.get("loc") or "全文",
-            "line_start": r.get("line_start"),
-            "line_end": r.get("line_end"),
-            "start": r.get("start"),
-            "advice": r.get("advice") or "",
-        }
-        for r in ordered_issues[:8]
-    ]
-    return {
-        "total": len(items),
-        "issue_count": len(issues),
-        "veto_issue_count": len(veto_issues),
-        "core_issue_count": len(core_issues),
-        "optional_count": sum(1 for r in items if r.get("status") == "optional"),
-        "unverifiable_count": sum(1 for r in items if r.get("status") == "unverifiable"),
-        "pass_count": sum(1 for r in items if r.get("status") == "pass"),
-        "priority_actions": priority_actions,
-    }
 
 
 def _validate_shooting_sheet(obj: dict[str, Any]) -> list[str]:
@@ -580,15 +516,12 @@ async def diagnose_script_async(
     except Exception as exc:
         raise RuntimeError(f"脚本诊断大模型调用失败：{exc}") from exc
 
-    rule_levels = extract_rule_levels(rules_payload)
     items = _normalize_script_items(
         obj["items"],
         min_line=1,
         max_line=total_lines,
         bonus_rule_ids=bonus_rule_ids,
-        rule_levels=rule_levels,
     )
-    summary = _build_diagnosis_summary(items)
 
     issues_count = sum(1 for r in items if r.get("status") == "issue")
     record_id: int | None = None
@@ -644,8 +577,34 @@ async def diagnose_script_async(
         "record_id": record_id,
         "model": model_used,
         "rule_files": [d["filename"] for d in rule_docs],
-        "checked_rules": len(active_rule_ids) + len(bonus_rule_ids) + len(manual_rule_ids),
-        "skipped_rules": skipped_rules,
-        "summary": summary,
         "items": items,
     }
+
+
+async def diagnose_video_async(
+    *,
+    title: str,
+    filename: str = "",
+    duration_sec: float = 60.0,
+    script_text: str = "",
+    video_bytes: bytes | None = None,
+    video_path: Any = None,
+    extra_rules: list[str] | None = None,
+    task_id: str | None = None,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """兼容旧 Python 调用；时长以视频探测结果为准。"""
+    from app.diagnosis.video import diagnose_video_file_async
+
+    if not video_bytes and video_path is None:
+        raise ValueError("请先上传完整的视频文件后再进行视频诊断")
+    return await diagnose_video_file_async(
+        video_bytes=video_bytes,
+        video_path=video_path,
+        filename=filename,
+        title=title,
+        script_text=script_text,
+        extra_rules=extra_rules,
+        task_id=task_id,
+        user_id=user_id,
+    )

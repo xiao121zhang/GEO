@@ -34,8 +34,9 @@ from app.documents.reference_integrity import (
 logger = logging.getLogger(__name__)
 
 REFERENCE_COMPILER_VERSION = 8
-REFERENCE_COMPILE_TIMEOUT_SEC = 40.0
+REFERENCE_COMPILE_TIMEOUT_SEC = 28.0
 MIN_REFERENCE_COMPILE_CHARS = 350
+SCRIPT_GEN_REFERENCE_COMPILE_CHARS = 2500
 MAX_REFERENCE_COMPILE_CHARS = 24000
 
 _RESTRICTED_LINE_RE = re.compile(
@@ -255,9 +256,9 @@ def _sanitize_raw_reference_fallback(raw_text: str) -> str:
 
 
 def schedule_reference_prewarm(reference_text: str) -> None:
-    """在参考文档预解析完成后后台异步预热提纯缓存，不阻塞前端回显。"""
+    """在参考文档预解析完成后，仅对超长资料（≥2500字）后台异步预热提纯缓存，不阻塞前端回显。"""
     raw = (reference_text or "").strip()
-    if len(raw) < MIN_REFERENCE_COMPILE_CHARS:
+    if len(raw) < SCRIPT_GEN_REFERENCE_COMPILE_CHARS:
         return
     if config.is_test_runtime() or not config.get_model_chain("text"):
         return
@@ -268,7 +269,7 @@ def schedule_reference_prewarm(reference_text: str) -> None:
 
     async def _bg() -> None:
         try:
-            await compile_reference_async(raw)
+            await compile_reference_async(raw, min_chars=SCRIPT_GEN_REFERENCE_COMPILE_CHARS)
         except Exception:
             logger.exception("参考资料后台预热异常: chars=%d", len(raw))
 
@@ -280,6 +281,7 @@ async def compile_reference_async(
     reference_text: str,
     *,
     timeout_sec: float = REFERENCE_COMPILE_TIMEOUT_SEC,
+    min_chars: int = MIN_REFERENCE_COMPILE_CHARS,
 ) -> dict[str, Any]:
     """对参考资料进行无条件确定性脱敏 + 可选 LLM 创作素材提纯（带 SHA-256 缓存与 Singleflight 去重）。"""
     raw = (reference_text or "").strip()
@@ -287,7 +289,7 @@ async def compile_reference_async(
     sanitized_raw, sanitized_skipped = sanitize_reference_text(raw, max_chars=MAX_REFERENCE_COMPILE_CHARS + 6000)
     if sanitized_skipped:
         logger.info("参考资料确定性脱敏完成: raw_chars=%d skipped_lines=%d", len(raw), sanitized_skipped)
-    if len(raw) < MIN_REFERENCE_COMPILE_CHARS:
+    if len(raw) < min_chars:
         logger.info("参考资料提纯完成: status=skipped chars=%d", len(raw))
         return {
             "status": "skipped",
@@ -303,7 +305,7 @@ async def compile_reference_async(
     text_chain = config.get_model_chain("text")
     primary_model = f"{text_chain[0]['provider']}:{text_chain[0]['model']}" if text_chain else "none"
     cache_key = hashlib.sha256(
-        f"v{REFERENCE_COMPILER_VERSION}|{primary_model}|trunc={int(is_truncated)}\n{compile_input}".encode("utf-8")
+        f"v{REFERENCE_COMPILER_VERSION}|{primary_model}|trunc={int(is_truncated)}\n{REFERENCE_COMPILE_SYSTEM_PROMPT}\n{compile_input}".encode("utf-8")
     ).hexdigest()[:24]
     cache_file = _ref_cache_dir() / f"ref-{cache_key}.json"
     if cache_file.exists():

@@ -112,7 +112,6 @@ function renderGeneratedScriptsHtml() {
   if (!state.scripts.length) return '';
   const meta = state.scriptGenerationMeta || {};
   const failed = Array.isArray(meta.failed_items) ? meta.failed_items : [];
-  const overlaps = Array.isArray(meta.quality?.overlaps) ? meta.quality.overlaps : [];
   const truncInfo = meta.reference_truncate_info || null;
   const statusNotice =
     meta.status === 'partial'
@@ -129,32 +128,14 @@ function renderGeneratedScriptsHtml() {
         truncInfo.dropped_chars || 0
       )} 字${truncInfo.omitted_preview ? `（被截断起始内容：「${esc(truncInfo.omitted_preview)}…」）` : ''}。</div>`
     : '';
-  const overlapNotice = overlaps.length
-    ? `<div class="notice" style="margin-top:8px;border-color:#f59e0b;background:#fffbeb;color:#92400e">多版本查重提醒：${overlaps
-        .map(o => `第 ${Number(o.a)} 版与第 ${Number(o.b)} 版正文相似度 ${Math.round(Number(o.similarity || 0) * 100)}%`)
-        .join('；')}，建议人工调整切入角度。</div>`
-    : '';
-  const nonOverlapWarningCount = state.scripts.reduce(
-    (sum, s) => sum + (Array.isArray(s.quality_warnings) ? s.quality_warnings.filter(w => w.type !== 'cross_version_similar').length : 0),
-    0
-  );
-  const qualityNotice = nonOverlapWarningCount
-    ? `<div class="notice" style="margin-top:8px">模型输出发现 ${nonOverlapWarningCount} 项格式或创作约束提醒，请人工复核后再发布。</div>`
-    : '';
   return (
-    `<div class="row between" style="margin-top:18px"><h2 style="margin:0">本次生成结果（${state.scripts.length} 条）</h2><button class="link" onclick="clearCurrentScripts()">清空当前展示</button></div>${statusNotice}${truncateNotice}${overlapNotice}${qualityNotice}` +
+    `<div class="row between" style="margin-top:18px"><h2 style="margin:0">本次生成结果（${state.scripts.length} 条）</h2><button class="link" onclick="clearCurrentScripts()">清空当前展示</button></div>${statusNotice}${truncateNotice}` +
     state.scripts
       .map((s, i) => {
-        const warnings = (Array.isArray(s.quality_warnings) ? s.quality_warnings : []).filter(
-          w => w.type !== 'cross_version_similar'
-        );
-        const warningHtml = warnings.length
-          ? `<div class="notice" style="margin:8px 0">${warnings.map(w => esc(w.message || '请人工复核')).join('<br>')}</div>`
-          : '';
         const modeLabel = s.mode === 'llm' ? `${s.provider || ''}:${s.model || ''}` : s.mode === 'mock' ? '模拟稿' : s.mode || '';
         return `<div class="card"><div class="row between"><h2>脚本 ${i + 1}${s.target ? ' · ' + esc(s.target) : ''}</h2><div class="row"><span class="tag">${esc(
           s.duration
-        )}</span>${modeLabel ? `<span class="tag">${esc(modeLabel)}</span>` : ''}</div></div>${warningHtml}<textarea id="script${i}" style="min-height:220px" onchange="updateScript(${i},this.value)">${esc(
+        )}</span>${modeLabel ? `<span class="tag">${esc(modeLabel)}</span>` : ''}</div></div><textarea id="script${i}" style="min-height:220px" onchange="updateScript(${i},this.value)">${esc(
           s.text
         )}</textarea><p class="muted">已同步保存至数据库</p><div class="actions"><button onclick="copyScript(${i})">复制脚本</button><button onclick="downloadScriptDocx(${i})">下载 Word</button><button onclick="openScriptInDiagnosis(${i})">进入脚本诊断 →</button><button class="primary" onclick="saveScriptEdit(${i})">保存修改</button></div></div>`;
       })
@@ -252,7 +233,7 @@ async function generate() {
   }
 
   try {
-    const resp = await apiFetch('/api/scripts', {
+    const resp = await apiFetch('/api/scripts/generate', {
       method: 'POST',
       body: formData
     });
@@ -270,7 +251,6 @@ async function generate() {
       requested_count: data.requested_count || Number(count),
       generated_count: data.generated_count || (data.scripts || []).length,
       failed_items: Array.isArray(data.failed_items) ? data.failed_items : [],
-      quality: data.quality || null,
       reference_truncate_info: data.received?.reference_truncate_info || null
     };
     state.scripts = (data.scripts || []).map(s => ({
@@ -280,8 +260,7 @@ async function generate() {
       text: s.text || '',
       mode: s.mode || data.mode || 'mock',
       provider: s.provider || '',
-      model: s.model || '',
-      quality_warnings: Array.isArray(s.quality_warnings) ? s.quality_warnings : []
+      model: s.model || ''
     }));
     generating = false;
     if ($('generateBtn')) {
@@ -294,13 +273,12 @@ async function generate() {
     const generatedCount = Number(data.generated_count || (data.scripts || []).length);
     const requestedCount = Number(data.requested_count || count);
     const partialTip = data.status === 'partial' ? `，已完成 ${generatedCount}/${requestedCount} 个版本` : '';
-    const qualityTip = data.quality?.warning_count ? `，有 ${data.quality.warning_count} 项需人工复核` : '';
     toast(
       data.mode === 'llm'
-        ? `脚本已生成（${modelTip}）${partialTip}${qualityTip}${truncTip}`
+        ? `脚本已生成（${modelTip}）${partialTip}${truncTip}`
         : data.mode === 'mock'
-          ? `后端模拟脚本已生成${partialTip}${qualityTip}${truncTip}`
-          : `脚本已生成${partialTip}${qualityTip}${truncTip}`
+          ? `后端模拟脚本已生成${partialTip}${truncTip}`
+          : `脚本已生成${partialTip}${truncTip}`
     );
   } catch (err) {
     generating = false;

@@ -32,7 +32,7 @@ from app.core.prompt_text import wrap_xml_block
 from app.core.runtime import log_ref, track_event
 from app.core.storage import list_rule_documents, normalize_user_id, save_video_diagnosis
 from app.core.task_scope import normalize_task_id
-from app.documents.rule_compiler import RULE_COMPILER_VERSION, extract_rule_levels, format_rules_for_stage
+from app.documents.rule_compiler import RULE_COMPILER_VERSION, format_rules_for_stage
 
 from .audio import AUDIO_POLICY_VERSION, _transcribe_audio_async
 from .ffmpeg import probe_video_file
@@ -40,7 +40,6 @@ from .prompts import FRAME_OBSERVATION_SYSTEM_PROMPT, VIDEO_FINAL_REVIEW_SYSTEM_
 from .review import (
     REVIEW_SCHEMA_VERSION,
     _apply_video_evidence_guards,
-    _attach_video_evidence,
     _is_meaningless_title,
     _normalize_video_items,
     _validate_video_review,
@@ -102,7 +101,7 @@ async def diagnose_video_file_async(
         video_size = len(video_bytes)
         video_sha = hashlib.sha256(video_bytes).hexdigest()
     else:
-        raise ValueError("请先上传完整的视频文件后再进行视频诊断")
+        raise ValueError("视频文件为空，请重新选择视频")
 
     started = time.perf_counter()
     tid = normalize_task_id(task_id)
@@ -196,8 +195,6 @@ async def diagnose_video_file_async(
         try:
             cached_resp = json.loads(review_cache_file.read_text(encoding="utf-8"))
             if cached_resp.get("ok") and cached_resp.get("items"):
-                from app.diagnosis.diagnoser import _build_diagnosis_summary
-
                 resp_copy = {
                     "ok": True,
                     "model": cached_resp.get("model", ""),
@@ -205,9 +202,6 @@ async def diagnose_video_file_async(
                     "rule_files": [d["filename"] for d in rule_docs],
                     "items": cached_resp["items"],
                     "coverage": cached_resp.get("coverage"),
-                    "checked_rules": len(active_rule_ids) + len(bonus_rule_ids) + len(manual_rule_ids),
-                    "skipped_rules": skipped_rules,
-                    "summary": cached_resp.get("summary") or _build_diagnosis_summary(cached_resp["items"]),
                 }
                 save_warning = ""
                 try:
@@ -494,12 +488,10 @@ async def _diagnose_video_file_core(
         trace_name="video_final_review",
         task_id=tid,
     )
-    rule_levels = extract_rule_levels(rules_payload)
     items = _normalize_video_items(
         review_obj["items"],
         duration,
         bonus_rule_ids=bonus_rule_ids,
-        rule_levels=rule_levels,
     )
 
     real_frames_used = sum(
@@ -527,20 +519,13 @@ async def _diagnose_video_file_core(
         unavailable_intervals=coverage["unavailable_intervals"],
         audio_status=coverage["audio_status"],
     )
-    items = _attach_video_evidence(items, compact_evidence, duration)
     issues_count = sum(1 for r in items if r.get("status") == "issue")
-    from app.diagnosis.diagnoser import _build_diagnosis_summary
-
-    summary = _build_diagnosis_summary(items)
     response = {
         "ok": True,
         "status": "partial" if coverage["incomplete"] else "ok",
         "model": model_used,
         "duration": duration,
         "rule_files": [d["filename"] for d in rule_docs],
-        "checked_rules": len(required_rule_ids) + len(bonus_rule_ids),
-        "skipped_rules": skipped_rules or [],
-        "summary": summary,
         "items": items,
         "coverage": coverage,
     }

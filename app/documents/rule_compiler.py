@@ -352,7 +352,7 @@ async def compile_rules_async(
     text_chain = config.get_model_chain("text")
     primary_model = f"{text_chain[0]['provider']}:{text_chain[0]['model']}" if text_chain else "none"
     cache_hash = hashlib.sha256(
-        f"v{RULE_COMPILER_VERSION}|{primary_model}|trunc={int(is_truncated)}\n{compile_text}".encode("utf-8")
+        f"v{RULE_COMPILER_VERSION}|{primary_model}|trunc={int(is_truncated)}\n{RULE_COMPILE_SYSTEM_PROMPT}\n{compile_text}".encode("utf-8")
     ).hexdigest()[:24]
     cache_file = _rule_cache_dir() / f"compiled-{cache_hash}.json"
     if cache_file.exists():
@@ -804,16 +804,3 @@ def format_rules_for_stage(
 
     logger.debug("规则筛选汇总: stage=%s docs=%d used=%d skipped_rules=%d", ts, len(rule_docs or []), len(payload), len(skipped_rules))
     return StageRulesBundle(payload, required_ids, bonus_ids, skipped_rules)
-
-
-_PAYLOAD_RULE_LEVEL_RE = re.compile(r"\[(R\d{3})\]\[(一票否决|核心规则|建议/加分)\]")
-
-
-def extract_rule_levels(rules_payload: list[dict[str, str]] | None) -> dict[str, str]:
-    """从 format_rules_for_stage 返回的 payload 中解析 {rule_id: level} 映射（veto/core/bonus）。"""
-    levels: dict[str, str] = {}
-    for entry in rules_payload or []:
-        content = str(entry.get("content") or "")
-        for rid, lbl in _PAYLOAD_RULE_LEVEL_RE.findall(content):
-            levels[rid] = _LEVEL_LABEL_INV.get(lbl, "core")
-    return levels

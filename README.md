@@ -29,10 +29,10 @@
 ### 4. 视频成片双轨诊断
 - **完整视频双轨取证流水线（主路径）**：
   - **视觉轨**：`ffmpeg` 按时间窗（默认 10s × 1fps，长边 ≤ 960px）抽帧，调用 `qwen3-vl-plus` 做纯客观画面/硬字幕/证据要素/常驻叠字记录，程序强校验时间戳匹配真实帧标签杜绝时间幻觉，并内置 429 自适应并发池与单窗磁盘缓存。
-  - **音频轨**：`ffmpeg` 按 180 秒切分单声道 16kHz MP3，通过 `astats` 检测数字静音直接跳过，有效音轨调用 `qwen3-asr-flash` 转写口播并分段缓存。
+  - **音频轨**：`ffmpeg` 按 15 秒切分单声道 16kHz MP3，通过 `astats` 检测数字静音直接跳过，有效音轨调用 `qwen3-asr-flash` 转写口播并分段缓存。
   - **证据时间轴与纯文本终审**：归并视听证据时间轴、预计算精确 `M:SS–M:SS` 时间码、动态提取领域术语表修正 ASR/OCR 数字与同音误差，最终交由纯文本大模型（`DeepSeek → Qwen`）输出结构化诊断报告。
   - **两级缓存与 Singleflight 去重**：分离取证级缓存（`capture_key`）与终审级缓存（`review_key`），改规则/标题复诊秒级复用视听取证；进程级 Singleflight 防止连点重复跑 VLM。
-- **浏览器抽帧轻量模式（降级兼容）**：未上传视频文件或运行环境无 `ffmpeg` 时，支持前端抽帧（最多 6 帧）直连多模态诊断。
+- **输入要求**：仅接受完整视频文件，需要可用的 `ffmpeg`，不接受浏览器抽帧 JSON。
 
 ### 5. 模型路由、熔断与 4 级 JSON 自愈
 - 纯文本任务默认 **优先 DeepSeek，失败自动降级千问**；DeepSeek 连续 2 次超时/连接失败后自动熔断冷却 60 秒优先走千问。
@@ -59,11 +59,13 @@
 GEO视频分析/
 ├── app/                              # 后端核心业务包（按基础设施与功能领域分包）
 │   ├── __init__.py
-│   ├── server.py                     # FastAPI 应用入口、lifespan 线程池、全部 /api 路由与静态托管
+│   ├── server.py                     # 应用组装、线程池、请求中间件和静态托管
+│   ├── api/                          # auth、questions、rules、scripts、diagnosis 路由及公共鉴权与计时
 │   ├── core/                         # 基础支撑层
 │   │   ├── __init__.py
 │   │   ├── auth.py                   # 账号校验与 HS256 JWT 签发/验证
-│   │   ├── storage.py                # MySQL / SQLite 双引擎持久化、自动迁移与 (user_id, task_id) 隔离
+│   │   ├── storage.py                # 数据库连接、初始化和按用户/任务隔离的读写
+│   │   ├── storage_migrations.py     # MySQL / SQLite 旧表迁移
 │   │   ├── runtime.py                # 分层滚动日志、脱敏格式化、request_id 上下文、并发信号量与埋点
 │   │   ├── call_log.py               # 外部模型调用批次与单次请求观测统计
 │   │   └── llm_client.py             # LLM 公共调用层（路由、熔断、重试、联网参数与 4 级 JSON 自愈）
@@ -84,11 +86,13 @@ GEO视频分析/
 │   └── diagnosis/                    # 脚本与视频成片诊断模块
 │       ├── __init__.py
 │       ├── diagnoser.py              # 脚本诊断引擎、拍摄执行清单与视频诊断统一入口
-│       └── video_pipeline.py         # 视频双轨取证（VLM ∥ ASR）、两级缓存、时间轴与终审
+│       ├── video/                    # pipeline 编排，ffmpeg、vision、audio、timeline、review 与 prompts
+│       └── video_pipeline.py         # 旧导入路径兼容层
 ├── geo-app/                          # 前端静态页面资源
-│   ├── index.html                    # 页面骨架
-│   ├── style.css                     # 样式表
-│   └── app.js                        # 前端交互、JWT 登录态、X-Task-Id 与全流程联调
+│   ├── index.html                    # 页面骨架，按依赖顺序加载脚本
+│   ├── style.css                     # 引入 css/ 分区样式
+│   ├── js/                           # 工作区、认证及各业务页面
+│   └── app.js                        # 注册页面并启动
 ├── tests/                            # 单元测试与压测脚本
 │   ├── test_question_recommender.py  # 提问词智能推荐、重新推荐、同步入库与表迁移测试
 │   ├── test_mvp_pipeline.py          # 认证、文档解析、规则隔离与脚本生成端到端测试
@@ -252,7 +256,7 @@ node --test tests/test_question_frontend.cjs
 | `/api/diagnosis/script` | `GET` | 查询脚本诊断历史（支持 `limit` / `scope` / `task_id`） |
 | `/api/diagnosis/script` | `POST` | `application/json`（`text` / `extra_rules` / `task_id`）：执行结构化脚本诊断并落库 |
 | `/api/diagnosis/video` | `GET` | 查询视频诊断历史（支持 `limit` / `scope` / `task_id`） |
-| `/api/diagnosis/video` | `POST` | 1. `multipart/form-data`（字段 `video_file`，上限 200MB）：完整视频双轨取证 + 纯文本终审<br>2. `application/json`（`frames` / `title` / `duration` / `script_text` / `extra_rules`）：浏览器抽帧轻量模式 |
+| `/api/diagnosis/video` | `POST` | `multipart/form-data`（字段 `video_file`，上限 200MB）：完整视频双轨取证 + 纯文本终审 |
 | `/api/diagnosis/shooting-sheet` | `POST` | `application/json`（`script_text` / `extra_rules` / `task_id`）：生成拍摄执行清单 |
 
 ---
@@ -281,5 +285,5 @@ tail -f logs/app.log
 tail -f logs/error.log
 
 # 校验数据库连通性并初始化表结构
-python -c "from app.storage import init_db; init_db(); print('DB OK')"
+python -c "from app.core.storage import init_db; init_db(); print('DB OK')"
 ```
