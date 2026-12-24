@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import math
 import tempfile
@@ -12,6 +13,7 @@ import config
 from app.core.adaptive_rate_pool import AdaptiveRatePool
 from app.core.call_log import count_metric, record_failure
 from app.core.llm_client import AuditModelError, complete_model_async
+from app.core.runtime import atomic_write_text
 
 from .ffmpeg import _extract_audio_chunk_sync
 from .timeline import fmt_stamp_m_ss
@@ -42,10 +44,12 @@ async def _transcribe_audio_async(
     total_chunks = max(1, math.ceil(duration / chunk_sec))
     audio_pool = AdaptiveRatePool(config.VIDEO_AUDIO_CONCURRENCY, min_spacing_sec=0.2)
 
+    policy_sig = hashlib.sha256(str(audio_policy).encode("utf-8")).hexdigest()[:8]
+
     async def _run_chunk(idx: int) -> dict[str, Any]:
         c_start = round(idx * chunk_sec, 2)
         c_end = round(min(duration, (idx + 1) * chunk_sec), 2)
-        c_cache = cache_dir / f"audio-{idx:03d}.json"
+        c_cache = cache_dir / f"audio-{policy_sig}-{idx:03d}.json"
         if c_cache.exists():
             try:
                 cached = json.loads(c_cache.read_text(encoding="utf-8"))
@@ -72,7 +76,7 @@ async def _transcribe_audio_async(
                     "ok": True,
                     "audio_policy": audio_policy,
                 }
-                c_cache.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                atomic_write_text(c_cache, json.dumps(rec, ensure_ascii=False))
                 count_metric("silent_chunks")
                 return rec
 
@@ -112,7 +116,7 @@ async def _transcribe_audio_async(
                     "ok": True,
                     "audio_policy": audio_policy,
                 }
-                c_cache.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
+                atomic_write_text(c_cache, json.dumps(rec, ensure_ascii=False))
                 count_metric("audio_completed")
                 return rec
             except AuditModelError as exc:

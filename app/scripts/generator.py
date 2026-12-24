@@ -1,6 +1,7 @@
 """04 脚本生成业务逻辑：FormData 解析、多格式文档提取、模型降级调用与历史持久化。"""
 
 import asyncio
+import copy
 from difflib import SequenceMatcher
 import hashlib
 import io
@@ -548,7 +549,7 @@ async def generate_scripts_async(
         existing_task = _SCRIPT_GEN_INFLIGHT.get(inflight_key)
         if existing_task is not None and not existing_task.done():
             logger.info("脚本生成命中幂等防重，等待已有请求完成: task=%s", tid)
-            return dict(await asyncio.shield(existing_task))
+            return copy.deepcopy(await asyncio.shield(existing_task))
 
     async def _execute_batch() -> dict:
         deadline_monotonic = time.monotonic() + SCRIPT_GENERATION_DEADLINE_SEC
@@ -830,7 +831,7 @@ async def generate_scripts_async(
         task = asyncio.create_task(_execute_batch())
         _SCRIPT_GEN_INFLIGHT[inflight_key] = task
         try:
-            return dict(await task)
+            return copy.deepcopy(await task)
         finally:
             if _SCRIPT_GEN_INFLIGHT.get(inflight_key) is task:
                 _SCRIPT_GEN_INFLIGHT.pop(inflight_key, None)

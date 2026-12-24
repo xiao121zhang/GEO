@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -29,7 +30,7 @@ from app.core.adaptive_rate_pool import AdaptiveRatePool
 from app.core.call_log import call_batch
 from app.core.llm_client import request_audit_json
 from app.core.prompt_text import wrap_xml_block
-from app.core.runtime import log_ref, track_event
+from app.core.runtime import atomic_write_text, log_ref, track_event
 from app.core.storage import list_rule_documents, normalize_user_id, save_video_diagnosis
 from app.core.task_scope import normalize_task_id
 from app.documents.rule_compiler import RULE_COMPILER_VERSION, format_rules_for_stage
@@ -257,7 +258,7 @@ async def diagnose_video_file_async(
     existing_task = _VIDEO_INFLIGHT.get(inflight_key)
     if existing_task is not None and not existing_task.done():
         logger.info("视频诊断命中 Singleflight 并发去重，等待已有任务完成: review_key=%s", review_key)
-        return dict(await asyncio.shield(existing_task))
+        return copy.deepcopy(await asyncio.shield(existing_task))
 
     async def _execute_dual_track() -> dict[str, Any]:
         return await _diagnose_video_file_core(
@@ -288,7 +289,7 @@ async def diagnose_video_file_async(
     task = asyncio.create_task(_execute_dual_track())
     _VIDEO_INFLIGHT[inflight_key] = task
     try:
-        return await task
+        return copy.deepcopy(await task)
     finally:
         if _VIDEO_INFLIGHT.get(inflight_key) is task:
             _VIDEO_INFLIGHT.pop(inflight_key, None)
@@ -536,7 +537,7 @@ async def _diagnose_video_file_core(
     cache_warning = ""
     if can_cache:
         try:
-            review_cache_file.write_text(json.dumps(response, ensure_ascii=False), encoding="utf-8")
+            atomic_write_text(review_cache_file, json.dumps(response, ensure_ascii=False))
             saved_cache = True
         except Exception:
             logger.exception("视频终审缓存写入失败: task=%s model=%s", tid, model_used)

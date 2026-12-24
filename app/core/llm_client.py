@@ -232,9 +232,10 @@ def _record_provider_outcome(provider: str, ok: bool, code: str = "") -> None:
     if provider != "deepseek":
         return
     if ok:
-        if _DEEPSEEK_FAIL_STREAK >= 2:
+        if _DEEPSEEK_FAIL_STREAK >= 2 or _DEEPSEEK_COOLDOWN_UNTIL > 0.0:
             logger.info("模型连接已恢复: provider=deepseek failures=%d", _DEEPSEEK_FAIL_STREAK)
         _DEEPSEEK_FAIL_STREAK = 0
+        _DEEPSEEK_COOLDOWN_UNTIL = 0.0
         return
     if code in ("MODEL_TIMEOUT", "MODEL_CONNECTION"):
         _DEEPSEEK_FAIL_STREAK += 1

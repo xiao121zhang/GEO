@@ -5,9 +5,12 @@ import hashlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
+import time
 import traceback
 import weakref
 
@@ -49,6 +52,43 @@ _SECRET_VALUE = re.compile(
 def log_ref(value: str) -> str:
     """只在日志中使用短标识，不记录原始用户名或文件名。"""
     return hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()[:12] if value else "-"
+
+
+def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """原子写入文本文件：先写同目录临时文件再 os.replace，避免并发或异常导致半截缓存文件。"""
+    if not isinstance(path, (str, os.PathLike)):
+        path.write_text(content, encoding=encoding)
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, target)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _redact(text: str) -> str:

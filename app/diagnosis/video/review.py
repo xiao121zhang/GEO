@@ -174,7 +174,7 @@ def _apply_video_evidence_guards(
     # 仅在音频取证异常或关闭时视为音频证据缺失；absent/no_speech 是已观测到的“无音轨/无口播”事实，不应误伤。
     audio_unavailable = audio_status in {"unavailable", "incomplete", "disabled"}
     # 排除视觉轨硬字幕及宽泛单字“说”，避免误伤纯画面/静音视频里的字幕与说明类规则。
-    audio_rule_re = re.compile(r"口播|旁白|音频|声音|语音|配音|念白|口述", re.I)
+    audio_rule_re = re.compile(r"口播|旁白|音频|声音|语音|配音|念白|口述|话术|开场白|吐字|语速|念出|口头", re.I)
     for item in items:
         if item.get("status") not in {"pass", "optional"}:
             continue
@@ -182,10 +182,16 @@ def _apply_video_evidence_guards(
         overlaps_unavailable = False
         if interval is not None:
             start, end = interval
-            overlaps_unavailable = any(
-                start < float(u.get("end", 0)) and end > float(u.get("start", 0))
-                for u in unavailable_intervals
-            )
+            for u in unavailable_intervals:
+                u_start = float(u.get("start", 0))
+                u_end = float(u.get("end", 0))
+                if start == end:
+                    if u_start <= start <= u_end:
+                        overlaps_unavailable = True
+                        break
+                elif start < u_end and end > u_start:
+                    overlaps_unavailable = True
+                    break
         elif item.get("loc") == "全片" and unavailable_intervals:
             overlaps_unavailable = True
         audio_dependent = audio_unavailable and audio_rule_re.search(

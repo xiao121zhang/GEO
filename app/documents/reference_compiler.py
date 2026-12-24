@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -22,6 +23,7 @@ from typing import Any
 
 import config
 from app.core.llm_client import request_audit_json
+from app.core.runtime import atomic_write_text
 from app.documents.reference_integrity import (
     conflicting_quantity_claims,
     extract_quantities,
@@ -330,7 +332,7 @@ async def compile_reference_async(
     existing_task = _REF_COMPILE_INFLIGHT.get(cache_key)
     if existing_task is not None and not existing_task.done():
         logger.info("参考资料提纯命中 Singleflight 并发去重，等待复用: key=%s", cache_key)
-        return dict(await asyncio.shield(existing_task))
+        return copy.deepcopy(await asyncio.shield(existing_task))
 
     async def _run_compile() -> dict[str, Any]:
         started = time.perf_counter()
@@ -401,10 +403,20 @@ async def compile_reference_async(
                 "warnings": warnings,
                 "prompt_text": prompt_text,
             }
-            try:
-                cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            except Exception:
-                logger.exception("参考资料缓存写入失败: key=%s", cache_key)
+            fallback_models = {f"{c['provider']}:{c['model']}" for c in text_chain[1:]}
+            # 仅当未发生熔断降级（产出模型不在备选降级模型集中）时写入主模型磁盘缓存
+            if model_used not in fallback_models:
+                try:
+                    atomic_write_text(cache_file, json.dumps(result, ensure_ascii=False))
+                except Exception:
+                    logger.exception("参考资料缓存写入失败: key=%s", cache_key)
+            else:
+                logger.info(
+                    "参考资料提纯使用降级模型，跳过主模型磁盘缓存写入: key=%s primary=%s used=%s",
+                    cache_key,
+                    primary_model,
+                    model_used,
+                )
             logger.info(
                 "参考资料提纯完成 (%dms): model=%s status=%s raw_chars=%d -> prompt_chars=%d points=%d facts=%d sources=%d conflicts=%d",
                 int((time.perf_counter() - started) * 1000),
@@ -437,7 +449,7 @@ async def compile_reference_async(
     task = asyncio.create_task(_run_compile())
     _REF_COMPILE_INFLIGHT[cache_key] = task
     try:
-        return dict(await task)
+        return copy.deepcopy(await task)
     finally:
         if _REF_COMPILE_INFLIGHT.get(cache_key) is task:
             _REF_COMPILE_INFLIGHT.pop(cache_key, None)

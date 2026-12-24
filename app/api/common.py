@@ -57,7 +57,10 @@ def _resolve_history_scope(user: dict, scope: str, *, default: str = "mine") -> 
 
 
 def public_user(user: dict) -> dict:
-    return {"id": int(user["id"]), "username": str(user["username"]), "role": str(user.get("role") or "user")}
+    username = str(user.get("username") or "").strip()
+    if not username:
+        raise ValueError("用户记录缺少有效 username")
+    return {"id": int(user["id"]), "username": username, "role": str(user.get("role") or "user")}
 
 
 async def get_current_user(request: Request) -> dict | None:

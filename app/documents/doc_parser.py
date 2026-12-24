@@ -258,19 +258,21 @@ def _call_qwen_image_vision(provider_cfg: dict[str, str], image_data_url: str, f
 
 
 def _extract_image_text(data: bytes, filename: str) -> str:
-    """使用千问多模态模型解析图片文件（带 SHA-256 内存缓存与大图规范化）。"""
-    file_hash = hashlib.sha256(data).hexdigest()
-    with _IMAGE_CACHE_LOCK:
-        cached = _IMAGE_PARSE_CACHE.get(file_hash)
-        if cached is not None:
-            _IMAGE_PARSE_CACHE.move_to_end(file_hash)
-            logger.info("图片命中解析缓存: file_id=%s chars=%d", file_hash[:12], len(cached))
-            return cached
-
+    """使用千问多模态模型解析图片文件（带 SHA-256 + 模型/提示词指纹内存缓存与大图规范化）。"""
     vision_chain = config.get_model_chain("multimodal")
     if not vision_chain:
         raise ValueError("未配置千问多模态模型（DASHSCOPE_API_BASE / DASHSCOPE_API_KEY / DASHSCOPE_MODEL），无法解析图片")
     provider_cfg = vision_chain[0]
+
+    file_hash = hashlib.sha256(data).hexdigest()
+    prompt_sig = hashlib.sha256(IMAGE_VISION_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
+    cache_key = f"{file_hash}|{provider_cfg['model']}|{prompt_sig}"
+    with _IMAGE_CACHE_LOCK:
+        cached = _IMAGE_PARSE_CACHE.get(cache_key)
+        if cached is not None:
+            _IMAGE_PARSE_CACHE.move_to_end(cache_key)
+            logger.info("图片命中解析缓存: file_id=%s chars=%d", file_hash[:12], len(cached))
+            return cached
 
     try:
         from PIL import Image
@@ -310,8 +312,8 @@ def _extract_image_text(data: bytes, filename: str) -> str:
         len(text),
     )
     with _IMAGE_CACHE_LOCK:
-        _IMAGE_PARSE_CACHE[file_hash] = text
-        _IMAGE_PARSE_CACHE.move_to_end(file_hash)
+        _IMAGE_PARSE_CACHE[cache_key] = text
+        _IMAGE_PARSE_CACHE.move_to_end(cache_key)
         while len(_IMAGE_PARSE_CACHE) > _IMAGE_CACHE_MAX_ITEMS:
             _IMAGE_PARSE_CACHE.popitem(last=False)
     return text

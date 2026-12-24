@@ -30,6 +30,11 @@ from app.core.storage import get_store_summary, init_db
 async def _lifespan(_app: FastAPI):
     if not logging.getLogger().handlers:
         setup_runtime()
+    if config.UVICORN_WORKERS > 1:
+        logger.warning(
+            "当前以多进程模式运行 (UVICORN_WORKERS=%d)：模型熔断与 Singleflight 去重为单进程作用域",
+            config.UVICORN_WORKERS,
+        )
     loop = asyncio.get_running_loop()
     executor = ThreadPoolExecutor(
         max_workers=config.ASYNC_THREAD_POOL_SIZE,

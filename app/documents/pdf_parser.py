@@ -21,7 +21,7 @@ from contextvars import copy_context
 
 import config
 from app.core.call_log import call_batch, count_metric, model_request, record_failure
-from app.core.runtime import log_ref
+from app.core.runtime import atomic_write_text, log_ref
 from app.documents.reference_integrity import (
     prefer_native_specifications,
     sanitize_quantity_relations,
@@ -45,18 +45,22 @@ _VISION_CLIENTS: dict[tuple[str, str], object] = {}
 _VISION_CLIENTS_LOCK = threading.Lock()
 
 
-def _pdf_disk_cache_path(file_hash: str) -> "Path":
+def _pdf_cache_key(file_hash: str) -> str:
+    """统一内存、Singleflight 与磁盘缓存键（含版本、文件哈希、多模态模型与提示词指纹）。"""
+    vision_chain = config.get_model_chain("multimodal")
+    vmodel = vision_chain[0]["model"] if vision_chain else "none"
+    prompt_sig = hashlib.sha256(PDF_VISION_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
+    return hashlib.sha256(
+        f"v{PDF_DISK_CACHE_VERSION}|{file_hash}|{vmodel}|{prompt_sig}".encode("utf-8")
+    ).hexdigest()[:24]
+
+
+def _pdf_disk_cache_path(cache_key: str) -> "Path":
     from pathlib import Path
 
     d = Path(config.DATA_DIR) / "pdf_cache"
     d.mkdir(parents=True, exist_ok=True)
-    vision_chain = config.get_model_chain("multimodal")
-    vmodel = vision_chain[0]["model"] if vision_chain else "none"
-    prompt_sig = hashlib.sha256(PDF_VISION_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
-    key = hashlib.sha256(
-        f"v{PDF_DISK_CACHE_VERSION}|{file_hash}|{vmodel}|{prompt_sig}".encode("utf-8")
-    ).hexdigest()[:24]
-    return d / f"pdf-{key}.txt"
+    return d / f"pdf-{cache_key}.txt"
 
 
 def _get_vision_client(base_url: str, api_key: str):
@@ -715,19 +719,20 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
         raise ValueError("后端未安装 pypdfium2，请先执行 pip install -r requirements.txt") from exc
 
     file_hash = hashlib.sha256(data).hexdigest()
+    cache_key = _pdf_cache_key(file_hash)
     logger.info("PDF 解析开始: file_id=%s bytes=%d", file_hash[:12], len(data))
     waited = False
     inflight_event: threading.Event | None = None
     while True:
         with _PDF_CACHE_LOCK:
-            cached_text = _PDF_PARSE_CACHE.get(file_hash)
+            cached_text = _PDF_PARSE_CACHE.get(cache_key)
             if cached_text is not None:
-                _PDF_PARSE_CACHE.move_to_end(file_hash)
+                _PDF_PARSE_CACHE.move_to_end(cache_key)
                 break
-            existing = _PDF_INFLIGHT.get(file_hash)
+            existing = _PDF_INFLIGHT.get(cache_key)
             if existing is None:
                 inflight_event = threading.Event()
-                _PDF_INFLIGHT[file_hash] = inflight_event
+                _PDF_INFLIGHT[cache_key] = inflight_event
                 break
         # Singleflight：另一线程正在解析同一份 PDF，等待其写缓存后直接复用，避免缓存击穿
         waited = True
@@ -739,30 +744,30 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
 
     try:
         # 生产环境复用磁盘缓存，服务重启后同一份 PDF 无需重复视觉识别（测试环境保持内存缓存隔离）
-        disk_cache = None if config.is_test_runtime() else _pdf_disk_cache_path(file_hash)
+        disk_cache = None if config.is_test_runtime() else _pdf_disk_cache_path(cache_key)
         if disk_cache is not None and disk_cache.exists():
             try:
                 disk_text = disk_cache.read_text(encoding="utf-8")
                 if disk_text.strip():
-                    _set_cached_pdf_text(file_hash, disk_text)
+                    _set_cached_pdf_text(cache_key, disk_text)
                     logger.info("PDF 解析命中磁盘缓存: file_id=%s chars=%d", file_hash[:12], len(disk_text))
                     return disk_text
             except Exception:
                 pass
 
         final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
-        _set_cached_pdf_text(file_hash, final_text)
+        _set_cached_pdf_text(cache_key, final_text)
         if disk_cache is not None:
             try:
-                disk_cache.write_text(final_text, encoding="utf-8")
+                atomic_write_text(disk_cache, final_text)
             except Exception:
                 pass
         return final_text
     finally:
         if inflight_event is not None:
             with _PDF_CACHE_LOCK:
-                if _PDF_INFLIGHT.get(file_hash) is inflight_event:
-                    _PDF_INFLIGHT.pop(file_hash, None)
+                if _PDF_INFLIGHT.get(cache_key) is inflight_event:
+                    _PDF_INFLIGHT.pop(cache_key, None)
             inflight_event.set()
 
 

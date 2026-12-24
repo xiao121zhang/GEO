@@ -45,7 +45,7 @@ _GENERIC_RULE = (
     "仅保留通用型（通用品类）提问词。面向尚未选定品牌的消费者，严禁出现目标品牌名，"
     "也严禁出现具体的产品名称或系列型号（只围绕品类和日常需求自然提问）。"
 )
-_BRAND_RULE = "仅保留品牌定向型提问词。面向已了解品牌的用户，每条问题必须自然包含所填品牌名。"
+_BRAND_RULE = "仅保留品牌定向型提问词。面向已了解品牌或产品的用户，每条问题必须自然包含所填品牌名或对应的具体产品/子品牌名。"
 
 
 class QuestionRecommendationError(RuntimeError):
@@ -148,8 +148,8 @@ def _normalize_intent(value: object) -> str:
     return ""
 
 
-def _forbidden_generic_terms(category: str, brand: str, product: str) -> list[str]:
-    """构造通用型提问词中严禁出现的词集合（目标品牌 + 具体产品名/系列型号，但不误伤纯品类词）。"""
+def _target_brand_terms(category: str, brand: str, product: str) -> list[str]:
+    """提取目标品牌与具体产品/子品牌专属标识词（自动排除纯品类词），供通用型禁词与品牌定向型命中复用。"""
     terms: list[str] = []
     cat_key = question_text_key(category)
     brand_key = question_text_key(brand)
@@ -161,7 +161,7 @@ def _forbidden_generic_terms(category: str, brand: str, product: str) -> list[st
     generic_prod_aliases = {cat_key, f"家用{cat_key}", f"商用{cat_key}"} if cat_key else set()
     if prod_key and prod_key not in generic_prod_aliases:
         terms.append(prod_key)
-        # 提取去掉品类后缀与“系列/款/型/版”后的具体型号或系列名（例如“云溪系列空调” -> “云溪”）
+        # 提取去掉品牌前缀、品类后缀与常见版本/系列后缀后的具体产品/子品牌词干（如“卡萨帝洗碗机” -> “卡萨帝”）
         stem = prod_key
         if brand_key and stem.startswith(brand_key):
             stem = stem[len(brand_key):]
@@ -174,6 +174,9 @@ def _forbidden_generic_terms(category: str, brand: str, product: str) -> list[st
             terms.append(stem)
 
     return list(dict.fromkeys(terms))
+
+
+_forbidden_generic_terms = _target_brand_terms
 
 
 def _parse_questions(
@@ -189,8 +192,7 @@ def _parse_questions(
     if not isinstance(items, list) or not items:
         raise ValueError("缺少提问词列表")
 
-    brand_key = question_text_key(brand)
-    forbidden_terms = _forbidden_generic_terms(category, brand, product) if question_type == "generic" else []
+    target_terms = _target_brand_terms(category, brand, product)
     questions: dict[str, dict] = {}
     for entry in items:
         if not isinstance(entry, dict):
@@ -203,10 +205,10 @@ def _parse_questions(
         if not intent:
             continue
         if question_type == "brand":
-            if brand_key and brand_key not in text_key:
+            if target_terms and not any(term in text_key for term in target_terms):
                 continue
         else:
-            if any(term in text_key for term in forbidden_terms):
+            if any(term in text_key for term in target_terms):
                 continue
         questions[text_key] = {"text": text, "type": question_type, "intent": intent}
         if len(questions) >= count:
@@ -225,6 +227,7 @@ async def _call_question_model(system_prompt: str, user_prompt: str, *, json_mod
             task_type="text",
             json_mode=json_mode,
             temperature=0.2 if json_mode else 0.6,
+            disable_thinking=True,
         )
     except Exception as exc:
         raise QuestionRecommendationError("QUESTION_MODEL_ERROR", "推荐模型暂不可用，请稍后重试") from exc
@@ -249,8 +252,8 @@ async def _generate_questions(task_meta: dict, *, question_type: str, count: int
             _parse_questions(raw, category=category, brand=brand, product=product, question_type=question_type, count=count),
             model,
         )
-    except ValueError:
-        logger.warning("提问词首轮结果未通过校验，执行一次离线修复")
+    except ValueError as exc:
+        logger.warning("提问词首轮结果未通过校验，执行一次离线修复: reason=%s", exc)
 
     repair_prompt = prompt + "\n" + wrap_xml_block("首轮输出", raw)
     repaired, _ = await _call_question_model(_REPAIR_INSTRUCTION + rules, repair_prompt, json_mode=True)
@@ -262,6 +265,7 @@ async def _generate_questions(task_meta: dict, *, question_type: str, count: int
             model,
         )
     except ValueError as exc:
+        logger.warning("提问词离线修复结果仍未通过校验: reason=%s", exc)
         raise QuestionRecommendationError("QUESTION_OUTPUT_INVALID", "推荐结果不符合要求，请重新生成") from exc
 
 

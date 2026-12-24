@@ -2,27 +2,50 @@
 
 import re
 
+_RESERVED_XML_TAGS = (
+    "任务",
+    "规则",
+    "手动规则",
+    "脚本",
+    "对照脚本",
+    "证据时间轴",
+    "未观测区间",
+    "视频信息",
+    "拟发布标题",
+)
+
 
 def escape_xml_tag(text: str, tag: str) -> str:
-    """转义用户内容中可能出现的同名闭合标签（如 </脚本>），防止破坏标签分块边界。"""
+    """转义用户内容中可能出现的同名或系统保留分块标签（如 </规则>、<规则>），防止破坏标签分块边界。"""
     raw = str(text or "")
-    if not raw or not tag:
+    if not raw:
         return raw
+    tags = [t for t in dict.fromkeys((*_RESERVED_XML_TAGS, str(tag or "").strip())) if t]
+    if not tags:
+        return raw
+    pattern = "|".join(re.escape(t) for t in tags)
     return re.sub(
-        rf"</\s*{re.escape(tag)}\s*>",
-        f"&lt;/{tag}&gt;",
+        rf"<(/?)\s*({pattern})\b([^>]*)>",
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}{m.group(3)}&gt;",
         raw,
         flags=re.IGNORECASE,
     )
 
 
 def wrap_xml_block(tag: str, content: str, attrs: dict[str, str] | None = None) -> str:
-    """将业务文本包裹为成对 XML 分块标签，自动转义内容中的同名闭合标签。"""
+    """将业务文本包裹为成对 XML 分块标签，自动转义内容中的同名/保留标签与属性尖括号。"""
     attr_str = ""
     if attrs:
         parts = []
         for k, v in attrs.items():
-            safe_v = str(v or "").replace('"', "”").replace("\n", " ").strip()
+            safe_v = (
+                str(v or "")
+                .replace('"', "”")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\n", " ")
+                .strip()
+            )
             if safe_v:
                 parts.append(f'{k}="{safe_v}"')
         if parts:

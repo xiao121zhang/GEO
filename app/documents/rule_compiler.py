@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 import config
 from app.core.llm_client import request_audit_json
 from app.core.call_log import call_batch
-from app.core.runtime import log_ref
+from app.core.runtime import atomic_write_text, log_ref
 
 logger = logging.getLogger(__name__)
 
@@ -413,10 +413,21 @@ async def compile_rules_async(
             "error": f"文档超过 {MAX_TOTAL_COMPILE_CHARS} 字上限已截断，仅提取了前半部分规则" if is_truncated else "",
             "rules": rules,
         }
-        try:
-            cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            logger.exception("规则缓存写入失败: file_id=%s", file_id)
+        used_models = {m for _, m in chunk_results if m}
+        fallback_models = {f"{c['provider']}:{c['model']}" for c in text_chain[1:]}
+        # 仅当未发生熔断降级（产出模型不在备选降级模型集中）时写入主模型磁盘缓存，避免降级结果永久污染主键
+        if not (used_models & fallback_models):
+            try:
+                atomic_write_text(cache_file, json.dumps(result, ensure_ascii=False))
+            except Exception:
+                logger.exception("规则缓存写入失败: file_id=%s", file_id)
+        else:
+            logger.info(
+                "规则编译使用降级模型，跳过主模型磁盘缓存写入: file=%s primary=%s used=%s",
+                file_id,
+                primary_model,
+                ",".join(sorted(used_models)),
+            )
         logger.info(
             "规则编译完成 (%dms): file=%s chunks=%d status=%s model=%s total=%d (veto=%d core=%d bonus=%d)",
             int((time.perf_counter() - started) * 1000),

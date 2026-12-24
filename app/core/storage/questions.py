@@ -11,7 +11,7 @@ from app.core.question_rules import (
 )
 from app.core.storage_migrations import _align_question_lists, _parse_question_list_field
 
-from .connection import _now_str, _open_conn, _sql, init_db, normalize_task_id, normalize_user_id
+from .connection import _now_str, _open_conn, _sql, _use_mysql, init_db, normalize_task_id, normalize_user_id
 
 _QUESTIONS_INSERT_SQL = """
     INSERT INTO geo_questions (
@@ -71,11 +71,16 @@ def save_recommended_questions(
     if not deduped_items:
         return []
 
-    lookup_sql = _sql("SELECT id, question_text, question_type FROM geo_questions WHERE user_id = ? AND task_id = ?")
+    lookup_sql = _sql(
+        "SELECT id, question_text, question_type FROM geo_questions WHERE user_id = ? AND task_id = ?"
+        + (" FOR UPDATE" if _use_mysql() else "")
+    )
     insert_sql = _sql(_QUESTIONS_INSERT_SQL)
     update_sql = _sql(_QUESTIONS_UPDATE_SQL)
 
     with _open_conn() as connection, closing(connection.cursor()) as cursor:
+        if not _use_mysql() and not getattr(connection, "in_transaction", False):
+            cursor.execute("BEGIN IMMEDIATE")
         cursor.execute(lookup_sql, (uid, tid))
         existing = cursor.fetchone()
         if existing is None:
@@ -146,12 +151,17 @@ def sync_task_questions(user_id: str, task_id: str, task_meta: dict, items: list
     now = _now_str()
 
     deduped_items = _dedupe_question_items(items, default_source=MANUAL_QUESTION_SOURCE)
-    lookup_sql = _sql("SELECT id FROM geo_questions WHERE user_id = ? AND task_id = ?")
+    lookup_sql = _sql(
+        "SELECT id FROM geo_questions WHERE user_id = ? AND task_id = ?"
+        + (" FOR UPDATE" if _use_mysql() else "")
+    )
     delete_sql = _sql("DELETE FROM geo_questions WHERE id = ?")
     insert_sql = _sql(_QUESTIONS_INSERT_SQL)
     update_sql = _sql(_QUESTIONS_UPDATE_SQL)
 
     with _open_conn() as connection, closing(connection.cursor()) as cursor:
+        if not _use_mysql() and not getattr(connection, "in_transaction", False):
+            cursor.execute("BEGIN IMMEDIATE")
         cursor.execute(lookup_sql, (uid, tid))
         existing = cursor.fetchone()
         if not deduped_items:

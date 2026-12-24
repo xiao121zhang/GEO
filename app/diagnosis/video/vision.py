@@ -9,6 +9,7 @@ from typing import Any
 from app.core.adaptive_rate_pool import AdaptiveRatePool
 from app.core.call_log import count_metric, record_failure
 from app.core.llm_client import AuditModelError, complete_model_async
+from app.core.runtime import atomic_write_text
 
 from .ffmpeg import _extract_window_frames_sync
 from .prompts import FRAME_OBSERVATION_SYSTEM_PROMPT
@@ -139,7 +140,7 @@ async def _observe_window_async(
     vision_pool: AdaptiveRatePool,
 ) -> dict[str, Any]:
     """对单个 6 秒时间窗执行抽帧 + qwen3-vl-plus 结构化观察（带磁盘缓存与失败隔离）。"""
-    seg_cache = cache_dir / f"segment-{win_idx:04d}.json"
+    seg_cache = cache_dir / f"segment-{capture_key[:8]}-{win_idx:04d}.json"
     if seg_cache.exists():
         try:
             cached = json.loads(seg_cache.read_text(encoding="utf-8"))
@@ -224,7 +225,7 @@ async def _observe_window_async(
                     "reason": "",
                     "observation": validated,
                 }
-                seg_cache.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                atomic_write_text(seg_cache, json.dumps(result, ensure_ascii=False))
                 count_metric("visual_completed")
                 return result
             count_metric("invalid_observations")

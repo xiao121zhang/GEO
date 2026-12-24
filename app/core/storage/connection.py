@@ -31,9 +31,15 @@ def _current_db_target() -> tuple:
     return ("sqlite", str(config.DB_PATH))
 
 
-def normalize_user_id(user_id: str | int | None) -> str:
+def normalize_user_id(user_id: str | int | None, *, allow_default: bool = True) -> str:
     cleaned = str(user_id or "").strip()[:64]
-    return cleaned or config.ADMIN_USERNAME
+    if cleaned:
+        return cleaned
+    if not allow_default:
+        raise ValueError("缺少有效 user_id")
+    if not config.is_test_runtime():
+        logger.warning("normalize_user_id 收到空值，已回退到默认管理员账户")
+    return config.ADMIN_USERNAME
 
 
 def _use_mysql() -> bool:
@@ -75,7 +81,7 @@ def _connect():
     else:
         config.DATA_DIR.mkdir(parents=True, exist_ok=True)
         config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(config.DB_PATH))
+        conn = sqlite3.connect(str(config.DB_PATH), timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
             with conn:
