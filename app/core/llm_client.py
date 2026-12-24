@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 import re
@@ -180,7 +181,7 @@ def _extract_error_meta(exc: Exception) -> tuple[str, int | None, float | None]:
                 retry_after = None
 
     msg = str(exc).lower()
-    if "timeout" in msg or "timed out" in msg:
+    if isinstance(exc, TimeoutError) or "timeout" in msg or "timed out" in msg:
         return "MODEL_TIMEOUT", status, retry_after
     if "connection" in msg or "connect" in msg or "network" in msg:
         return "MODEL_CONNECTION", status, retry_after
@@ -256,6 +257,7 @@ async def complete_model_async(
     attempts: list[ModelAttempt] | None = None,
     web_search: bool | None = None,
     disable_thinking: bool | None = None,
+    deadline_monotonic: float | None = None,
 ) -> tuple[str, str]:
     """统一模型调用（支持 DeepSeek→Qwen 自动降级、JSON 关闭思考、finish_reason 截断检测）。
 
@@ -271,9 +273,43 @@ async def complete_model_async(
     last_exc: AuditModelError | None = None
     fallback_attempted = False
 
-    async def _send(client, params, tag):
+    def remaining_budget() -> float | None:
+        if deadline_monotonic is None:
+            return None
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 0:
+            count_metric("deadline_exhausted")
+            raise AuditModelError("脚本生成时间预算已耗尽", code="MODEL_TIMEOUT", fallback_attempted=fallback_attempted)
+        return remaining
+
+    @asynccontextmanager
+    async def model_slot():
+        remaining = remaining_budget()
+        if remaining is None:
+            async with llm_sem:
+                yield
+            return
+        try:
+            async with asyncio.timeout(remaining):
+                await llm_sem.acquire()
+        except TimeoutError as exc:
+            count_metric("deadline_exhausted")
+            raise AuditModelError("脚本生成排队时间预算已耗尽", code="MODEL_TIMEOUT", fallback_attempted=fallback_attempted) from exc
+        try:
+            yield
+        finally:
+            llm_sem.release()
+
+    async def _send(client, params, tag, attempt_deadline):
+        remaining = remaining_budget()
         with model_request(tag, attempts):
-            return await client.chat.completions.create(**params)
+            if attempt_deadline is None:
+                return await client.chat.completions.create(**params)
+            timeout = min(remaining, attempt_deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("model attempt timeout")
+            async with asyncio.timeout(timeout):
+                return await client.chat.completions.create(**params)
 
     with call_batch(task_type, model=chain[0]["model"]):
         for idx, cfg in enumerate(chain):
@@ -318,16 +354,19 @@ async def complete_model_async(
             failure_stage = "model_client"
             started = time.perf_counter()
             try:
-                async with llm_sem:
+                async with model_slot():
+                    remaining = remaining_budget()
+                    attempt_timeout = min(req_timeout, remaining) if remaining is not None else req_timeout
+                    attempt_deadline = time.monotonic() + attempt_timeout if remaining is not None else None
                     async with AsyncOpenAI(
                         api_key=cfg["api_key"],
                         base_url=base_url,
-                        timeout=req_timeout,
+                        timeout=attempt_timeout,
                         max_retries=0,
                     ) as client:
                         failure_stage = None  # SDK 调用异常已由 model_request 记录。
                         try:
-                            resp = await _send(client, kwargs, f"{provider}:{model}")
+                            resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
                         except Exception as inner_exc:
                             # 兼容部分 OpenAI 兼容网关不支持 extra_body(thinking/enable_search) 或 tools(web_search) 的情况
                             inner_msg = str(inner_exc).lower()
@@ -338,7 +377,7 @@ async def complete_model_async(
                                 count_metric("unsupported_params")
                                 kwargs.pop("tools", None)
                                 kwargs.pop("extra_body", None)
-                                resp = await _send(client, kwargs, f"{provider}:{model}")
+                                resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
                             else:
                                 raise
 
@@ -358,7 +397,9 @@ async def complete_model_async(
                 return content, f"{provider}:{model}"
             except AuditModelError as exc:
                 last_exc = exc
-                if exc.code == "MODEL_OUTPUT_LENGTH":
+                if exc.code == "MODEL_OUTPUT_LENGTH" or (
+                    deadline_monotonic is not None and exc.code == "MODEL_TIMEOUT"
+                ):
                     raise
             except Exception as exc:
                 if failure_stage:

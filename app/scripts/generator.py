@@ -605,7 +605,6 @@ async def generate_scripts_async(
                     preformatted_rules=preformatted_rules,
                     script_type=script_type,
                 )
-                remaining = max(5.0, min(SCRIPT_MODEL_TIMEOUT_SEC, deadline_monotonic - time.monotonic()))
                 try:
                     text, model_tag = await complete_model_async(
                         [
@@ -616,7 +615,8 @@ async def generate_scripts_async(
                         json_mode=False,
                         long_context=False,
                         temperature=0.7,
-                        timeout_sec=remaining,
+                        timeout_sec=SCRIPT_MODEL_TIMEOUT_SEC,
+                        deadline_monotonic=deadline_monotonic,
                         attempts=attempts,
                         web_search=False,
                         disable_thinking=True,

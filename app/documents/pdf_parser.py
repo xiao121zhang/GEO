@@ -737,19 +737,19 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
         logger.info("PDF 解析缓存命中: file_id=%s waited=%s chars=%d", file_hash[:12], waited, len(cached_text))
         return cached_text
 
-    # 生产环境复用磁盘缓存，服务重启后同一份 PDF 无需重复视觉识别（测试环境保持内存缓存隔离）
-    disk_cache = None if config.is_test_runtime() else _pdf_disk_cache_path(file_hash)
-    if disk_cache is not None and disk_cache.exists():
-        try:
-            disk_text = disk_cache.read_text(encoding="utf-8")
-            if disk_text.strip():
-                _set_cached_pdf_text(file_hash, disk_text)
-                logger.info("PDF 解析命中磁盘缓存: file_id=%s chars=%d", file_hash[:12], len(disk_text))
-                return disk_text
-        except Exception:
-            pass
-
     try:
+        # 生产环境复用磁盘缓存，服务重启后同一份 PDF 无需重复视觉识别（测试环境保持内存缓存隔离）
+        disk_cache = None if config.is_test_runtime() else _pdf_disk_cache_path(file_hash)
+        if disk_cache is not None and disk_cache.exists():
+            try:
+                disk_text = disk_cache.read_text(encoding="utf-8")
+                if disk_text.strip():
+                    _set_cached_pdf_text(file_hash, disk_text)
+                    logger.info("PDF 解析命中磁盘缓存: file_id=%s chars=%d", file_hash[:12], len(disk_text))
+                    return disk_text
+            except Exception:
+                pass
+
         final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
         _set_cached_pdf_text(file_hash, final_text)
         if disk_cache is not None:

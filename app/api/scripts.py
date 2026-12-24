@@ -192,6 +192,7 @@ async def _handle_generate_scripts(
         "script_generate", status=status, requested=requested, task_id=task_id, duration_ms=elapsed_ms,
         mode=result.get("mode"), models_used=result.get("models_used", []), duration=received.get("duration"),
         script_type=received.get("script_type", ""), count=len(scripts_out),
+        saved_count=len(result.get("saved_ids") or []),
         rule_files_count=received.get("rule_files_count", 0), extra_rules_count=received.get("rules_count", 0),
         has_ref_file=bool(received.get("has_reference_file", False)), ref_ext=ref_ext,
         ref_truncated=bool(received.get("reference_truncated", False)),
