@@ -1,6 +1,6 @@
 # GEO 视频分析系统
 
-面向短视频 **GEO（Generative Engine Optimization，生成式引擎优化）** 的一体化内容生产与质检系统，覆盖 **提问词智能推荐与管理、规则结构化编译、LLM 脚本生成、脚本诊断、拍摄执行清单、视频成片双轨诊断** 六大核心环节。基于 **FastAPI + Uvicorn** 异步高并发后端与原生前端构建，支持多模型优先级路由与熔断降级、JWT 账号体系与 `(user_id, task_id)` 双重数据隔离、MySQL / SQLite 双引擎持久化及 Word（`.docx`）一键导出。
+面向短视频 **GEO（Generative Engine Optimization，生成式引擎优化）** 的一体化内容生产与质检系统，覆盖 **提问词智能推荐与管理、视频样本共性规则分析、规则结构化编译、LLM 脚本生成、脚本诊断、拍摄执行清单、视频成片双轨诊断** 等核心环节。基于 **FastAPI + Uvicorn** 异步高并发后端与原生前端构建，支持多模型优先级路由与熔断降级、JWT 账号体系与 `(user_id, task_id)` 双重数据隔离、MySQL / SQLite 双引擎持久化及 Word（`.docx`）一键导出。
 
 ---
 
@@ -11,22 +11,28 @@
 - **自由用户意图识别**：由 LLM 根据每条提问词的真实语境自由判断并输出简短中文用户意图标签（不再限制为固定枚举），支持在编辑弹窗中自由修改。
 - **同任务重新推荐与全量同步入库**：支持「重新推荐」在同一任务记录上原地替换 AI 推荐词；手动上传与 AI 智能推荐严格互斥，同一页面的同一任务在写入期间不接受重复提交，手动上传（批量输入）、编辑与删除在同步成功后更新清单，并写入 `geo_questions` 单任务记录（`question_text / question_type` 2 列 JSON 列表严格下标一一对应，已移除 `dimension / source` 存储列）。
 
-### 1. 多格式文档解析与规则结构化编译
+### 1. 视频样本共性规则分析（后端）
+- **按提问词分组归纳**：按照提问词类型（`generic` / `brand`）和自由用户意图分组，避免把不同问题的正样本混在一起。区分每条视频与具体提问词关联的相关、无关及无法判断状态。
+- **双轨解析与可追溯证据**：复用现有视频视觉取证、音频转写和时间轴；单视频提取开场、主体结构、核心观点、论证依据、画面/字幕、结尾及动态发现特征。分析结论关联视频证据编号和时间范围，处理不完整取证时不冒充完整成功。
+- **共性规则与支持统计**：按独立视频计票，程序校验证据来源和适用时间，计算支持数、反例数、未知数及支持率。至少两条独立视频支持且超过计入未知样本后的半数，才列为候选共性规则；样本不足或无共性时明确返回，不强行生成规则。
+- **异步任务、缓存和接口**：提供 Mock 采集及爬虫 Provider 适配入口，使用视频内容哈希及版本化画像缓存复用解析结果，并支持任务进度、历史和最新有效结果查询。当前爬虫接口尚未接入；`source_mode=crawler` 会明确返回 `501 crawler_not_configured`，不会静默使用 Mock。当前只提供后端接口，页面接入与真实业务视频归纳质量仍待验收。
+
+### 2. 多格式文档解析与规则结构化编译
 - **多格式解析**：支持 `.txt` / `.md` / `.csv` / `.json` / `.pdf` / `.docx` / `.xlsx` / `.xls`（参考资料额外支持 `.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp` 图片多模态转写）。
 - **分层 PDF 解析**：含表格页面经 `PyMuPDF` 按纵坐标还原标题层级、警告引用块与标准 Markdown 表格并自动拼接跨页续表；普通文字页走 `pypdf` / `pypdfium2` 并发快路径；扫描件或复杂图文页自动路由至千问多模态模型（`qwen3-vl-plus`）进行 3 级清晰度递进识别与文字层补漏（内置内存 LRU 缓存与 Singleflight 并发去重）。
 - **规则结构化编译**：上传规则文档后经 `rule_compiler` 一次性提取为原子规则清单（带 `data/rule_cache` SHA-256 磁盘缓存、超长文档自动分块并发编译），自动剔除 0 权重避坑项与账号运营侧项，标注优先级（`veto` / `core` / `bonus`）与适用阶段（`both` / `script` / `video`），并校验原文锚定、建议/强制语气与数字门槛保真。
 
-### 2. LLM 脚本生成（创作素材提纯 + 多版并发生成）
+### 3. LLM 脚本生成（创作素材提纯 + 多版并发生成）
 - **参考资料预解析与创作素材提纯**：支持长参考资料先脱敏、再提纯（`reference_compiler` v3 带 `data/reference_cache` SHA-256 缓存、Singleflight 去重与上传期后台预热），保留完整核心卖点、参数、使用体验与直接背书，精准区分互斥冲突与可共存数据，并自动隔离受限宣传案例。
 - **多框架与多版并发**：内置 5 套短视频 GEO 脚本框架（横评推荐型、单品定位测评型、科普原理植入型、机型对比型、选购避坑清单型），支持 60/90/120 秒及 5~1800 秒自定义时长，单次可异步并发生成 1~3 版差异化角度的三段式口播脚本（标题 + 发布文案与话题 + 脚本正文），内置单版失败隔离与跨版本相似度查重；合规与规则审核交由后续「脚本诊断」专职完成。
 - **在线修订与导出**：支持覆盖保存人工修订稿与一键导出排版规范的 Word（`.docx`）文档。
 
-### 3. 脚本诊断与拍摄执行清单
+### 4. 脚本诊断与拍摄执行清单
 - **多篇自动分篇与行号锚定**：支持单篇或多篇脚本（`第1篇脚本` / `【脚本A】` 等标题自动切分，保留原稿 1-based 绝对行号），并发 3 逐篇调用模型诊断，前端支持点击行号高亮原文。
 - **漏审拦截与确定性兜底**：强制核验全部适用 `veto` / `core` 必检规则（漏审自动触发结构修复补齐）；对“无法核实/需人工或成片核对”或账号/运营侧文本不可控项禁止误判 `ok=true`；按 `rule_id` 去重消除同名规则矛盾结论。
 - **拍摄执行清单**：支持基于定稿脚本与规则文档一键生成结构化分环节拍摄与剪辑执行清单。
 
-### 4. 视频成片双轨诊断
+### 5. 视频成片双轨诊断
 - **完整视频双轨取证流水线（主路径）**：
   - **视觉轨**：`ffmpeg` 按时间窗（默认 10s × 1fps，长边 ≤ 960px）抽帧，调用 `qwen3-vl-plus` 做纯客观画面/硬字幕/证据要素/常驻叠字记录，程序强校验时间戳匹配真实帧标签杜绝时间幻觉，并内置 429 自适应并发池与单窗磁盘缓存。
   - **音频轨**：`ffmpeg` 按 15 秒切分单声道 16kHz MP3，通过 `astats` 检测数字静音直接跳过，有效音轨调用 `qwen3-asr-flash` 转写口播并分段缓存。
@@ -34,7 +40,7 @@
   - **两级缓存与 Singleflight 去重**：分离取证级缓存（`capture_key`）与终审级缓存（`review_key`），改规则/标题复诊秒级复用视听取证；进程级 Singleflight 防止连点重复跑 VLM。
 - **输入要求**：仅接受完整视频文件，需要可用的 `ffmpeg`，不接受浏览器抽帧 JSON。
 
-### 5. 模型路由、熔断与 4 级 JSON 自愈
+### 6. 模型路由、熔断与 4 级 JSON 自愈
 - 纯文本任务默认 **优先 DeepSeek，失败自动降级千问**；DeepSeek 连续 2 次超时/连接失败后自动熔断冷却 60 秒优先走千问。
 - 结构化审核统一经 `app/core/llm_client.py` 的 `request_audit_json` 执行 **4 级 JSON 自愈**：本地安全修复 → 模型仅修语法 → 业务校验失败时整理结构并保留已有字段 → 输出超长截断时精简重跑（绝不本地补括号造假）。
 
@@ -60,7 +66,7 @@ GEO视频分析/
 ├── app/                              # 后端核心业务包（按基础设施与功能领域分包）
 │   ├── __init__.py
 │   ├── server.py                     # 应用组装、线程池、请求中间件和静态托管
-│   ├── api/                          # auth、questions、rules、scripts、diagnosis 路由及公共鉴权与计时
+│   ├── api/                          # auth、questions、rules、scripts、rule_analysis、diagnosis 路由及公共鉴权与计时
 │   ├── core/                         # 基础支撑层
 │   │   ├── __init__.py
 │   │   ├── auth.py                   # 账号校验与 HS256 JWT 签发/验证
@@ -83,6 +89,7 @@ GEO视频分析/
 │   │   ├── __init__.py
 │   │   ├── prompts.py                # 脚本生成系统/用户提示词、5 大框架与 XML 分块工具
 │   │   └── generator.py              # 脚本异步并发生成、单版隔离、跨版查重、排版规范与 Word 导出
+│   ├── rule_analysis/                # 视频样本结构化解析与分组共性规则分析
 │   └── diagnosis/                    # 脚本与视频成片诊断模块
 │       ├── __init__.py
 │       ├── diagnoser.py              # 脚本诊断引擎、拍摄执行清单与视频诊断统一入口
@@ -94,6 +101,10 @@ GEO视频分析/
 │   ├── js/                           # 工作区、认证及各业务页面
 │   └── app.js                        # 注册页面并启动
 ├── tests/                            # 单元测试与压测脚本
+│   ├── test_rule_analysis.py         # 规则分析契约、分组、证据、API 与端到端 Mock 回归
+│   ├── test_rule_analysis_evidence.py # 原始证据、预算采样与 Singleflight 回归
+│   ├── test_rule_analysis_pipeline.py# Provider、任务状态与心跳回归
+│   ├── test_rule_analysis_storage.py # 双引擎存储、迁移、幂等及画像 UPSERT 回归
 │   ├── test_question_recommender.py  # 提问词智能推荐、重新推荐、同步入库与表迁移测试
 │   ├── test_mvp_pipeline.py          # 认证、文档解析、规则隔离与脚本生成端到端测试
 │   ├── test_diagnosis_pipeline.py    # 规则编译、脚本/视频诊断全链路测试
@@ -225,7 +236,7 @@ node --test tests/test_question_frontend.cjs
 
 ## 数据库表结构
 
-服务启动时自动执行 `CREATE TABLE IF NOT EXISTS` 并兼容历史结构无损迁移，维护 6 张核心表：
+服务启动时自动执行 `CREATE TABLE IF NOT EXISTS` 并兼容历史结构无损迁移，维护 9 张核心表：
 
 1. **`geo_users`（系统用户表）**：存储账号、密码、角色（`admin` / `user`）与启用状态。
 2. **`geo_questions`（提问词任务表）**：按 `(user_id, task_id)` 唯一隔离，一任务一条记录，以严格下标一一对应的 JSON 列表存储 `question_text`（提问词）与 `question_type`（通用型/品牌定向型）。
@@ -233,10 +244,15 @@ node --test tests/test_question_frontend.cjs
 4. **`geo_script_history`（脚本生成历史表）**：存储每次生成的脚本正文、时长、规则文件列表、手动规则、参考资料与创作要求；支持人工编辑原地覆盖。
 5. **`geo_script_diagnosis`（脚本诊断记录表）**：存储被诊断脚本原文、依据规则、诊断模型、逐项诊断明细（`items_json`）与问题数。
 6. **`geo_video_diagnosis`（视频诊断记录表）**：存储视频标题、文件名、时长、依据规则、终审模型、逐项诊断明细（`items_json`）与问题数。
+7. **`geo_rule_analysis_runs`（规则分析任务表）**：保存来源、任务状态、采集/解析/失败/不完整数量、画像评分版本及最终分组结果；支持请求幂等、心跳回收和最新有效规则查询。
+8. **`geo_collected_videos`（采集关联表）**：保存分析任务内的提问词—视频关联快照、来源信息、受控媒体引用、元数据、内容哈希、画像引用及处理状态。
+9. **`geo_video_feature_profiles`（视频特征画像表）**：按用户、任务、视频 SHA-256 和画像版本唯一保存结构化特征与证据索引；只复用完整成功画像。
 
 ---
 
 ## API 接口说明
+
+规则分析目前提供后端接口，前端页面接入尚未实现。Mock 数据只用于测试流程，不代表真实平台采集；`crawler` 来源接入爬虫前返回 `501`。
 
 除 `/api/auth` 登录/注册外，所有接口均需携带 `Authorization: Bearer <token>`，支持通过请求头 `X-Task-Id` 区分任务上下文，并在响应头返回 `X-Request-Id`：
 
@@ -258,6 +274,10 @@ node --test tests/test_question_frontend.cjs
 | `/api/diagnosis/video` | `GET` | 查询视频诊断历史（支持 `limit` / `scope` / `task_id`） |
 | `/api/diagnosis/video` | `POST` | `multipart/form-data`（字段 `video_file`，上限 200MB）：完整视频双轨取证 + 纯文本终审 |
 | `/api/diagnosis/shooting-sheet` | `POST` | `application/json`（`script_text` / `extra_rules` / `task_id`）：生成拍摄执行清单 |
+| `/api/rule-analysis/runs` | `POST` | 创建异步规则分析任务。提交 `questions`（提问词、`generic`/`brand` 类型、自由意图）与 `source_mode`（`mock` / `crawler`）；Mock 模式可传受控 `media_ref` 样本。支持 `Idempotency-Key`，返回 `202` 和 `run_id`。爬虫未接入时明确返回 `501 crawler_not_configured`。 |
+| `/api/rule-analysis/runs` | `GET` | 按用户和 `task_id` 分页查询规则分析任务、状态及计数；支持 `source_mode`、`status`、`limit`、`offset`。 |
+| `/api/rule-analysis/runs/{run_id}` | `GET` | 查询任务详情、采集关联、单视频特征与证据、按提问词类型及自由意图分组的共性规则和失败项。 |
+| `/api/rule-analysis/latest` | `GET` | 按用户、`task_id` 和来源获取最近一次当前评分版本的完整有效规则；Mock 与 crawler 结果相互隔离，无结果时返回 `has_result=false`。 |
 
 ---
 

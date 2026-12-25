@@ -246,6 +246,131 @@ def _record_provider_outcome(provider: str, ok: bool, code: str = "") -> None:
             _DEEPSEEK_COOLDOWN_UNTIL = now + 60.0
 
 
+def _clip_log_text(value: Any, limit: int = 160) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _to_plain_dict(obj: Any) -> dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    model_dump = getattr(obj, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                return dumped
+        except Exception:
+            pass
+    extra = getattr(obj, "model_extra", None)
+    return dict(extra) if isinstance(extra, dict) else {}
+
+
+def _extract_web_search_meta(resp: Any, choice: Any) -> dict[str, Any]:
+    """从模型响应中提取联网搜索元信息（仅用于日志排查，不改变业务输出）。"""
+    resp_dict = _to_plain_dict(resp)
+    choice_dict = _to_plain_dict(choice)
+    msg_dict = _to_plain_dict(getattr(choice, "message", None)) or _to_plain_dict(choice_dict.get("message"))
+    usage_dict = _to_plain_dict(getattr(resp, "usage", None)) or _to_plain_dict(resp_dict.get("usage"))
+
+    meta: dict[str, Any] = {}
+
+    ws_count = usage_dict.get("web_search_requests")
+    if ws_count is None and isinstance(usage_dict.get("server_tool_use"), dict):
+        ws_count = usage_dict["server_tool_use"].get("web_search_requests")
+    if isinstance(ws_count, int) and not isinstance(ws_count, bool):
+        meta["web_search_requests"] = ws_count
+
+    raw_tool_calls = msg_dict.get("server_tool_calls") or choice_dict.get("server_tool_calls") or []
+    if isinstance(raw_tool_calls, list) and raw_tool_calls:
+        calls = []
+        for item in raw_tool_calls[:10]:
+            d = _to_plain_dict(item)
+            entry: dict[str, Any] = {}
+            for k in ("type", "name", "status"):
+                if d.get(k):
+                    entry[k] = _clip_log_text(d[k], 64)
+            inp = _to_plain_dict(d.get("input")) or d
+            for k in ("query", "url"):
+                if inp.get(k):
+                    entry[k] = _clip_log_text(inp[k], 200)
+            if entry:
+                calls.append(entry)
+        if calls:
+            meta["server_tool_calls"] = calls
+
+    raw_results = msg_dict.get("search_results") or resp_dict.get("search_results")
+    if not raw_results and isinstance(resp_dict.get("search_info"), dict):
+        raw_results = resp_dict["search_info"].get("search_results")
+    if isinstance(raw_results, list) and raw_results:
+        results = []
+        for item in raw_results[:15]:
+            d = _to_plain_dict(item)
+            entry = {}
+            if d.get("title"):
+                entry["title"] = _clip_log_text(d["title"], 120)
+            if d.get("url") or d.get("link"):
+                entry["url"] = _clip_log_text(d.get("url") or d.get("link"), 260)
+            if d.get("site_name") or d.get("source"):
+                entry["site"] = _clip_log_text(d.get("site_name") or d.get("source"), 60)
+            snippet = d.get("snippet") or d.get("content") or d.get("summary")
+            if snippet:
+                entry["snippet"] = _clip_log_text(snippet, 120)
+            if entry:
+                results.append(entry)
+        if results:
+            meta["search_results"] = results
+
+    raw_annotations = msg_dict.get("annotations") or []
+    if isinstance(raw_annotations, list) and raw_annotations:
+        citations = []
+        for item in raw_annotations[:15]:
+            d = _to_plain_dict(item)
+            cite = _to_plain_dict(d.get("url_citation")) or d
+            entry = {}
+            if cite.get("title"):
+                entry["title"] = _clip_log_text(cite["title"], 120)
+            if cite.get("url"):
+                entry["url"] = _clip_log_text(cite["url"], 260)
+            if cite.get("snippet") or cite.get("content"):
+                entry["snippet"] = _clip_log_text(cite.get("snippet") or cite.get("content"), 120)
+            if entry:
+                citations.append(entry)
+        if citations:
+            meta["citations"] = citations
+
+    if meta:
+        meta["search_result_count"] = len(meta.get("search_results") or [])
+        meta["citation_count"] = len(meta.get("citations") or [])
+    return meta
+
+
+def _log_web_search_meta(resp: Any, choice: Any, provider: str, model: str) -> None:
+    """将联网搜索元信息写入日志并统计搜索次数（不影响主流程）。"""
+    try:
+        search_meta = _extract_web_search_meta(resp, choice)
+        ws_count = search_meta.get("web_search_requests")
+        if isinstance(ws_count, int) and ws_count > 0:
+            count_metric("web_search_requests", ws_count)
+        if search_meta:
+            logger.info(
+                "模型联网搜索明细: provider=%s model=%s %s",
+                provider,
+                model,
+                json.dumps(search_meta, ensure_ascii=False),
+            )
+        else:
+            logger.info(
+                "模型联网搜索未返回检索明细: provider=%s model=%s",
+                provider,
+                model,
+            )
+    except Exception:
+        logger.debug("提取联网搜索日志明细失败", exc_info=True)
+
+
 async def complete_model_async(
     messages: list[dict[str, Any]],
     *,
@@ -341,14 +466,18 @@ async def complete_model_async(
 
             extra_body = _build_extra_body(cfg, json_mode=json_mode, disable_thinking=disable_thinking)
             search_tools: list[dict[str, Any]] | None = None
+            search_extra: dict[str, Any] = {}
+            search_requested = False
             # JSON 结构化审核/编译任务需封闭证据源且追求低延迟，不启用联网搜索；调用方也可显式传 web_search=False 关闭
             allow_search = (task_type == "text" and not json_mode) if web_search is None else bool(web_search)
             if task_type == "text" and allow_search:
                 search_tools, search_extra = config.build_web_search_params(provider)
                 if search_tools:
                     kwargs["tools"] = search_tools
+                    search_requested = True
                 if search_extra:
                     extra_body = {**extra_body, **search_extra}
+                    search_requested = True
             if extra_body:
                 kwargs["extra_body"] = extra_body
 
@@ -378,6 +507,7 @@ async def complete_model_async(
                                 count_metric("unsupported_params")
                                 kwargs.pop("tools", None)
                                 kwargs.pop("extra_body", None)
+                                search_requested = False
                                 resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
                             else:
                                 raise
@@ -387,6 +517,9 @@ async def complete_model_async(
                 finish_reason = getattr(choice, "finish_reason", None)
                 content = (choice.message.content or "").strip()
                 _record_provider_outcome(provider, ok=True)
+
+                if search_requested:
+                    _log_web_search_meta(resp, choice, provider, model)
 
                 if finish_reason == "length":
                     raise AuditModelError(
