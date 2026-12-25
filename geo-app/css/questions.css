@@ -4,7 +4,18 @@
   --q-offset: var(--q-side);
 }
 .words-page:has(.qManager) > aside { width: var(--q-side); }
-.words-page:has(.qManager) > .main { margin-left: var(--q-offset); }
+.words-page:has(.qManager) > .main {
+  margin-left: var(--q-offset);
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+.words-page #app:has(> .qManager), #app .qManager, #app .qManager > section:last-of-type {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-width: 0;
+}
 .words-page:has(.qManager) header { padding: 0 3%; color: #687895; font-size: 14px; }
 .words-page #app:has(> .qManager) { width: 94%; max-width: 1370px; padding: 0; }
 .words-page:has(.qManager) .toast {
@@ -24,7 +35,7 @@
   font: 14px/1.6 "PingFang SC", "Microsoft Yahei", sans-serif;
   text-align: left;
 }
-#app .qManager { display: flow-root; padding: 0 0 100px; }
+#app .qManager { padding: 0 0 100px; }
 #app .qManager > section {
   margin-top: 18px;
   overflow: hidden;
@@ -131,7 +142,7 @@
 
 .qManager #start { display: none; text-align: center; padding: 46px 22px 72px; }
 #app .qManager.empty { padding-bottom: 18px; }
-.qManager.empty #start { display: block; }
+.qManager.empty #start { display: flex; flex: 1; flex-direction: column; justify-content: center; }
 #app .qManager.empty :is(#start ~ *, footer, .title button, #numRows) { display: none; }
 .qManager.empty .title { border-bottom: 1px solid #edf0f6; padding-bottom: 16px; }
 #app .qManager #start h2 { font-size: 21px; margin: 0 0 6px; }
@@ -198,7 +209,8 @@ body > dialog.qDrawer textarea {
   white-space: pre-wrap;
   box-sizing: border-box;
 }
-body > dialog.qDrawer textarea#material { width: 100%; }
+body > dialog.qDrawer textarea#material,
+body > dialog.qDrawer textarea#qText:not(.qEditBox) { width: 100%; }
 body > dialog.qDrawer textarea#qText {
   height: 220px;
   min-height: 220px;
@@ -230,7 +242,8 @@ body > dialog.qDrawer .item:has(:checked) { background: #eff5ff; }
 .qDrawer #qErr { color: #cc4848; }
 
 @media (max-width: 1150px) {
-  .words-page:has(#app > .qManager) { --q-offset: 0px; }
+  .words-page:has(#app > .qManager) { --q-offset: 0px; display: flex; flex-direction: column; min-height: 100dvh; }
+  .words-page:has(.qManager) > .main { flex: 1 0 auto; min-height: 0; }
   .words-page:has(.qManager) > aside { position: static; width: 100%; padding: 4px 3%; border: 0; flex-direction: row; align-items: center; overflow: auto; }
   .words-page:has(.qManager) aside > :is(.brand, .muted) { display: none; }
   .words-page:has(.qManager) #nav { display: flex; flex: none; }

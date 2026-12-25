@@ -71,6 +71,8 @@ async def api_recommend_questions(request: Request, user: CurrentUser) -> JSONRe
     task_id = extract_task_id(request)
     try:
         body, task_id = await _parse_question_request_body(request)
+        if body.get("preview"):
+            raise QuestionRecommendationError("INVALID_REQUEST", "生成方式已更新，请刷新页面后重试")
         result = await recommend_questions_async(
             user_id=user["username"],
             task_id=task_id,
@@ -82,7 +84,6 @@ async def api_recommend_questions(request: Request, user: CurrentUser) -> JSONRe
             count=body.get("count"),
             replace=body.get("replace", False),
             reference_text=body.get("reference_text", ""),
-            preview=body.get("preview", False),
             history_questions=body.get("history_questions"),
         )
     except QuestionRecommendationError as exc:

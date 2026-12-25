@@ -14,7 +14,7 @@ function setup() {
     apiFetch: async (url, opts) => {
       const payload = JSON.parse(opts.body);
       requests.push(payload);
-      const questions = payload.preview ? [{ text: '原问题' }, { text: '新问题' }, { text: '未选' }] : payload.questions;
+      const questions = url === '/api/questions/recommend' ? [{ text: '原问题' }, { text: '新问题' }, { text: '另一条' }] : payload.questions;
       return { ok: true, json: async () => ({ ok: true, questions }) };
     }
   });
@@ -38,22 +38,30 @@ test('手动输入去重，单次限十条，允许继续追加，禁止混用�
   assert.equal(requests.length, 2);
 });
 
-test('AI 预览不入库，确认仅追加选中项，保留筛选外勾选', async () => {
+test('未创建任务时两个入口仅提示，不打开抽屉或请求接口', () => {
+  const { ctx, requests } = setup();
+  const messages = [];
+  ctx.toast = text => messages.push(text);
+  ctx.qDrawer = () => assert.fail('不应打开抽屉');
+  ctx.qManual();
+  ctx.qGenerate();
+  assert.deepEqual(messages, ['请先创建任务', '请先创建任务']);
+  assert.equal(requests.length, 0);
+});
+
+test('AI 一次请求直接追加全部新词，保留筛选外勾选', async () => {
   const { ctx, requests, elements } = setup();
   ctx.state.words = [{ text: '原问题', source: 'AI 智能推荐', checked: true }];
   Object.assign(elements, { material: { value: '资料' }, recommendCount: { value: '5' }, recommendType: { value: 'generic' }, qOk: {} });
   ctx.qSaveMaterial = () => { ctx.state.questionMaterial = '资料'; };
-  ctx.esc = String;
-  ctx.document = { querySelectorAll: () => [{ checked: true }, { checked: false }] };
-  let submit;
-  ctx.qDrawer = (title, html, action, fn) => { submit = fn; };
-  await ctx.qPreview();
+  Object.assign(ctx.state, { name: '选购', category: '手机' });
+  ctx.qDrawer = () => assert.fail('不应打开预览');
+  await ctx.qGenerateAndSave();
   assert.deepEqual(requests[0].history_questions, ['原问题']);
-  assert.equal(requests[0].preview, true);
+  assert.equal(requests.length, 1);
+  assert.equal('preview' in requests[0], false);
   assert.equal(requests[0].replace, false);
-  assert.equal(ctx.state.words.length, 1);
-  await submit();
-  assert.deepEqual(requests[1].questions.map(w => w.text), ['新问题', '原问题']);
+  assert.deepEqual(Array.from(ctx.state.words, w => w.text), ['新问题', '另一条', '原问题']);
   elements.query.value = '新';
   assert.equal(ctx.qVisible().length, 1);
   assert.equal(ctx.qSelected()[0].text, '原问题');

@@ -77,7 +77,7 @@ function wordsPage() {
       <button class="primary" onclick="qGenerate()" ${mode === 'manual' ? 'disabled title="此任务仅可手动追加提问词"' : ''}>✦　AI 智能生成</button></div>
       <div id="start"><h2>当前任务还没有提问词</h2><div class="muted">选择一种方式添加提问词，后续可按同一方式随时补充。</div><div class="choices">
         <button onclick="qManual()">${qIcon(false)}<b>手动添加</b><small>直接输入或批量粘贴提问词，每行一条，单次最多添加 10 条。</small><span>输入提问词　→</span></button>
-        <button onclick="qGenerate()">${qIcon(true)}<b>AI 智能生成</b><small>上传或填写产品资料，生成通用或品牌定向提问词，预览后选择加入清单。</small><span>设置生成条件　→</span></button></div></div>
+        <button onclick="qGenerate()">${qIcon(true)}<b>AI 智能生成</b><small>上传或填写产品资料，生成通用或品牌定向提问词，生成后直接加入清单。</small><span>设置生成条件　→</span></button></div></div>
       <div class="row" style="padding:0 20px;border-bottom:1px solid #edf0f5"><div id="tabs"></div></div>
       <div class="tools"><input id="query" type="search" placeholder="搜索提问词" oninput="qRefresh()"><select id="kind" onchange="qRefresh()"><option value="">全部类型</option><option value="generic">通用</option><option value="brand">品牌定向</option></select>
         <select id="intent" onchange="qRefresh()"><option value="">全部意图</option>${qOptions(qActiveIntents())}</select><button class="link" onclick="qReset()">重置</button><small class="end" id="total"></small></div>
@@ -211,7 +211,8 @@ function qSwitch() {
   });
 }
 
-function qSettings(freshTask = false, next) {
+function qSettings(freshTask = false) {
+  if (!freshTask && !state.name) return toast('请先创建任务');
   const fields = { name: '任务名称', category: '品类', brand: '品牌', product: '产品名称' };
   const form = Object.entries(fields).map(([key, label]) => `<label for="q_${key}">${label} *</label><input style="width:100%" id="q_${key}" maxlength="${['name', 'product'].includes(key) ? 255 : 128}" value="${freshTask ? '' : esc(state[key])}">`).join('');
   qDrawer(freshTask ? '新建任务' : '编辑任务信息', form + '<p>产品资料可在 AI 智能生成时上传或填写。手动添加无需提供资料。</p>', freshTask ? '创建任务' : '保存任务', async () => {
@@ -227,16 +228,16 @@ function qSettings(freshTask = false, next) {
       }
     } else Object.assign(state, meta);
     qDone('任务已保存');
-    next?.();
   });
 }
 
-function qReady(mode, next) {
+function qReady(mode) {
+  if (![state.name, state.category, state.brand, state.product].every(questionTextKey)) {
+    toast('请先创建任务');
+    return false;
+  }
   const locked = taskQuestionMode();
-  if (locked && locked !== mode) return false;
-  if ([state.name, state.category, state.brand, state.product].every(questionTextKey)) return true;
-  qSettings(false, next);
-  return false;
+  return !locked || locked === mode;
 }
 
 function qUnique(words) {
@@ -297,7 +298,7 @@ async function qAdd(words) {
 }
 
 function qManual() {
-  if (!qReady('manual', qManual)) return;
+  if (!qReady('manual')) return;
   qDrawer('手动添加提问词', '<label for="qText">提问词</label><textarea id="qText" rows="10" placeholder="输入或粘贴提问词，每行一条"></textarea><small id="stat"></small>', '加入清单', () => qAdd(qParseManual($('qText').value)));
   $('qText').oninput = () => {
     const n = qParseManual($('qText').value).length;
@@ -316,12 +317,12 @@ function qSaveMaterial() {
 }
 
 function qGenerate() {
-  if (!qReady('ai', qGenerate)) return;
+  if (!qReady('ai')) return;
   qDrawer('✦ AI 智能生成', `<div style="display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:14px"><div><label for="recommendType">提问词类型</label><select id="recommendType" style="width:100%"><option value="generic">通用提问词　·　不含品牌及型号</option><option value="brand">品牌定向提问词　·　包含 ${esc(state.brand)}</option></select></div>
     <div><label for="recommendCount">提问词数量</label><select id="recommendCount" style="width:100%">${Q_COUNTS.map(n => `<option value="${n}">${n} 个</option>`).join('')}</select></div></div>
     <label for="material">产品资料 *</label><small class="qHintLine">上传文件或直接填写，资料随任务保存，可重复使用。</small>
     <label class="upload" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="qDropMaterial(event,this)">↑　上传产品资料（支持 PDF / Word / Excel / TXT / 图片）<input hidden type="file" id="materialFile" accept="${Q_MATERIAL_ACCEPT}" onchange="qUpload(this)"></label><small id="materialFileHint" class="qHintLine"></small>
-    <textarea id="material" class="qMaterialBox" rows="6" placeholder="上传或填写产品卖点、使用场景、目标人群等">${esc(state.questionMaterial ?? scriptDraft.material)}</textarea><div class="qSaveRow"><button class="link" id="qSaveInfo" onclick="qSaveMaterial()">保存产品资料</button></div>`, '生成预览　→', qPreview);
+    <textarea id="material" class="qMaterialBox" rows="6" placeholder="上传或填写产品卖点、使用场景、目标人群等">${esc(state.questionMaterial ?? scriptDraft.material)}</textarea><div class="qSaveRow"><button class="link" id="qSaveInfo" onclick="qSaveMaterial()">保存产品资料</button></div>`, '生成并加入清单　→', qGenerateAndSave);
   $('recommendType').value = recommendType;
   $('recommendCount').value = recommendCount;
 }
@@ -357,7 +358,8 @@ async function qUpload(input) {
   }
 }
 
-async function qPreview() {
+async function qGenerateAndSave() {
+  if (!qReady('ai')) return;
   if (!$('material').value.trim()) throw Error('请上传或填写产品资料');
   qSaveMaterial();
   recommendType = $('recommendType').value;
@@ -367,17 +369,19 @@ async function qPreview() {
   let items;
   try {
     items = await qRequest('/api/questions/recommend', 'POST', {
-      question_type: recommendType, count: recommendCount, preview: true, replace: false,
+      question_type: recommendType, count: recommendCount, replace: false,
       reference_text: state.questionMaterial, history_questions: state.words.map(w => w.text)
     });
   } finally {
-    button.textContent = '生成预览　→';
+    button.textContent = '生成并加入清单　→';
   }
-  const out = qUnique(items).slice(0, recommendCount).map(w => ({ ...w, source: Q_AI_SOURCE }));
-  if (!out.length) throw Error('没有新的提问词，请调整生成条件后重试');
-  qDrawer(`生成预览 · ${out.length} 条`, `<p>勾选要加入清单的提问词，已过滤重复项。</p><div class="box">${out.map(w => `<label class="item"><input type="checkbox" checked> ${esc(w.text)}　<small>${esc(w.intent)}</small></label>`).join('')}</div><button class="link" onclick="qGenerate()">← 调整生成条件</button>`, '加入清单', () => qAdd(out.filter((_, i) => boxes[i].checked)));
-  const boxes = [...document.querySelectorAll('#qDialog .box input')];
-  for (const box of boxes) box.onchange = () => $('qOk').disabled = !boxes.some(el => el.checked);
+  const added = qUnique(items).map(w => ({ ...w, source: Q_AI_SOURCE, checked: false }));
+  if (!added.length) throw Error('没有新的提问词，请调整生成条件后重试');
+  state.words = [...added, ...state.words];
+  invalidate();
+  qTab = 0;
+  qDone(`已生成并加入 ${added.length} 条提问词`);
+  $('numRows')?.closest('section').scrollIntoView({ block: 'nearest' });
 }
 
 function qEdit(index) {

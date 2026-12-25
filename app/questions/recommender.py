@@ -1,4 +1,4 @@
-"""提问词推荐业务层：基于产品资料生成、修复、分类校验和历史去重，支持预览或入库。"""
+"""提问词推荐业务层：基于产品资料生成、修复、分类校验和历史去重，校验后直接入库。"""
 
 import asyncio
 import json
@@ -8,7 +8,6 @@ import re
 from app.core import llm_client, storage
 from app.core.prompt_text import wrap_xml_block
 from app.core.question_rules import (
-    AI_QUESTION_SOURCE,
     ALLOWED_COUNTS,
     ALLOWED_QUESTION_TYPES,
     DEFAULT_COUNT,
@@ -338,7 +337,6 @@ async def recommend_questions_async(
     count: object = DEFAULT_COUNT,
     replace: object = False,
     reference_text: object = "",
-    preview: object = False,
     history_questions: object = None,
 ) -> dict:
     if history_questions is None:
@@ -358,8 +356,6 @@ async def recommend_questions_async(
     cleaned_ref = _clean_reference_text(reference_text)
     if not isinstance(replace, bool):
         raise QuestionRecommendationError("INVALID_REQUEST", "重新推荐标记 replace 必须是布尔值")
-    if not isinstance(preview, bool):
-        raise QuestionRecommendationError("INVALID_REQUEST", "预览标记 preview 必须是布尔值")
     if not all(task_meta.values()):
         raise QuestionRecommendationError("INVALID_REQUEST", "请完整填写任务名称、品类、品牌和产品名称")
 
@@ -380,19 +376,6 @@ async def recommend_questions_async(
         reference_text=cleaned_ref,
         history_questions=tuple(history_questions),
     )
-    if preview:
-        logger.info("提问词预览生成完成（暂不入库）: count=%d", len(items))
-        return {
-            "model": model,
-            "has_brand": True,
-            "question_type": requested_type,
-            "saved_count": 0,
-            "preview": True,
-            "questions": [
-                {"id": None, **item, "source": AI_QUESTION_SOURCE}
-                for item in items
-            ],
-        }
     logger.info("提问词校验完成，开始入库: count=%d", len(items))
     try:
         questions = await asyncio.to_thread(

@@ -56,7 +56,7 @@ function updateMaterialFileUI() {
   if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
   const clearBtn = $('clearMaterialFileBtn');
   if (clearBtn) clearBtn.style.display = scriptDraft.materialFile ? '' : 'none';
-  if ($('qOk') && $('materialFile')) $('qOk').textContent = scriptDraft.materialFileParsing ? '解析产品资料中…' : '生成预览　→';
+  if ($('qOk') && $('materialFile')) $('qOk').textContent = scriptDraft.materialFileParsing ? '解析产品资料中…' : '生成并加入清单　→';
 }
 
 function onMaterialTextInput(val) {

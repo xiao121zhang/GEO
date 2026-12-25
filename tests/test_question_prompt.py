@@ -6,7 +6,9 @@ from app.questions import recommender as rec
 
 
 class QuestionPromptTest(unittest.IsolatedAsyncioTestCase):
-    async def test_preview(self):
+    @patch.object(rec.storage, 'save_recommended_questions')
+    async def test_direct_save(self, save):
+        save.side_effect = lambda uid, tid, meta, items, replace_ai: [dict(item, inserted=True) for item in items]
         rows = [dict(question=q, user_intent=intent, focus_dimension="散热能力") for q, intent in [
             ("哪款手机续航好？", "功能咨询"), ("联想手机怎么样？", "产品评价"),
             ("哪款手机值得买？", "自定义"), ("哪款手机打游戏散热比较好?", "功能咨询")]]
@@ -14,7 +16,10 @@ class QuestionPromptTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(rec.llm_client, 'complete_model_async', model):
             result = await rec.recommend_questions_async(
                 user_id='u', task_id='t', task_name='测试', category='手机', brand='联想', product='Y70',
-                reference_text='游戏散热', history_questions=['哪款手机续航好'], preview=True)
+                reference_text='游戏散热', history_questions=['哪款手机续航好'])
+        save.assert_called_once()
+        self.assertFalse(save.call_args.kwargs['replace_ai'])
+        self.assertEqual(result['saved_count'], 1)
         self.assertEqual(len(result['questions']), 1)
         item = result['questions'][0]
         self.assertEqual(item['text'], '哪款手机打游戏散热比较好？')
