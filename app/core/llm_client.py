@@ -278,32 +278,72 @@ def _extract_web_search_meta(resp: Any, choice: Any) -> dict[str, Any]:
     meta: dict[str, Any] = {}
 
     ws_count = usage_dict.get("web_search_requests")
-    if ws_count is None and isinstance(usage_dict.get("server_tool_use"), dict):
-        ws_count = usage_dict["server_tool_use"].get("web_search_requests")
+    server_tool_use = _to_plain_dict(usage_dict.get("server_tool_use"))
+    if server_tool_use:
+        tool_search = server_tool_use.get("tool_search")
+        tool_fetch = server_tool_use.get("tool_fetch")
+        tool_image_search = server_tool_use.get("tool_image_search")
+        if any(isinstance(v, int) and not isinstance(v, bool) for v in (tool_search, tool_fetch, tool_image_search)):
+            meta["server_tool_use"] = {
+                k: v
+                for k, v in (
+                    ("tool_search", tool_search),
+                    ("tool_fetch", tool_fetch),
+                    ("tool_image_search", tool_image_search),
+                )
+                if isinstance(v, int) and not isinstance(v, bool)
+            }
+        if ws_count is None:
+            ws_count = server_tool_use.get("web_search_requests")
+            if ws_count is None and isinstance(tool_search, int) and not isinstance(tool_search, bool):
+                ws_count = tool_search
     if isinstance(ws_count, int) and not isinstance(ws_count, bool):
         meta["web_search_requests"] = ws_count
 
     raw_tool_calls = msg_dict.get("server_tool_calls") or choice_dict.get("server_tool_calls") or []
+    nested_sources: list[dict[str, Any]] = []
     if isinstance(raw_tool_calls, list) and raw_tool_calls:
         calls = []
         for item in raw_tool_calls[:10]:
             d = _to_plain_dict(item)
-            entry: dict[str, Any] = {}
-            for k in ("type", "name", "status"):
-                if d.get(k):
-                    entry[k] = _clip_log_text(d[k], 64)
-            inp = _to_plain_dict(d.get("input")) or d
-            for k in ("query", "url"):
-                if inp.get(k):
-                    entry[k] = _clip_log_text(inp[k], 200)
-            if entry:
-                calls.append(entry)
+            inner_items = d.get("calls") if isinstance(d.get("calls"), list) else [d]
+            for inner in inner_items[:10]:
+                if len(calls) >= 10:
+                    break
+                cd = _to_plain_dict(inner)
+                entry: dict[str, Any] = {}
+                for k in ("type", "name", "kind", "status"):
+                    if cd.get(k):
+                        entry[k] = _clip_log_text(cd[k], 64)
+                action = _to_plain_dict(cd.get("action"))
+                queries = action.get("queries")
+                if isinstance(queries, list) and queries:
+                    entry["queries"] = [_clip_log_text(q, 160) for q in queries[:10] if q]
+                inp = _to_plain_dict(cd.get("input")) or cd
+                for k in ("query", "url"):
+                    if inp.get(k):
+                        entry[k] = _clip_log_text(inp[k], 200)
+                if action.get("url") and "url" not in entry:
+                    entry["url"] = _clip_log_text(action["url"], 260)
+                raw_src = cd.get("sources")
+                if isinstance(raw_src, list) and raw_src:
+                    for src in raw_src:
+                        if len(nested_sources) >= 15:
+                            break
+                        sd = _to_plain_dict(src)
+                        if sd:
+                            nested_sources.append(sd)
+                    entry["source_count"] = len(raw_src)
+                if entry:
+                    calls.append(entry)
         if calls:
             meta["server_tool_calls"] = calls
 
     raw_results = msg_dict.get("search_results") or resp_dict.get("search_results")
     if not raw_results and isinstance(resp_dict.get("search_info"), dict):
         raw_results = resp_dict["search_info"].get("search_results")
+    if not raw_results and nested_sources:
+        raw_results = nested_sources
     if isinstance(raw_results, list) and raw_results:
         results = []
         for item in raw_results[:15]:
@@ -507,6 +547,8 @@ async def complete_model_async(
                                 count_metric("unsupported_params")
                                 kwargs.pop("tools", None)
                                 kwargs.pop("extra_body", None)
+                                if search_requested:
+                                    logger.warning("模型联网搜索降级: provider=%s model=%s 网关不兼容，移除搜索参数重试", provider, model)
                                 search_requested = False
                                 resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
                             else:

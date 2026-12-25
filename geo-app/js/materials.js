@@ -56,6 +56,7 @@ function updateMaterialFileUI() {
   if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
   const clearBtn = $('clearMaterialFileBtn');
   if (clearBtn) clearBtn.style.display = scriptDraft.materialFile ? '' : 'none';
+  if ($('qOk') && $('materialFile')) $('qOk').textContent = scriptDraft.materialFileParsing ? '解析产品资料中…' : '生成预览　→';
 }
 
 function onMaterialTextInput(val) {
@@ -145,6 +146,7 @@ async function onFileDrop(event, zone, kind) {
 
 async function readMaterial(e) {
   const file = e.files?.[0];
+  const uploadTaskId = currentTaskId;
   scriptDraft.materialFile = file || null;
   scriptDraft.materialFileParsed = false;
   scriptDraft.materialFileParsing = false;
@@ -167,6 +169,7 @@ async function readMaterial(e) {
       body: formData
     });
     const data = await resp.json().catch(() => ({}));
+    if (currentTaskId !== uploadTaskId) return;
     if (!resp.ok || !data.ok) {
       const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
       throw new Error(`${data.error || `解析失败（HTTP ${resp.status}）`}${reqId ? ` [ID: ${reqId}]` : ''}`);
@@ -176,16 +179,19 @@ async function readMaterial(e) {
     if ($('material')) $('material').value = scriptDraft.material;
     toast(`已解析并保存文档：${file.name}（共 ${data.char_count || scriptDraft.material.length} 字）`);
   } catch (err) {
+    if (currentTaskId !== uploadTaskId) return;
     scriptDraft.materialFile = null;
     scriptDraft.materialFileParsed = false;
     if ($('materialFile')) $('materialFile').value = '';
     toast(err.message || '文档解析失败，请检查文件格式或后端服务');
   } finally {
-    scriptDraft.materialFileParsing = false;
-    updateMaterialFileUI();
-    if ($('generateBtn') && !generating) {
-      $('generateBtn').disabled = false;
-      $('generateBtn').textContent = '生成脚本';
+    if (currentTaskId === uploadTaskId) {
+      scriptDraft.materialFileParsing = false;
+      updateMaterialFileUI();
+      if ($('generateBtn') && !generating) {
+        $('generateBtn').disabled = false;
+        $('generateBtn').textContent = '生成脚本';
+      }
     }
   }
 }

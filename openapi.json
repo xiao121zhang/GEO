@@ -441,7 +441,8 @@
                   "product": { "type": "string", "minLength": 1, "maxLength": 255, "example": "云溪系列空调" },
                   "question_type": { "allOf": [{ "$ref": "#/components/schemas/QuestionType" }], "default": "generic" },
                   "count": { "type": "integer", "enum": [3, 5, 10], "default": 5, "description": "校验后有效提问词的数量上限" },
-                  "replace": { "type": "boolean", "default": false, "description": "重新推荐时为 true，在同一任务记录上替换旧的 AI 智能推荐提问词（保留手动上传提问词）" }
+                  "replace": { "type": "boolean", "default": false, "description": "重新推荐时为 true，在同一任务记录上替换旧的 AI 智能推荐提问词（保留手动上传提问词）" },
+                  "reference_text": { "type": "string", "description": "可选参考资料正文（可先调用 POST /api/references/parse 上传文件解析；未传时若当前任务已上传过 reference 文档也会自动读取，超长内容由服务端自动截断至安全上限）" }
                 }
               }
             }

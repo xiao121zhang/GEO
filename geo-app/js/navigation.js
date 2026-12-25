@@ -53,6 +53,7 @@ function capture() {
   if (category !== (state.category || '') || brand !== state.brand || product !== state.product) invalidate();
   Object.assign(state, { category, brand, product });
   if ($('words')) state.manualDraft = $('words').value;
+  if ($('material')) scriptDraft.material = $('material').value;
 }
 
 function invalidate() {
@@ -104,10 +105,15 @@ function newTask() {
   state = fresh();
   currentTaskId = state.taskId;
   sessionStorage.setItem('geoTaskId', currentTaskId);
+  scriptDraft.material = '';
+  scriptDraft.materialFile = null;
+  scriptDraft.materialFileParsed = false;
+  scriptDraft.materialFileParsing = false;
+  resetDiagnosisState();
   qPage = 1;
   page = 1;
   render();
-  window.scrollTo(0, 0);
+  if (typeof window !== 'undefined') window.scrollTo(0, 0);
   toast('已新建任务');
 }
 
@@ -115,6 +121,7 @@ function render() {
   const signedIn = Boolean(authToken && currentUser);
   document.body.classList.toggle('words-page', page === 1 && signedIn);
   if (!signedIn) {
+    $('qDialog')?.remove();
     document.body.classList.add('hide-sidebar');
     renderSidefoot();
     $('app').innerHTML = renderAuthPage();
@@ -135,7 +142,7 @@ function render() {
     .join('');
   renderSidefoot();
   $('crumb').textContent = 'GEO 视频分析 / ' + names[page];
-  if ($('headerModeTag')) $('headerModeTag').textContent = names[page];
+  if ($('headerModeTag')) $('headerModeTag').textContent = page === 1 ? '自动保存' : names[page];
 
   const view = pageViews.get(page);
   $('app').innerHTML = view ? view.html() : '';

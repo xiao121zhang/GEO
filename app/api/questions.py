@@ -1,7 +1,11 @@
 import logging
+from io import BytesIO
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+from pydantic import BaseModel, Field
 
 from app.core.runtime import log_ref, track_event
 from app.core.task_scope import MAX_TASK_ID_LENGTH
@@ -42,6 +46,25 @@ def _question_error(exc: QuestionRecommendationError, event: str, task_id: str, 
     return json_resp({"ok": False, "error": str(exc), "code": exc.code}, status_code)
 
 
+class QuestionExport(BaseModel):
+    rows: list[tuple[str, str, str, str]] = Field(min_length=1, max_length=1048575)
+
+
+@router.post("/api/questions/export", response_class=Response)
+def export_questions(body: QuestionExport, user: CurrentUser) -> Response:
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet("提问词")
+    sheet.append(["提问词", "用户意图", "提问词类型", "来源"])
+    for row in body.rows:
+        cells = [WriteOnlyCell(sheet, value=value) for value in row]
+        for cell in cells:
+            cell.data_type = "s"  # 用户输入即使以等号开头也只作为文本导出。
+        sheet.append(cells)
+    output = BytesIO()
+    workbook.save(output)
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
 @router.post("/api/questions/recommend")
 async def api_recommend_questions(request: Request, user: CurrentUser) -> JSONResponse:
     timer = Timer()
@@ -58,6 +81,9 @@ async def api_recommend_questions(request: Request, user: CurrentUser) -> JSONRe
             question_type=body.get("question_type"),
             count=body.get("count"),
             replace=body.get("replace", False),
+            reference_text=body.get("reference_text", ""),
+            preview=body.get("preview", False),
+            history_questions=body.get("history_questions"),
         )
     except QuestionRecommendationError as exc:
         return _question_error(exc, "question_recommend", task_id, user, timer)

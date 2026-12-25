@@ -20,6 +20,8 @@ logs/*
 
 # 测试文件与压测报告中间产物
 tests/*
+!tests/questions.test.cjs
+!tests/test_question_prompt.py
 !tests/test_rule_analysis.py
 !tests/test_rule_analysis_pipeline.py
 !tests/test_rule_analysis_storage.py

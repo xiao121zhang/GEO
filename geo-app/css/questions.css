@@ -1,248 +1,260 @@
-/* 提问词管理：仅在本页应用原型的任务栏、表单和双栏列表布局。 */
-.words-page {
-  --blue: #2361df;
-  --quiet: #65748a;
-  --panel: 20px;
-  color: #162642;
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  line-height: 1.55;
+/* 提问词管理：仅在本页挂载 .qManager 与右侧抽屉 dialog.qDrawer 时生效。 */
+.words-page:has(#app > .qManager) {
+  --q-side: 208px;
+  --q-offset: var(--q-side);
 }
-
-.words-page header { font-size: 13px; color: #536179; padding: 0 30px; }
-.words-page .brand { padding-bottom: 32px; }
-.words-page .nav { gap: 14px; padding: 12px 16px; line-height: 1.45; }
-.words-page .nav .ico { width: 18px; height: 18px; }
-.words-page .muted { color: var(--quiet); }
-.words-page .tag { padding: 3px 9px; white-space: nowrap; }
-.words-page h2 { font-size: 16px; }
-.words-page .row > div, .words-page .grid > div { min-width: 0; }
-.words-page .row > h2, .words-page .cardTop h2 { margin: 0; }
-.words-page .actions, .words-page .wrap { flex-wrap: wrap; }
-.words-page :is(main, .modal) button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  min-height: 36px;
-  padding: 8px 14px;
-  white-space: nowrap;
-  font-size: 13px;
-  font-weight: 500;
-  line-height: 1.45;
-}
-.words-page button.primary {
-  color: white;
-  background: var(--blue);
-  border-color: var(--blue);
-  box-shadow: 0 2px 4px #234ca111;
-  font-weight: 550;
-}
-.words-page button.outline { color: var(--blue); border-color: #a6c3fa; font-weight: 550; }
-.words-page button.link { min-height: 0; padding: 2px 0; color: var(--blue); }
-.words-page button.subtle { color: #718097; }
-.words-page button:hover:not(:disabled) { color: var(--blue); background: #f4f8ff; }
-.words-page button.primary:hover { background: #144fc8; color: white; }
-.words-page button.outline:hover { border-color: var(--blue); }
-.words-page button.link:hover { background: transparent; text-decoration: underline; }
-.words-page button.subtle:hover { color: #c53939; }
-.words-page :is(button:focus-visible, input:focus, textarea:focus) { outline: 2px solid #91b5ff; outline-offset: 2px; }
-.words-page .toast {
-  inset: 14px 50% auto auto;
+.words-page:has(.qManager) > aside { width: var(--q-side); }
+.words-page:has(.qManager) > .main { margin-left: var(--q-offset); }
+.words-page:has(.qManager) header { padding: 0 3%; color: #687895; font-size: 14px; }
+.words-page #app:has(> .qManager) { width: 94%; max-width: 1370px; padding: 0; }
+.words-page:has(.qManager) .toast {
+  inset: 16px 50% auto auto;
   transform: translateX(50%);
+  background: #1b3153;
+  border-radius: 8px;
   padding: 10px 20px;
-  max-width: 95vw;
   width: max-content;
+  max-width: 95vw;
   box-shadow: 0 4px 12px #10234320;
   pointer-events: none;
 }
 
-.words-page .card {
-  min-width: 0;
-  margin: 16px 0;
-  padding: var(--panel);
-  border-color: #e0e7f0;
-  border-radius: 12px;
-  box-shadow: 0 2px 4px #11274d03;
+#app .qManager, body > dialog.qDrawer {
+  color: #20304a;
+  font: 14px/1.6 "PingFang SC", "Microsoft Yahei", sans-serif;
+  text-align: left;
 }
-.words-page .context { padding: 17px 22px 16px; margin: 0; overflow: hidden; }
-.words-page .currentline { margin-bottom: 13px; }
-.words-page .contextual { gap: 9px; }
-.words-page .contextual .ico { color: var(--blue); width: 18px; height: 18px; }
-.words-page .contextual h1 {
-  margin: 0;
-  line-height: 1.35;
-  font-size: 16px;
+#app .qManager { display: flow-root; padding: 0 0 100px; }
+#app .qManager > section {
+  margin-top: 18px;
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.words-page .quick { gap: 18px; flex: none; }
-.words-page .quick button:not(.link) { min-height: 32px; padding: 6px 13px; }
-.words-page .track {
-  gap: 12px;
-  border: 0;
-  border-top: 1px solid #e6ebf4;
-  border-radius: 0;
-  margin: 0;
-  padding: 15px 4px 2px;
-}
-.words-page button.stop { min-height: 26px; padding: 0; }
-.words-page .stop.done { color: #415470; opacity: 1; }
-.words-page .stop.done b { color: #098660; background: #e2f7ef; }
-.words-page .stop.done .ico { width: 15px; stroke-width: 2.5; }
-.words-page .stop.on { color: var(--blue); font-weight: 650; }
-.words-page .stop.on b { color: white; background: var(--blue); }
-
-.words-page .cardTop { margin-bottom: 16px; gap: 10px; flex-wrap: wrap; }
-.words-page .cardTop .muted { margin: 3px 0 0; }
-.words-page h2 small {
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.5;
-  color: #516686;
-  background: #eef2f9;
-  vertical-align: 2px;
-  padding: 3px 8px;
-  border-radius: 5px;
-}
-.words-page :is(input:not([type=checkbox]), textarea) { font-size: 14px; line-height: 1.6; padding: 9px 12px; border-color: #d8e0eb; }
-.words-page :is(input, textarea)::placeholder { color: #8c99ad; }
-.words-page label { font-size: 13px; font-weight: 550; color: #30425c; margin: 14px 0 7px; }
-.words-page .taskInputs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.words-page .taskInputs label { margin-top: 0; }
-.words-page label .req { color: #d93025; font-style: normal; margin-left: 2px; }
-.words-page .qStack { display: flex; flex-direction: column; gap: 16px; }
-.words-page .qStack > .card { display: flex; flex-direction: column; margin: 0; width: 100%; }
-.words-page .qModeLock {
-  margin: 10px 0 0;
-  padding: 9px 12px;
-  border-radius: 7px;
-  background: #fff7e6;
-  border: 1px solid #f5d89a;
-  color: #9a5b00;
-  font-size: 13px;
-  line-height: 1.6;
-}
-.words-page .switcher { display: flex; align-items: center; border-radius: 8px; padding: 4px; background: #f2f5fa; gap: 3px; }
-.words-page .switcher button {
-  flex: 1;
-  border: 1px solid transparent;
-  background: none;
-  color: var(--quiet);
-  min-height: 31px;
-  padding: 5px 10px;
-}
-.words-page .switcher .sel {
   background: white;
-  color: var(--blue);
-  box-shadow: 0 1px 5px #1a335615;
-  border-color: #e4eaf4;
-  font-weight: 600;
+  border: 1px solid #e4eaf3;
+  border-radius: 12px;
+  box-shadow: 0 4px 18px #25427705;
 }
-.words-page .qLayout h2 { margin: 0 0 16px; }
-.words-page .qList .cardTop h2 { margin: 0; }
-.words-page .qLayout .qMain { width: 100%; margin-top: 16px; }
-.words-page .qLayout .qLine { margin: 18px 0 9px; font-size: 14px; }
-.words-page .qLayout .muted { margin: 8px 0 0; line-height: 1.7; font-size: 13px; }
-.words-page .qAdd #words { width: 100%; min-height: 136px; resize: vertical; line-height: 1.75; }
-.words-page .recommendSettings {
-  display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+:is(#app .qManager, body > dialog.qDrawer) :is(.row, footer, nav, .tools) {
+  display: flex;
+  align-items: center;
   gap: 12px;
-  margin-top: 2px;
 }
-.words-page .recommendSettings label {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: 7px;
-  margin: 8px 0 0;
-  color: #30425c;
-}
-.words-page .recommendSettings select {
-  width: 100%;
-  height: 40px;
-  min-width: 0;
-  border-color: #d8e0eb;
-  font-size: 14px;
-}
-.words-page .qAdd .qFlow {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 11px 12px;
+:is(#app .qManager, body > dialog.qDrawer) .end { margin-left: auto; }
+:is(#app .qManager, body > dialog.qDrawer) small { font-size: 13px; color: #74829a; }
+:is(#app .qManager, body > dialog.qDrawer) svg { vertical-align: -4px; margin-right: 5px; }
+/* 用 :where() 避免 .upload 类选择器抬高特异性而覆盖 textarea / input 的 100% 宽度 */
+:is(#app .qManager, body > dialog.qDrawer) :where(button, input, select, textarea, .upload) {
+  font: inherit;
+  color: inherit;
+  background: white;
+  border: 1px solid #d9e1ee;
   border-radius: 7px;
-  background: #f1f6ff;
-  color: #2856a8;
-  font-size: 12px;
-  margin: 15px 0 6px;
-}
-.words-page .qOps { display: flex; gap: 14px; align-items: center; justify-content: flex-end; }
-.words-page .qHeader, .words-page .qRecord {
-  display: grid;
-  grid-template-columns: minmax(0, 2.1fr) minmax(132px, 0.75fr) minmax(120px, 0.65fr) 112px;
-  gap: 16px;
-  align-items: center;
-  font-size: 13px;
-  padding: 12px 18px;
-  border-bottom: 1px solid #edf1f6;
-  overflow-wrap: anywhere;
-}
-.words-page .qHeader {
-  background: #f5f8fc;
-  color: #526480;
-  border: 1px solid #e7edf5;
-  border-radius: 8px 8px 0 0;
-  font-weight: 550;
-  padding-block: 10px;
-}
-.words-page .qHeader > span:last-child { text-align: right; }
-.words-page .qRecord {
-  border-left: 1px solid #edf1f6;
-  border-right: 1px solid #edf1f6;
-  transition: background-color 0.15s ease;
-}
-.words-page .qRecord:hover { background: #f8fbff; }
-.words-page .qRecord:last-of-type { border-radius: 0 0 8px 8px; }
-.words-page .qRecord strong { font-weight: 500; font-size: 14px; line-height: 1.55; color: #1a2d4c; }
-.words-page .qRecord small { display: block; color: var(--quiet); font-size: 12px; margin-top: 3px; }
-.words-page .qIntent { min-width: 0; display: flex; align-items: center; }
-.words-page .qIntentTag {
-  display: inline-block;
-  font-size: 12px;
-  background: #e7f7f3;
-  color: #127462;
-  padding: 3px 8px;
-  border-radius: 5px;
+  padding: 8px 14px;
+  width: auto;
   max-width: 100%;
-  overflow-wrap: anywhere;
+  min-height: 0;
+  outline-color: #2964ef;
+  box-shadow: none;
+  white-space: normal;
+  box-sizing: border-box;
 }
-.words-page .qBadge {
-  font-size: 12px;
-  justify-self: start;
-  background: #edf4ff;
-  color: #245ecf;
-  padding: 3px 8px;
-  border-radius: 5px;
-  white-space: nowrap;
+:is(#app .qManager, body > dialog.qDrawer) button { display: inline-block; text-decoration: none; cursor: pointer; }
+:is(#app .qManager, body > dialog.qDrawer) :where(select, .upload, input[type=checkbox]) { cursor: pointer; }
+:is(#app .qManager, body > dialog.qDrawer) input[type=checkbox] {
+  accent-color: #2864ef;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  vertical-align: middle;
 }
-.words-page .qBrand { background: #f2efff; color: #6847bc; }
-.words-page .qOps .link { font-size: 13px; padding: 0; min-height: 28px; }
-.words-page .qOps .subtle { color: #bc4d47; }
-.words-page .qPager { margin-top: 12px; font-size: 13px; color: var(--quiet); }
-.words-page .qPager button { min-height: 30px; padding: 4px 10px; }
-.words-page .qList > .actions { margin-top: 14px; }
-.words-page .qList .empty { margin: 24px 0; }
+:is(#app .qManager, body > dialog.qDrawer) .primary { background: #2864ef; color: white; border-color: #2864ef; }
+:is(#app .qManager, body > dialog.qDrawer) .link { color: #2462e9; border: none; background: transparent; padding: 5px 7px; }
+:is(#app .qManager, body > dialog.qDrawer) .muted { color: #74829a; }
+:is(#app .qManager, body > dialog.qDrawer) .danger { color: #d34b56; }
+:is(#app .qManager, body > dialog.qDrawer) :where(button, .upload):hover { filter: brightness(.96); border-color: #5283ef; }
+:is(#app .qManager, body > dialog.qDrawer) button:disabled { opacity: .48; cursor: default; }
 
-@media (max-width: 1120px) {
-  .words-page .qHeader, .words-page .qRecord { grid-template-columns: minmax(0, 1fr) 104px 88px 72px; padding-inline: 8px; gap: 6px; }
+.qManager #summary { padding: 17px 22px; }
+#app .qManager .row { flex-wrap: wrap; }
+.qManager #summary .row { overflow-wrap: anywhere; }
+.qManager #profile { color: #62728a; }
+#app .qManager :is(h1, h2) { font-size: 19px; margin: 0; }
+#app .qManager nav {
+  justify-content: space-between;
+  margin-top: 15px;
+  border-top: 1px solid #edf0f6;
+  padding-top: 15px;
+  gap: 6px;
+  white-space: nowrap;
+  overflow: auto;
+  color: #8995aa;
+  font-size: 13px;
+  font-weight: 500;
 }
-@media (max-width: 920px) {
-  .words-page .taskInputs { grid-template-columns: 1fr 1fr; }
+.qManager nav em { flex: 1; min-width: 8px; height: 1px; background: #d7dfed; }
+.qManager nav b {
+  display: inline-grid;
+  place-items: center;
+  width: 23px;
+  height: 23px;
+  border-radius: 50%;
+  margin-right: 7px;
+  background: #e6ebf5;
+}
+.qManager nav span.on { color: #2462e9; }
+.qManager nav span.on b { background: #2864ef; color: white; }
+.qManager nav span.enabled { cursor: pointer; color: #52637e; }
+.qManager nav span.enabled:hover { color: #2462e9; }
+.qManager .title { padding: 19px 22px 4px; }
+#app .qManager .tab { border: none; border-radius: 0; padding: 12px 5px; color: #617089; margin-right: 16px; }
+#app .qManager .tab.active { color: #2363eb; border-bottom: 3px solid #2363eb; font-weight: bold; }
+#app .qManager .tools { padding: 13px 22px; flex-wrap: wrap; }
+.qManager .scroll { overflow: auto; }
+.qManager table { width: 100%; border-collapse: collapse; font: inherit; white-space: nowrap; }
+.qManager :is(td, th) { padding: 12px 16px; border-bottom: 1px solid #edf0f6; vertical-align: middle; }
+.qManager th { padding-block: 13px; background: #f6f8fc; color: #67758e; font-size: inherit; font-weight: 550; text-align: left; }
+.qManager td:nth-child(2) { font-weight: 550; white-space: normal; min-width: 240px; overflow-wrap: anywhere; }
+.qManager :is(td, th):first-child { width: 50px; padding-left: 22px; }
+.qManager tr:hover { background: #f8faff; }
+#app .qManager .tag { font-size: 13px; color: #167b70; background: #e8f7f3; border-radius: 5px; padding: 4px 9px; }
+#app .qManager .blue { color: #275ede; background: #edf3ff; }
+#app .qManager .purple { color: #7652bc; background: #f3eeff; }
+#app .qManager > footer {
+  position: fixed;
+  inset: auto 0 0 var(--q-offset, 0px);
+  z-index: 3;
+  flex-wrap: wrap;
+  padding: 13px 3% calc(13px + env(safe-area-inset-bottom));
+  background: white;
+  box-shadow: 0 -3px 16px #2036590a;
+  border-top: 1px solid #e5eaf3;
+}
+
+.qManager #start { display: none; text-align: center; padding: 46px 22px 72px; }
+#app .qManager.empty { padding-bottom: 18px; }
+.qManager.empty #start { display: block; }
+#app .qManager.empty :is(#start ~ *, footer, .title button, #numRows) { display: none; }
+.qManager.empty .title { border-bottom: 1px solid #edf0f6; padding-bottom: 16px; }
+#app .qManager #start h2 { font-size: 21px; margin: 0 0 6px; }
+.qManager .choices { display: flex; justify-content: center; gap: 20px; flex-wrap: wrap; margin: 28px auto 0; }
+#app .qManager .choices button {
+  display: grid;
+  align-items: normal;
+  justify-content: normal;
+  width: 315px;
+  min-height: 170px;
+  text-align: left;
+  padding: 23px;
+  border-radius: 13px;
+  gap: 9px;
+}
+#app .qManager .choices button:last-child { background: linear-gradient(125deg, #eff5ff, #f8faff); border-color: #bcd3ff; }
+#app .qManager .choices button:hover { border-color: #2964ef; box-shadow: 0 5px 18px #3663cc15; }
+.qManager .choices b { font-size: 16px; }
+#app .qManager .choices small { color: #65768f; }
+.qManager .choices span { color: #245fe5; font-weight: bold; }
+#app .qManager .choices svg { color: #2864ef; }
+
+body > dialog.qDrawer {
+  --drawer-pad: 27px;
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  width: min(560px, 100%);
+  max-width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  border: 0;
+  border-radius: 0;
+  padding: var(--drawer-pad);
+  background: white;
+  box-shadow: -12px 0 40px #17274315;
+}
+body > dialog.qDrawer::backdrop { background: #14264355; }
+body > dialog.qDrawer h2 { font-size: 20px; margin: 0; }
+body > dialog.qDrawer > .row:first-child { padding-bottom: 16px; border-bottom: 1px solid #edf0f6; }
+body > dialog.qDrawer > .row:last-child {
+  position: sticky;
+  bottom: calc(-1 * var(--drawer-pad));
+  padding: 16px 0 calc(16px + env(safe-area-inset-bottom));
+  background: white;
+  border-top: 1px solid #eef1f6;
+}
+body > dialog.qDrawer label { display: block; margin: 15px 0 7px; font-size: inherit; color: inherit; font-weight: 550; }
+body > dialog.qDrawer p { margin: 1em 0; line-height: inherit; }
+body > dialog.qDrawer .qHintLine { display: block; margin: 4px 0 8px; }
+body > dialog.qDrawer .qSaveRow { margin-top: 6px; }
+/* 抽屉内所有多行文本框与上方上传框严格同宽，固定高度且禁止拖拽缩放 */
+body > dialog.qDrawer textarea {
+  display: block;
+  width: 100%;
+  height: 160px;
+  min-height: 160px;
+  max-height: 160px;
+  resize: none;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  box-sizing: border-box;
+}
+body > dialog.qDrawer textarea#material { width: 100%; }
+body > dialog.qDrawer textarea#qText {
+  height: 220px;
+  min-height: 220px;
+  max-height: 220px;
+}
+body > dialog.qDrawer textarea.qEditBox {
+  height: 110px;
+  min-height: 110px;
+  max-height: 110px;
+}
+:is(#app .qManager, body > dialog.qDrawer) .upload {
+  display: block;
+  width: 100%;
+  text-align: center;
+  background: #f5f9ff;
+  color: #2563ed;
+  border: 1px dashed #98b8fc;
+  padding: 18px;
+  font-weight: 550;
+  box-sizing: border-box;
+}
+:is(#app .qManager, body > dialog.qDrawer) .upload.drag-over {
+  background: #eaf2ff;
+  border-color: #2864ef;
+}
+.qDrawer .box { max-height: 290px; overflow: auto; margin: 14px 0; }
+body > dialog.qDrawer .item { padding: 12px; background: #f6f8fc; margin: 5px 0; border-radius: 8px; }
+body > dialog.qDrawer .item:has(:checked) { background: #eff5ff; }
+.qDrawer #qErr { color: #cc4848; }
+
+@media (max-width: 1150px) {
+  .words-page:has(#app > .qManager) { --q-offset: 0px; }
+  .words-page:has(.qManager) > aside { position: static; width: 100%; padding: 4px 3%; border: 0; flex-direction: row; align-items: center; overflow: auto; }
+  .words-page:has(.qManager) aside > :is(.brand, .muted) { display: none; }
+  .words-page:has(.qManager) #nav { display: flex; flex: none; }
+  .words-page:has(.qManager) #sidefoot { flex: none; margin: 0; padding: 0; border: 0; }
+  .words-page:has(.qManager) .side-user-box { flex-direction: row; white-space: nowrap; }
+  .words-page:has(.qManager) #nav .nav { flex: none; width: auto; margin: 0; white-space: nowrap; }
+  .words-page:has(.qManager) #nav .nav-divider::before { display: none; }
+}
+@media (max-width: 800px) {
+  #app .qManager { padding-bottom: calc(155px + env(safe-area-inset-bottom)); }
+  :is(#app .qManager, body > dialog.qDrawer) .row { flex-wrap: wrap; }
+  :is(#app .qManager, body > dialog.qDrawer) .end { margin-left: 0; }
+  #app .qManager nav { justify-content: start; }
+  .qManager nav :is(em, b) { display: none; }
+  .qManager .title { padding: 12px; }
+  .qManager .title h1 { width: 100%; }
+  #app .qManager .tab { margin-right: 0; }
+  #app .qManager .tools { padding: 12px; gap: 6px; }
+  #app .qManager > footer { gap: 4px; }
 }
 @media (max-width: 540px) {
-  .words-page .qHeader { display: none; }
-  .words-page .qRecord { grid-template-columns: 1fr auto; gap: 8px; }
-  .words-page .qRecord > div:first-child { grid-column: 1 / -1; }
-  .words-page .taskInputs { grid-template-columns: 1fr; }
+  body > dialog.qDrawer { --drawer-pad: 16px; }
+  .qManager #summary { padding: 12px; }
+  #app .qManager > footer { position: sticky; margin-top: 12px; }
+  #app .qManager { padding-bottom: 0; }
+  #app .qManager #next { width: 100%; }
 }

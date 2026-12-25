@@ -22,15 +22,22 @@ const rules = [
   ['结尾总结适用人群与建议', '脚本结构', '59%', '明确适用条件，避免不加限制的绝对结论。']
 ];
 
+function collectionWords() {
+  const words = state.words;
+  if (words.every(word => !('checked' in word))) return words;
+  return words.filter(word => word.checked === true);
+}
+
 function collectionPage() {
+  const queue = collectionWords();
   return head('视频采集', '模拟爬虫根据已确认的提问词查询豆包，并采集回答中引用的抖音视频。') +
-    `<div class="card"><h2>采集配置</h2><div class="grid two"><div><label>采集来源</label><input value="豆包" disabled></div><div><label>每个提问词采集轮次</label><select id="round"><option>1 轮</option><option>3 轮</option><option>5 轮</option></select></div></div><label>已确认提问词</label><p>${
-      state.words.map(w => `<span class="tag" style="margin:3px">${esc(w.text)}</span>`).join('') || '暂无'
-    }</p><div class="notice">采集记录应保留提问词、采集时间、豆包回答、引用链接及视频元数据。原型每词展示 4 条模拟记录。</div><div class="actions"><button class="primary" onclick="collect()" ${busy ? 'disabled' : ''}>${
+    `<div class="card"><h2>采集配置</h2><div class="grid two"><div><label>采集来源</label><input value="豆包" disabled></div><div><label>每个提问词采集轮次</label><select id="round"><option>1 轮</option><option>3 轮</option><option>5 轮</option></select></div></div><label>待采集队列 · ${queue.length} 个提问词</label><p>${
+      queue.map(w => `<span class="tag" style="margin:3px">${esc(w.text)}</span>`).join('') || '请先返回勾选提问词'
+    }</p><div class="notice">采集记录应保留提问词、采集时间、豆包回答、引用链接及视频元数据。原型每词展示 4 条模拟记录。</div><div class="actions"><button class="primary" onclick="collect()" ${busy || !queue.length ? 'disabled' : ''}>${
       busy ? '采集中…' : state.collected ? '重新采集' : '启动采集'
     }</button></div><div id="progress"></div></div>${
-      state.collected
-        ? `<div class="card"><div class="row between"><h2>采集结果</h2><span class="tag green">采集完成 · ${state.words.length * 4} 条</span></div><table><tr><th>关联提问词</th><th>视频标题</th><th>视频链接</th><th>视频时长</th><th>点赞数</th><th>评论数</th><th>收藏数</th><th>粉丝量</th></tr>${state.words
+      state.collected && queue.length
+        ? `<div class="card"><div class="row between"><h2>采集结果</h2><span class="tag green">采集完成 · ${queue.length * videos.length} 条</span></div><table><tr><th>关联提问词</th><th>视频标题</th><th>视频链接</th><th>视频时长</th><th>点赞数</th><th>评论数</th><th>收藏数</th><th>粉丝量</th></tr>${queue
             .flatMap(w =>
               videos.map(
                 (v, i) =>
@@ -43,8 +50,9 @@ function collectionPage() {
 }
 
 function analysisPage() {
+  const count = collectionWords().length;
   return head('规则分析', '利用 LLM 分析已收录视频的标题、脚本结构、论证证据及视觉表达，提炼可复用规则。') +
-    `<div class="card"><div class="row between"><div><h2>分析样本</h2><p class="muted">${state.collected ? state.words.length * 4 : 0} 条收录视频 · ${state.words.length} 个提问词</p></div><button class="primary" onclick="analyze()">${
+    `<div class="card"><div class="row between"><div><h2>分析样本</h2><p class="muted">${state.collected ? count * videos.length : 0} 条收录视频 · ${count} 个提问词</p></div><button class="primary" onclick="analyze()">${
       state.rules ? '重新分析' : '开始规则分析'
     }</button></div><div class="notice">仅分析正样本可得到共性特征，不能证明收录因果关系。以下支持率均为模拟展示，后续需通过对照实验验证。</div></div>${
       state.rules
@@ -68,6 +76,9 @@ function restoreRuleSelection() {
 function collect() {
   if (!requireStep(state.confirmed, '请先确认提问词', 1)) return;
   if (busy) return;
+  const task = state;
+  const queue = collectionWords().map(word => word.text);
+  if (!requireStep(queue.length, '请先勾选提问词', 1)) return;
   busy = true;
   render();
   let p = 0;
@@ -79,6 +90,11 @@ function collect() {
     if (p >= 100) {
       clearInterval(t);
       busy = false;
+      const current = collectionWords();
+      if (state !== task || !state.confirmed || current.length !== queue.length || current.some((word, i) => word.text !== queue[i])) {
+        render();
+        return;
+      }
       state.collected = true;
       state.rules = false;
       state.report = false;
