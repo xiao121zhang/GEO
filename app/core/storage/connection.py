@@ -216,6 +216,93 @@ def _ensure_default_admin_sqlite(conn) -> None:
         )
 
 
+def _compute_run_backfill_counts(result_json: str | dict | None) -> tuple[int, int]:
+    """从已有 result_json 计算 (usable_rule_count, incomplete_videos)，用于无损增量迁移回填。"""
+    data = _parse_json_field(result_json, {})
+    if not isinstance(data, dict):
+        return 0, 0
+    def objects(items):
+        if isinstance(items, list):
+            yield from (item for item in items if isinstance(item, dict))
+
+    usable = sum(1 for group in objects(data.get('groups'))
+                 for key in ('common_rules', 'dynamic_rules') for _ in objects(group.get(key)))
+    counts = data.get('counts')
+    incomplete = sum(v.get('status') == 'incomplete' for v in objects(data.get('videos')))
+    if isinstance(counts, dict):
+        incomplete = max(incomplete, _snapshot_int(counts.get('incomplete_videos')))
+    return usable, incomplete
+
+
+def _snapshot_int(value) -> int:
+    text = str(value).strip()
+    return int(text) if text.isdecimal() and len(text) <= 9 else 0
+
+
+def _backfill_runs(cur, placeholder: str) -> None:
+    cur.execute('''
+        SELECT run_id, result_json FROM geo_rule_analysis_runs
+        WHERE scoring_version = 0 AND result_json IS NOT NULL
+    ''')
+    for row in cur.fetchall():
+        data = _parse_json_field(row['result_json'], {})
+        if not data:
+            continue
+        usable, incomplete = _compute_run_backfill_counts(data)
+        version = _snapshot_int(data.get('scoring_version'))
+        # MySQL ON UPDATE 会把迁移时间误记为完成时间，必须显式保留原值。
+        cur.execute('''
+            UPDATE geo_rule_analysis_runs SET
+                usable_rule_count = CASE WHEN usable_rule_count = 0 THEN ? ELSE usable_rule_count END,
+                incomplete_videos = CASE WHEN incomplete_videos = 0 THEN ? ELSE incomplete_videos END,
+                scoring_version = ?, updated_at = updated_at
+            WHERE run_id = ? AND scoring_version = 0
+              AND ((usable_rule_count = 0 AND ? > 0) OR (incomplete_videos = 0 AND ? > 0) OR ? > 0)
+        '''.replace('?', placeholder), (usable, incomplete, version, row['run_id'], usable, incomplete, version))
+
+
+def _migrate_rule_analysis_runs_mysql(cur) -> None:
+    """无损增量迁移 geo_rule_analysis_runs：补充 incomplete_videos / usable_rule_count 列、索引与历史回填。"""
+    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'incomplete_videos'")
+    if not cur.fetchone():
+        cur.execute(
+            "ALTER TABLE geo_rule_analysis_runs "
+            "ADD COLUMN incomplete_videos INT NOT NULL DEFAULT 0 COMMENT '部分解析独立视频数' AFTER parsed_videos"
+        )
+    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'usable_rule_count'")
+    if not cur.fetchone():
+        cur.execute(
+            "ALTER TABLE geo_rule_analysis_runs "
+            "ADD COLUMN usable_rule_count INT NOT NULL DEFAULT 0 COMMENT '通过校验的有效共性规则数' AFTER missing_media_count"
+        )
+    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'scoring_version'")
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN scoring_version INT NOT NULL DEFAULT 0")
+    cur.execute("SHOW INDEX FROM geo_rule_analysis_runs WHERE Key_name = 'idx_geo_ra_latest_v2'")
+    if not cur.fetchone():
+        cur.execute(
+            "CREATE INDEX idx_geo_ra_latest_v2 "
+            "ON geo_rule_analysis_runs (user_id, task_id, source_mode, status, scoring_version, updated_at, run_id)"
+        )
+    _backfill_runs(cur, '%s')
+
+
+def _migrate_rule_analysis_runs_sqlite(conn) -> None:
+    """无损增量迁移 SQLite geo_rule_analysis_runs：补充 incomplete_videos / usable_rule_count 列、索引与历史回填。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_analysis_runs)").fetchall()}
+    if "incomplete_videos" not in cols:
+        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN incomplete_videos INTEGER NOT NULL DEFAULT 0")
+    if "usable_rule_count" not in cols:
+        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN usable_rule_count INTEGER NOT NULL DEFAULT 0")
+    if 'scoring_version' not in cols:
+        conn.execute('ALTER TABLE geo_rule_analysis_runs ADD COLUMN scoring_version INTEGER NOT NULL DEFAULT 0')
+    conn.execute('''
+        CREATE INDEX IF NOT EXISTS idx_geo_ra_latest_v2
+            ON geo_rule_analysis_runs(user_id, task_id, source_mode, status, scoring_version, updated_at, run_id)
+    ''')
+    _backfill_runs(conn.cursor(), '?')
+
+
 def _init_db_once() -> None:
     """执行建表、无损迁移与默认管理员初始化逻辑。"""
     if _use_mysql():
@@ -333,9 +420,102 @@ def _init_db_once() -> None:
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO提问词表（每任务一条记录）'
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_rule_analysis_runs (
+                        run_id VARCHAR(64) NOT NULL COMMENT '规则分析任务ID',
+                        user_id VARCHAR(64) NOT NULL COMMENT '所属用户名',
+                        task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务隔离ID',
+                        source_mode VARCHAR(32) NOT NULL COMMENT '采集来源：mock / crawler',
+                        request_key VARCHAR(128) NULL COMMENT '幂等请求键（Idempotency-Key）',
+                        request_hash VARCHAR(64) NOT NULL DEFAULT '' COMMENT '请求输入摘要',
+                        input_json MEDIUMTEXT NOT NULL COMMENT '本轮问题与输入快照JSON',
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '任务状态',
+                        total_associations INT NOT NULL DEFAULT 0 COMMENT '采集关联总数',
+                        total_videos INT NOT NULL DEFAULT 0 COMMENT '去重后独立视频数',
+                        parsed_videos INT NOT NULL DEFAULT 0 COMMENT '完整解析独立视频数',
+                        incomplete_videos INT NOT NULL DEFAULT 0 COMMENT '部分解析独立视频数',
+                        failed_videos INT NOT NULL DEFAULT 0 COMMENT '失败独立视频数',
+                        missing_media_count INT NOT NULL DEFAULT 0 COMMENT '未能定位媒体数',
+                        usable_rule_count INT NOT NULL DEFAULT 0 COMMENT '通过校验的有效共性规则数',
+                        scoring_version INT NOT NULL DEFAULT 0,
+                        result_json MEDIUMTEXT NULL COMMENT '最终分组规则与统计结果JSON',
+                        error_message VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '错误摘要',
+                        heartbeat_at DATETIME NOT NULL COMMENT '最近活跃心跳时间',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        updated_at DATETIME NOT NULL COMMENT '更新时间',
+                        PRIMARY KEY (run_id),
+                        UNIQUE KEY uk_geo_ra_user_task_reqkey (user_id, task_id, request_key),
+                        KEY idx_geo_ra_scope_created (user_id, task_id, source_mode, status, created_at),
+                        KEY idx_geo_ra_latest_v2 (user_id, task_id, source_mode, status, scoring_version, updated_at, run_id),
+                        KEY idx_geo_ra_status_hb (status, heartbeat_at)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO规则分析任务与结果表'
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_collected_videos (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        user_id VARCHAR(64) NOT NULL COMMENT '所属用户名',
+                        task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务隔离ID',
+                        run_id VARCHAR(64) NOT NULL COMMENT '所属规则分析任务ID',
+                        sample_key VARCHAR(64) NOT NULL COMMENT '来源记录去重键',
+                        question_text VARCHAR(255) NOT NULL COMMENT '提问词正文',
+                        question_type VARCHAR(32) NOT NULL COMMENT '提问词类型：generic / brand',
+                        intent VARCHAR(64) NOT NULL DEFAULT '' COMMENT '归一化自由意图标签',
+                        normalized_intent VARCHAR(64) NOT NULL DEFAULT '' COMMENT '分组意图键（空为missing_intent）',
+                        source_platform VARCHAR(64) NOT NULL DEFAULT 'doubao' COMMENT '采集渠道',
+                        publish_platform VARCHAR(64) NULL COMMENT '视频发布平台',
+                        video_id VARCHAR(128) NOT NULL COMMENT '来源视频ID',
+                        video_url VARCHAR(1024) NULL COMMENT '视频播放/引用链接',
+                        media_ref VARCHAR(128) NOT NULL DEFAULT '' COMMENT '服务端受控媒体引用',
+                        title VARCHAR(512) NULL COMMENT '视频标题/发布文案快照',
+                        duration_sec DOUBLE NULL COMMENT '采集时长(秒)',
+                        published_at VARCHAR(64) NULL COMMENT '发布时间',
+                        collected_at VARCHAR(64) NULL COMMENT '采集时间',
+                        collect_round VARCHAR(64) NULL COMMENT '采集轮次',
+                        like_count INT NULL COMMENT '点赞数',
+                        comment_count INT NULL COMMENT '评论数',
+                        account_name VARCHAR(128) NULL COMMENT '发布账号名',
+                        fans_count INT NULL COMMENT '账号粉丝量（预留）',
+                        account_vertical VARCHAR(128) NULL COMMENT '账号垂直度（预留）',
+                        video_sha256 VARCHAR(64) NOT NULL DEFAULT '' COMMENT '媒体内容SHA-256',
+                        profile_id VARCHAR(64) NOT NULL DEFAULT '' COMMENT '关联单视频画像ID',
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '样本处理状态',
+                        error_message VARCHAR(500) NOT NULL DEFAULT '' COMMENT '错误摘要',
+                        raw_payload_json MEDIUMTEXT NULL COMMENT '白名单排错字段JSON',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        PRIMARY KEY (id),
+                        UNIQUE KEY uk_geo_cv_run_sample (run_id, sample_key),
+                        KEY idx_geo_cv_scope_run (user_id, task_id, run_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO规则分析采集关联快照表'
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_video_feature_profiles (
+                        profile_id VARCHAR(64) NOT NULL COMMENT '视频画像ID',
+                        user_id VARCHAR(64) NOT NULL COMMENT '所属用户名',
+                        task_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '任务隔离ID',
+                        video_sha256 VARCHAR(64) NOT NULL COMMENT '视频文件SHA-256',
+                        profile_version VARCHAR(64) NOT NULL COMMENT '版本指纹',
+                        schema_version INT NOT NULL DEFAULT 1 COMMENT '特征结构版本',
+                        prompt_version INT NOT NULL DEFAULT 1 COMMENT '提示词版本',
+                        features_json MEDIUMTEXT NULL COMMENT '结构化内容特征JSON',
+                        evidence_summary_json MEDIUMTEXT NULL COMMENT '证据索引快照JSON',
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '解析状态',
+                        error_message VARCHAR(1000) NOT NULL DEFAULT '' COMMENT '错误摘要',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        updated_at DATETIME NOT NULL COMMENT '更新时间',
+                        PRIMARY KEY (profile_id),
+                        UNIQUE KEY uk_geo_vfp_scope_ver (user_id, task_id, video_sha256, profile_version)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO单视频版本化内容画像表'
+                    """
+                )
                 _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
                 _migrate_geo_questions_mysql(cur)
+                _migrate_rule_analysis_runs_mysql(cur)
                 cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'structured_rules_json'")
                 if not cur.fetchone():
                     cur.execute(
@@ -434,10 +614,93 @@ def _init_db_once() -> None:
                     issues_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS geo_rule_analysis_runs (
+                    run_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT 'default',
+                    source_mode TEXT NOT NULL,
+                    request_key TEXT,
+                    request_hash TEXT NOT NULL DEFAULT '',
+                    input_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    total_associations INTEGER NOT NULL DEFAULT 0,
+                    total_videos INTEGER NOT NULL DEFAULT 0,
+                    parsed_videos INTEGER NOT NULL DEFAULT 0,
+                    incomplete_videos INTEGER NOT NULL DEFAULT 0,
+                    failed_videos INTEGER NOT NULL DEFAULT 0,
+                    missing_media_count INTEGER NOT NULL DEFAULT 0,
+                    usable_rule_count INTEGER NOT NULL DEFAULT 0,
+                    scoring_version INTEGER NOT NULL DEFAULT 0,
+                    result_json TEXT,
+                    error_message TEXT NOT NULL DEFAULT '',
+                    heartbeat_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, task_id, request_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_geo_ra_scope_created
+                    ON geo_rule_analysis_runs(user_id, task_id, source_mode, status, created_at);
+                CREATE INDEX IF NOT EXISTS idx_geo_ra_status_hb
+                    ON geo_rule_analysis_runs(status, heartbeat_at);
+
+                CREATE TABLE IF NOT EXISTS geo_collected_videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT 'default',
+                    run_id TEXT NOT NULL,
+                    sample_key TEXT NOT NULL,
+                    question_text TEXT NOT NULL,
+                    question_type TEXT NOT NULL,
+                    intent TEXT NOT NULL DEFAULT '',
+                    normalized_intent TEXT NOT NULL DEFAULT '',
+                    source_platform TEXT NOT NULL DEFAULT 'doubao',
+                    publish_platform TEXT,
+                    video_id TEXT NOT NULL,
+                    video_url TEXT,
+                    media_ref TEXT NOT NULL DEFAULT '',
+                    title TEXT,
+                    duration_sec REAL,
+                    published_at TEXT,
+                    collected_at TEXT,
+                    collect_round TEXT,
+                    like_count INTEGER,
+                    comment_count INTEGER,
+                    account_name TEXT,
+                    fans_count INTEGER,
+                    account_vertical TEXT,
+                    video_sha256 TEXT NOT NULL DEFAULT '',
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    raw_payload_json TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(run_id, sample_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_geo_cv_scope_run
+                    ON geo_collected_videos(user_id, task_id, run_id);
+
+                CREATE TABLE IF NOT EXISTS geo_video_feature_profiles (
+                    profile_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL DEFAULT 'default',
+                    video_sha256 TEXT NOT NULL,
+                    profile_version TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    prompt_version INTEGER NOT NULL DEFAULT 1,
+                    features_json TEXT,
+                    evidence_summary_json TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(user_id, task_id, video_sha256, profile_version)
+                );
                 """
             )
             _ensure_default_admin_sqlite(conn)
             _migrate_geo_questions_sqlite(conn)
+            _migrate_rule_analysis_runs_sqlite(conn)
             rdoc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_documents)").fetchall()}
             if "structured_rules_json" not in rdoc_cols:
                 conn.execute("ALTER TABLE geo_rule_documents ADD COLUMN structured_rules_json TEXT")

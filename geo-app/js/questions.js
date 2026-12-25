@@ -4,7 +4,6 @@ const Q_TYPES = [
   { value: 'generic', label: '通用型' },
   { value: 'brand', label: '品牌定向型' }
 ];
-const Q_INTENTS = ['购买决策', '产品对比', '功能了解', '场景适配', '痛点避坑', '价格预算', '操作指导', '故障解决'];
 const Q_AI_SOURCE = 'AI 智能推荐';
 const Q_MANUAL_SOURCE = '手动上传';
 const Q_AI_SOURCE_ALIASES = new Set([Q_AI_SOURCE, '智能推荐', '系统推荐']);
@@ -54,8 +53,7 @@ function qPager(pageNo, total, limit) {
 }
 
 function normalizeIntent(raw) {
-  const text = String(raw || '').trim();
-  return Q_INTENTS.includes(text) ? text : '';
+  return String(raw || '').trim().slice(0, 64);
 }
 
 function qRows() {
@@ -372,11 +370,10 @@ function editWord(index) {
   capture();
   const word = state.words[index];
   const intent = normalizeIntent(word.intent);
-  const intentOpts = Q_INTENTS.map(value => `<option value="${value}" ${intent === value ? 'selected' : ''}>${value}</option>`).join('');
   modal(
     '编辑提问词',
     field('editQ', '提问词', word.text) +
-      `<label for="editIntent">用户意图（选填）</label><select id="editIntent"><option value="">不指定</option>${intentOpts}</select>` +
+      `<label for="editIntent">用户意图（选填）</label><input id="editIntent" type="text" maxlength="64" value="${esc(intent)}" placeholder="例如：购买决策、场景适配、成分对比" />` +
       `<div class="actions"><button type="button" class="primary" onclick="commitWord(${index})">保存修改</button></div>`
   );
   $('editQ').focus();

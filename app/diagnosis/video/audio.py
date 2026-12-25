@@ -33,12 +33,32 @@ async def _transcribe_audio_async(
 ) -> dict[str, Any]:
     """分段（15 秒）提取音频并调用 qwen3-asr-flash 转写口播，兼顾前 15 秒结论与口播违规定位精度。"""
     if not has_audio:
-        return {"status": "absent", "segments": [], "notice": "原视频无音轨，未进行口播转写。", "transcript": ""}
+        return {
+            "status": "absent",
+            "segments": [],
+            "unavailable_audio_intervals": [],
+            "notice": "原视频无音轨，未进行口播转写。",
+            "transcript": "",
+        }
     if not config.VIDEO_ASR_ENABLED:
-        return {"status": "disabled", "segments": [], "notice": "系统已关闭口播转写（VIDEO_ASR_ENABLED=false）。", "transcript": ""}
+        return {
+            "status": "disabled",
+            "segments": [],
+            "unavailable_audio_intervals": [],
+            "notice": "系统已关闭口播转写（VIDEO_ASR_ENABLED=false）。",
+            "transcript": "",
+        }
     asr_chain = config.get_model_chain("asr")
     if not asr_chain:
-        return {"status": "unavailable", "segments": [], "notice": "未配置 ASR 模型（DASHSCOPE_ASR_MODEL），跳过口播转写。", "transcript": ""}
+        return {
+            "status": "unavailable",
+            "segments": [],
+            "unavailable_audio_intervals": [
+                {"start_sec": 0.0, "end_sec": round(float(duration or 0.0), 2), "reason": "未配置 ASR 模型"}
+            ],
+            "notice": "未配置 ASR 模型（DASHSCOPE_ASR_MODEL），跳过口播转写。",
+            "transcript": "",
+        }
 
     chunk_sec = 15.0
     total_chunks = max(1, math.ceil(duration / chunk_sec))
@@ -151,9 +171,19 @@ async def _transcribe_audio_async(
         status = "transcribed"
         notice = f"口播已完成转写（共 {len(speech_chunks)} 段，{len(full_transcript)} 字，时间为分段范围）。"
 
+    unavailable_audio_intervals = [
+        {
+            "start_sec": round(float(r.get("start") or 0.0), 2),
+            "end_sec": round(float(r.get("end") or 0.0), 2),
+            "reason": str(r.get("error") or "口播转写失败")[:160],
+        }
+        for r in failed_chunks
+    ]
+
     return {
         "status": status,
         "segments": speech_chunks,
+        "unavailable_audio_intervals": unavailable_audio_intervals,
         "notice": notice,
         "transcript": full_transcript,
     }

@@ -295,32 +295,20 @@ async def diagnose_video_file_async(
             _VIDEO_INFLIGHT.pop(inflight_key, None)
 
 
-async def _diagnose_video_file_core(
+async def capture_video_evidence_async(
     *,
     video_bytes: bytes | None = None,
     video_path: Path | None = None,
-    filename: str,
-    clean_title: str,
-    script_text: str,
-    rule_docs: list[dict[str, Any]],
-    rules_payload: list[dict[str, Any]],
-    required_rule_ids: list[str],
-    bonus_rule_ids: list[str],
-    numbered_manual_rules: list[str],
-    title_is_placeholder: bool,
+    filename: str = "video.mp4",
     cache_dir: Path,
     vl_chain: list[dict[str, str]],
     window_sec: int,
     fps: float,
     capture_key: str,
-    review_cache_file: Path,
-    started: float,
     tid: str,
-    uid: str,
     audio_policy_key: str = AUDIO_POLICY_VERSION,
-    skipped_rules: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    # 2. 使用已流式落盘文件或按需落盘临时视频并探测元数据
+    """共用视频双轨取证：探测 + (分窗抽帧 VLM ∥ 15秒分段 ASR) + 统一证据时间轴。"""
     suffix = Path(filename or "video.mp4").suffix.lower() or ".mp4"
     tmp_ctx = nullcontext(None) if video_path is not None else tempfile.TemporaryDirectory(prefix="geo_video_src_")
     with tmp_ctx as src_tmp:
@@ -355,7 +343,7 @@ async def _diagnose_video_file_core(
             for i in range(total_windows)
         ]
 
-        # 3. 视觉分窗观察 ∥ 音频分段 ASR 并行执行
+        # 视觉分窗观察 ∥ 音频分段 ASR 并行执行
         extract_started = time.perf_counter()
         encode_sem = asyncio.Semaphore(config.VIDEO_ENCODE_CONCURRENCY)
         vision_pool = AdaptiveRatePool(config.VIDEO_VISION_CONCURRENCY, min_spacing_sec=0.05)
@@ -408,7 +396,6 @@ async def _diagnose_video_file_core(
                 ),
             )
 
-    # 4. 归并统一证据时间轴 + 覆盖率
     tl = build_evidence_timeline(pieces, audio, duration, window_sec, fps)
     logger.info(
         "视频双轨取证与时间轴归并完成 (%dms): visual=%d/%d (coverage=%.1f%%) audio=%s transcript_chars=%d timeline_events=%d",
@@ -424,6 +411,57 @@ async def _diagnose_video_file_core(
         logger.warning("视频视觉取证存在未观测区间: task=%s count=%d", tid, len(tl["unavailable_intervals"]))
     if audio["status"] in ("unavailable", "incomplete"):
         logger.warning("视频音频取证不完整: task=%s status=%s", tid, audio["status"])
+    return {
+        "meta": meta,
+        "duration": duration,
+        "pieces": pieces,
+        "audio": audio,
+        "timeline": tl,
+    }
+
+
+async def _diagnose_video_file_core(
+    *,
+    video_bytes: bytes | None = None,
+    video_path: Path | None = None,
+    filename: str,
+    clean_title: str,
+    script_text: str,
+    rule_docs: list[dict[str, Any]],
+    rules_payload: list[dict[str, Any]],
+    required_rule_ids: list[str],
+    bonus_rule_ids: list[str],
+    numbered_manual_rules: list[str],
+    title_is_placeholder: bool,
+    cache_dir: Path,
+    vl_chain: list[dict[str, str]],
+    window_sec: int,
+    fps: float,
+    capture_key: str,
+    review_cache_file: Path,
+    started: float,
+    tid: str,
+    uid: str,
+    audio_policy_key: str = AUDIO_POLICY_VERSION,
+    skipped_rules: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    # 2~4. 复用共用双轨取证与时间轴归并
+    captured = await capture_video_evidence_async(
+        video_bytes=video_bytes,
+        video_path=video_path,
+        filename=filename,
+        cache_dir=cache_dir,
+        vl_chain=vl_chain,
+        window_sec=window_sec,
+        fps=fps,
+        capture_key=capture_key,
+        tid=tid,
+        audio_policy_key=audio_policy_key,
+    )
+    duration = captured["duration"]
+    pieces = captured["pieces"]
+    audio = captured["audio"]
+    tl = captured["timeline"]
     if not tl["timeline"]:
         refused_any = any(u.get("refused") for u in tl["unavailable_intervals"])
         raise RuntimeError(

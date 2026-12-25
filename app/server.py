@@ -15,7 +15,8 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 import config
-from app.api import auth, diagnosis, questions, rules, scripts
+from app.api import auth, diagnosis, questions, rule_analysis, rules, scripts
+from app.rule_analysis.pipeline import reconcile_stale_rule_analysis_runs, shutdown_rule_analysis_tasks
 from app.api.common import Timer, Unauthorized, json_resp, logger, unauthorized_response
 from app.api.common import _resolve_history_scope as _resolve_history_scope
 from app.api.diagnosis import _parse_video_duration as _parse_video_duration
@@ -42,8 +43,13 @@ async def _lifespan(_app: FastAPI):
     )
     loop.set_default_executor(executor)
     try:
+        await asyncio.to_thread(reconcile_stale_rule_analysis_runs)
+    except Exception:
+        logger.exception("启动时核对超时规则分析任务失败")
+    try:
         yield
     finally:
+        await shutdown_rule_analysis_tasks()
         executor.shutdown(wait=False)
 
 
@@ -52,7 +58,7 @@ fastapi_app.add_exception_handler(Unauthorized, unauthorized_response)
 
 # 部分 FastAPI 版本保留嵌套路由，顶层 routes 不一定包含具体 API 路径。
 _registered_paths = {r.path for r in fastapi_app.routes if hasattr(r, "path")}
-for router in (auth.router, questions.router, rules.router, scripts.router, diagnosis.router):
+for router in (auth.router, questions.router, rules.router, rule_analysis.router, scripts.router, diagnosis.router):
     fastapi_app.include_router(router)
     _registered_paths.update(r.path for r in router.routes if hasattr(r, "path"))
 

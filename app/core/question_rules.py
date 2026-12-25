@@ -4,10 +4,10 @@ import unicodedata
 
 ALLOWED_QUESTION_TYPES = ("generic", "brand")
 ALLOWED_COUNTS = (3, 5, 10)
-STANDARD_INTENTS = ("购买决策", "产品对比", "功能了解", "场景适配", "痛点避坑", "价格预算", "操作指导", "故障解决")
 DEFAULT_QUESTION_TYPE = "generic"
 DEFAULT_COUNT = 5
 MAX_QUESTION_LENGTH = 255
+MAX_INTENT_LENGTH = 64
 AI_QUESTION_SOURCE = "AI 智能推荐"
 MANUAL_QUESTION_SOURCE = "手动上传"
 _AI_SOURCE_ALIASES = (AI_QUESTION_SOURCE, "智能推荐", "系统推荐")

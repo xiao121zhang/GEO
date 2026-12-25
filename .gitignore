@@ -19,7 +19,11 @@ logs/*
 *.sqlite3
 
 # 测试文件与压测报告中间产物
-tests/
+tests/*
+!tests/test_rule_analysis.py
+!tests/test_rule_analysis_pipeline.py
+!tests/test_rule_analysis_storage.py
+!tests/test_rule_analysis_evidence.py
 reports/
 
 # 虚拟环境

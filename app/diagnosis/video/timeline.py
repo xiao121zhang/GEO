@@ -143,8 +143,8 @@ def build_evidence_timeline(
                     "start": seg["start"],
                     "end": seg["end"],
                     "text": seg["text"].strip(),
-                    "source": "asr",
-                    "timePrecision": "range",
+                    "source": seg.get("source") or "asr",
+                    "timePrecision": seg.get("timePrecision") or seg.get("time_precision") or "range",
                 }
             )
 
@@ -176,6 +176,7 @@ def build_evidence_timeline(
         "timeline": raw_items,
         "covered_intervals": [[round(s, 2), round(e, 2)] for s, e in covered],
         "unavailable_intervals": unavailable_intervals,
+        "unavailable_audio_intervals": list(audio.get("unavailable_audio_intervals") or []),
         "covered_seconds": covered_sec,
         "coverage_percent": cov_pct,
         "valid_segments": valid_cnt,

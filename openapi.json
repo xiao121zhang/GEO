@@ -17,7 +17,8 @@
     { "name": "提问词管理", "description": "智能推荐并同步通用品类及品牌定向提问词" },
     { "name": "脚本生成与管理", "description": "参考资料预解析、并发脚本生成、Word 导出与历史记录 CRUD" },
     { "name": "脚本诊断", "description": "短视频脚本 GEO 诊断与历史查询" },
-    { "name": "视频诊断与拍摄清单", "description": "成片双轨取证诊断、历史查询与拍摄执行清单生成" }
+    { "name": "视频诊断与拍摄清单", "description": "成片双轨取证诊断、历史查询与拍摄执行清单生成" },
+    { "name": "规则分析", "description": "按提问词类型和用户意图分析正样本视频共性，异步返回候选规则与证据链" }
   ],
   "components": {
     "securitySchemes": {
@@ -54,6 +55,61 @@
         },
         "required": ["id", "username", "role"]
       },
+      "AnalysisCounts": {
+        "type": "object", "properties": {
+          "total_associations": {"type":"integer"}, "total_videos": {"type":"integer"},
+          "parsed_videos": {"type":"integer","description":"完整解析的独立视频"},
+          "incomplete_videos": {"type":"integer"}, "failed_videos": {"type":"integer"},
+          "missing_media_count": {"type":"integer"}, "usable_rule_count": {"type":"integer"}
+        }
+      },
+      "AnalysisRun": {
+        "type":"object", "properties": {
+          "run_id":{"type":"string"}, "task_id":{"type":"string"}, "source":{"type":"string","enum":["mock","crawler"]},
+          "status":{"type":"string","enum":["pending","collecting","analyzing","summarizing","completed","partial","failed"]},
+          "scoring_version":{"type":"integer"}, "counts":{"$ref":"#/components/schemas/AnalysisCounts"},
+          "error_message":{"type":"string"}, "heartbeat_at":{"type":"string"}, "created_at":{"type":"string"}, "updated_at":{"type":"string"}
+        }
+      },
+      "AnalysisRule": {
+        "type":"object", "properties": {
+          "dimension":{"type":"string"}, "rule":{"type":"string"}, "actionable_suggestion":{"type":"string"}, "applicable_condition":{"type":"string"},
+          "evidence_scope":{"type":"string","enum":["title","visual","subtitle","audio","multimodal","metadata"]},
+          "temporal_scope":{"type":"string","enum":["opening","body","ending","global","not_applicable"]},
+          "time_window_sec":{"type":"array","nullable":true,"minItems":2,"maxItems":2,"items":{"type":"number"}},
+          "stats":{"type":"object","description":"S >= 2 且 2S > S+C+U+R；支持率 S/(S+C)，R 是相关性未知数。","properties":{
+            "support_count":{"type":"integer"},"counterexample_count":{"type":"integer"},"unknown_count":{"type":"integer"},
+            "unknown_relevance_video_count":{"type":"integer"},"decidable_count":{"type":"integer"},"valid_video_count":{"type":"integer"},
+            "failed_video_count":{"type":"integer"},"support_rate":{"type":"number","nullable":true},"support_rate_display":{"type":"string"}
+          }},
+          "support_videos":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisVote"}},
+          "counterexamples":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisVote"}},
+          "unknown_videos":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisVote"}}
+        }
+      },
+      "AnalysisVote":{"type":"object","properties":{
+        "video_key":{"type":"string"},"video_sha256":{"type":"string"},"profile_id":{"type":"string"},"reason":{"type":"string"},
+        "evidence":{"type":"array","items":{"type":"object","properties":{
+          "ref_type":{"type":"string"},"sample_key":{"type":"string"},"source":{"type":"string"},"text":{"type":"string"},"evidence_id":{"type":"string"},
+          "start_sec":{"type":"number"},"end_sec":{"type":"number"},"time_precision":{"type":"string"}
+        }}}
+      }},
+      "AnalysisResult":{"type":"object","properties":{
+        "counts":{"$ref":"#/components/schemas/AnalysisCounts"},"scoring_version":{"type":"integer"},"profile_version":{"type":"string"},
+        "videos":{"type":"array","items":{"type":"object","properties":{"profile_id":{"type":"string"},"status":{"type":"string"},"cache_hit":{"type":"boolean"},"features":{"type":"object"},"evidence_summary":{"type":"object"}}}},
+        "failures":{"type":"array","items":{"type":"object","properties":{"stage":{"type":"string"},"reason":{"type":"string"}}}},
+        "groups":{"type":"array","items":{"type":"object","properties":{
+          "question_type":{"$ref":"#/components/schemas/QuestionType"},"intent":{"type":"string"},"sample_tier":{"type":"string"},"status":{"type":"string"},
+          "relevant_video_count":{"type":"integer"},"irrelevant_video_count":{"type":"integer"},"unknown_relevance_video_count":{"type":"integer"},
+          "irrelevant_videos":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisVote"}},"unknown_relevance_videos":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisVote"}},
+          "external_stats":{"type":"object"},"relevant_external_stats":{"type":"object"},
+          "relevance_assessments":{"type":"array","items":{"type":"object","properties":{
+            "video_key":{"type":"string"},"sample_key":{"type":"string"},"relevance_status":{"type":"string","enum":["relevant","irrelevant","unknown"]},
+            "reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}}
+          }}},
+          "common_rules":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisRule"}},"dynamic_rules":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisRule"}}
+        }}}
+      }},
       "ErrorResponse": {
         "type": "object",
         "properties": {
@@ -80,7 +136,7 @@
           "id": { "type": "integer", "format": "int64", "example": 101 },
           "text": { "type": "string", "minLength": 1, "maxLength": 255, "example": "有宝宝的家庭适合用什么空调？" },
           "type": { "$ref": "#/components/schemas/QuestionType" },
-          "intent": { "type": "string", "enum": ["", "购买决策", "产品对比", "功能了解", "场景适配", "痛点避坑", "价格预算", "操作指导", "故障解决"], "maxLength": 64, "description": "标准用户意图，清单中未指定或无法归类时为空字符串", "example": "购买决策" },
+          "intent": { "type": "string", "maxLength": 64, "description": "用户意图标签（由 LLM 根据提问词真实语境自由判断输出，手动上传未指定时可为空字符串）", "example": "场景需求" },
           "source": { "$ref": "#/components/schemas/QuestionSource" }
         }
       },
@@ -875,6 +931,146 @@
             }
           },
           "400": { "description": "参数校验失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/rule-analysis/runs": {
+      "post": {
+        "tags": ["规则分析"],
+        "summary": "创建并异步启动规则分析任务",
+        "description": "提交已确认的提问词快照，按 source_mode（mock 或 crawler）采集正样本并异步执行单视频结构化解析与分组共性汇总。未接入爬虫时 source_mode=crawler 明确返回 501 crawler_not_configured，绝不静默切换为 mock。支持 Idempotency-Key 幂等重放；相同键传入不同输入返回 409。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "可选幂等键（1~128 位字母、数字及 . _ : -）",
+            "schema": { "type": "string", "maxLength": 128 }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["questions"],
+                "properties": {
+                  "task_id": { "type": "string", "example": "task_demo_001" },
+                  "source_mode": { "type": "string", "enum": ["mock", "crawler"], "default": "mock" },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                      "type": "object",
+                      "required": ["text", "type"],
+                      "properties": {
+                        "text": { "type": "string", "maxLength": 255 },
+                        "type": { "$ref": "#/components/schemas/QuestionType" },
+                        "intent": { "type": "string", "maxLength": 64, "description": "自由意图标签，空字符串单列 missing_intent 不混组" }
+                      }
+                    }
+                  },
+                  "samples": {
+                    "type": "array",
+                    "maxItems": 20,
+                    "description": "仅 source_mode=mock 时可选传入，只允许使用服务端受控 media_ref，禁止任意本地路径或 URL 自动下载",
+                    "items": { "type": "object" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "任务已创建或幂等重放命中",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean", "example": true },
+                    "counts": { "$ref": "#/components/schemas/AnalysisCounts" },
+                    "scoring_version": {"type":"integer"},
+                    "idempotent_replay": { "type": "boolean" },
+                    "run_id": { "type": "string", "example": "ra_0123456789abcdef01234567" },
+                    "task_id": { "type": "string" },
+                    "source": { "type": "string", "enum": ["mock", "crawler"] },
+                    "is_mock": { "type": "boolean" },
+                    "status": { "type": "string", "enum": ["pending", "collecting", "analyzing", "summarizing", "completed", "partial", "failed"] },
+                    "request_id": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "description": "请求参数、媒体引用或上限校验失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "409": { "description": "Idempotency-Key 冲突（相同键不同输入）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "501": { "description": "豆包爬虫接口尚未配置（crawler_not_configured）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      },
+      "get": {
+        "tags": ["规则分析"],
+        "summary": "分页查询规则分析历史与进度",
+        "description": "返回当前用户指定 task_id 下的历史任务摘要与进度计数，不返回大段视频特征或原始载荷。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" },
+          { "name": "task_id", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "source_mode", "in": "query", "required": false, "schema": { "type": "string", "enum": ["mock", "crawler"] } },
+          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["pending", "collecting", "analyzing", "summarizing", "completed", "partial", "failed"] } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } },
+          { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } }
+        ],
+        "responses": {
+          "200": {"description":"查询成功","content":{"application/json":{"schema":{"type":"object","properties":{"total":{"type":"integer"},"runs":{"type":"array","items":{"$ref":"#/components/schemas/AnalysisRun"}}}}}}},
+          "400": { "description": "筛选参数非法", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/rule-analysis/runs/{run_id}": {
+      "get": {
+        "tags": ["规则分析"],
+        "summary": "查询单个规则分析任务详情与结果",
+        "description": "严格按当前登录用户与 task_id 隔离。返回任务状态、进度计数、采集关联快照、单视频内容画像与证据索引、分组共性规则、失败项及模拟来源标记。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "name": "run_id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" },
+          { "name": "task_id", "in": "query", "required": false, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {"description":"任务及分析结果","content":{"application/json":{"schema":{"allOf":[{"$ref":"#/components/schemas/AnalysisRun"},{"$ref":"#/components/schemas/AnalysisResult"}]}}}},
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "404": { "description": "任务不存在或无权访问", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+        }
+      }
+    },
+    "/api/rule-analysis/latest": {
+      "get": {
+        "tags": ["规则分析"],
+        "summary": "获取指定来源最近一次完整可用的共性规则",
+        "description": "按 source_mode（默认 crawler）严格隔离，仅返回 status=completed 且包含可用共性规则的最近一次运行；无符合条件结果时明确返回 has_result=false，不以 mock 或 partial 替代正式结果。",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          { "$ref": "#/components/parameters/HeaderTaskId" },
+          { "$ref": "#/components/parameters/HeaderRequestId" },
+          { "name": "task_id", "in": "query", "required": false, "schema": { "type": "string" } },
+          { "name": "source_mode", "in": "query", "required": false, "schema": { "type": "string", "enum": ["mock", "crawler"], "default": "crawler" } }
+        ],
+        "responses": {
+          "200": {"description":"仅当前评分版本的完整有效结果；无结果时 result 为 null","content":{"application/json":{"schema":{"type":"object","properties":{"has_result":{"type":"boolean"},"run_id":{"type":"string","nullable":true},"result":{"type":"object","nullable":true,"allOf":[{"$ref":"#/components/schemas/AnalysisResult"}]}}}}}},
+          "400": { "description": "source_mode 非法", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "未登录", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
     }
