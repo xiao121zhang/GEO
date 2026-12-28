@@ -113,6 +113,7 @@ function loadHistoryScript(idx) {
   state.scripts = [
     {
       id: item.id,
+      fromHistory: true,
       target: '',
       duration: item.duration || '60秒',
       text: item.content || '',

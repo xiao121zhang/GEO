@@ -21,9 +21,7 @@ const fresh = () => ({
   created: new Date().toLocaleString('zh-CN')
 });
 
-// 每次刷新页面或进入系统均以全新空白任务启动，不从 localStorage 回填历史任务信息与提问词
 let state = fresh();
-localStorage.removeItem('geoDemo');
 
 let history;
 try {
@@ -41,7 +39,6 @@ function createTaskId() {
   return 'task_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
 }
 let currentTaskId = state.taskId;
-sessionStorage.setItem('geoTaskId', currentTaskId);
 
 const scriptDraft = {
   material: '',
@@ -125,8 +122,8 @@ function resetDiagnosisState() {
 function resetWorkspaceDraft() {
   state = fresh();
   currentTaskId = state.taskId;
-  sessionStorage.setItem('geoTaskId', currentTaskId);
-  localStorage.removeItem('geoDemo');
+  sessionStorage.removeItem('geoWorkspace');
+  sessionStorage.removeItem('geoTaskId');
   page = 1;
   scriptDraft.material = '';
   scriptDraft.request = '';
@@ -145,8 +142,51 @@ function resetWorkspaceDraft() {
   scriptDraft.customRuleFiles = [];
   scriptDraft.manualRules = [];
   scriptHistoryCache = [];
+  generating = false;
   qPage = 1;
   resetDiagnosisState();
+}
+
+function saveWorkspaceSession() {
+  if (!currentUser || !authToken) return;
+  const { material, request, scriptType, duration, customDuration, count, compareMaterial, manualRules } = scriptDraft;
+  const { videoFileObj, videoFileUrl, videoBusy, scriptBusy, shotBusy, ...diagnosis } = diagState;
+  const { scripts, scriptGenerationMeta, scriptsCleared } = state;
+  const session = { userId: currentUser.id, taskId: currentTaskId, page };
+  try {
+    sessionStorage.setItem('geoWorkspace', JSON.stringify({
+      ...session, scripts, scriptGenerationMeta, scriptsCleared, diagnosis,
+      draft: { material, request, scriptType, duration, customDuration, count, compareMaterial, manualRules }
+    }));
+  } catch {
+    // 大资料可能超出浏览器配额，至少保留重读数据库所需的定位信息。
+    sessionStorage.setItem('geoWorkspace', JSON.stringify(session));
+  }
+}
+
+function restoreWorkspaceSession() {
+  if (!currentUser || !authToken) return;
+  try {
+    const session = JSON.parse(sessionStorage.getItem('geoWorkspace') || 'null');
+    const tasks = qTasks();
+    const legacyId = sessionStorage.getItem('geoTaskId');
+    if (session && session.userId !== currentUser.id) return;
+    const taskId = session?.taskId || tasks[legacyId]?.taskId;
+    if (!taskId) return;
+    const task = tasks[taskId];
+    currentTaskId = taskId;
+    Object.assign(state, task, { taskId });
+    scriptDraft.material = state.questionMaterial || '';
+    if (!session) return;
+    if (ENABLED_PAGES.has(session.page)) page = session.page;
+    state.scripts = Array.isArray(session.scripts) ? session.scripts : [];
+    state.scriptGenerationMeta = session.scriptGenerationMeta || null;
+    state.scriptsCleared = session.scriptsCleared;
+    Object.assign(scriptDraft, session.draft);
+    Object.assign(diagState, session.diagnosis);
+  } catch {
+    toast('无法读取本地任务，请通过切换任务重新选择');
+  }
 }
 
 function save() {

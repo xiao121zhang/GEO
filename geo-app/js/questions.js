@@ -169,6 +169,24 @@ function qTasks() {
   return JSON.parse(localStorage.getItem(qStorageKey()) || '{}');
 }
 
+function qRestoreQuestions(task) {
+  if (!task && !state.words.length) return;
+  // 数据库只存正文和类型，保留浏览器里的意图、来源、勾选及新词置顶顺序。
+  const saved = new Map((task?.words || []).map(w => [questionTextKey(w.text), w]));
+  const retained = [];
+  for (const word of state.words) {
+    const key = questionTextKey(word.text);
+    if (!saved.has(key)) continue;
+    retained.push({ ...word, ...saved.get(key) });
+    saved.delete(key);
+  }
+  if (saved.size || retained.length !== state.words.length) state.confirmed = false;
+  const source = state.words[0]?.source || Q_AI_SOURCE;
+  const added = Array.from(saved.values(), w => ({ ...w, source, checked: false }));
+  Object.assign(state, task, { words: [...added, ...retained] });
+  qSave();
+}
+
 function qSave() {
   try {
     const tasks = qTasks();
@@ -189,12 +207,9 @@ function qDone(msg) {
 }
 
 function qLoadTask(target = fresh()) {
-  const ruleFiles = scriptDraft.ruleFiles;
   resetWorkspaceDraft();
-  scriptDraft.ruleFiles = ruleFiles;
   Object.assign(state, target);
   currentTaskId = target.taskId;
-  sessionStorage.setItem('geoTaskId', currentTaskId);
   scriptDraft.material = target.questionMaterial || '';
   qTab = 0;
   recommendType = 'generic';
@@ -206,8 +221,10 @@ function qSwitch() {
   if (!tasks.length) return toast('暂无已保存的任务');
   qDrawer('切换任务', `<label for="qTarget">选择已保存的任务</label><select id="qTarget" style="width:100%">${tasks.map((t, i) => `<option value="${i}" ${t.taskId === currentTaskId ? 'selected' : ''}>${esc(t.name)} · ${esc(t.product)}</option>`).join('')}</select>`, '切换', () => {
     const target = tasks[Number($('qTarget').value)];
-    if (target.taskId !== currentTaskId) qLoadTask(target);
-    qDone('已切换任务');
+    if (target.taskId === currentTaskId) return $('qDialog').close();
+    qLoadTask(target);
+    $('qDialog').close();
+    return bootstrapFromServer();
   });
 }
 

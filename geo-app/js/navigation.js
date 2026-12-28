@@ -102,16 +102,7 @@ function archive() {
 function newTask() {
   if (page === 1) capture();
   if (state.name) archive();
-  state = fresh();
-  currentTaskId = state.taskId;
-  sessionStorage.setItem('geoTaskId', currentTaskId);
-  scriptDraft.material = '';
-  scriptDraft.materialFile = null;
-  scriptDraft.materialFileParsed = false;
-  scriptDraft.materialFileParsing = false;
-  resetDiagnosisState();
-  qPage = 1;
-  page = 1;
+  resetWorkspaceDraft();
   render();
   if (typeof window !== 'undefined') window.scrollTo(0, 0);
   toast('已新建任务');
@@ -128,6 +119,7 @@ function render() {
     return;
   }
   if (!ENABLED_PAGES.has(page)) page = 1;
+  sessionStorage.setItem('geoTaskId', currentTaskId);
   document.body.classList.remove('hide-sidebar');
   const navIcons = ['dash', 'word', 'collect', 'rules', 'edit', 'doc', 'video', 'chart', 'clock'];
   $('nav').innerHTML = names

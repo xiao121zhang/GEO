@@ -6,5 +6,6 @@ pageViews.set(4, { html: scriptsPage });
 pageViews.set(5, { html: renderScriptDiagnosisPage });
 pageViews.set(6, { html: renderVideoDiagnosisPage, mounted: setupVideoPlayer });
 
-render();
+window.addEventListener('pagehide', saveWorkspaceSession);
+restoreWorkspaceSession();
 bootstrapFromServer();

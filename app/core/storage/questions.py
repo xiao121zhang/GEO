@@ -11,7 +11,7 @@ from app.core.question_rules import (
 )
 from app.core.storage_migrations import _align_question_lists, _parse_question_list_field
 
-from .connection import _now_str, _open_conn, _sql, _use_mysql, init_db, normalize_task_id, normalize_user_id
+from .connection import _fetch_one, _now_str, _open_conn, _sql, _use_mysql, init_db, normalize_task_id, normalize_user_id
 
 _QUESTIONS_INSERT_SQL = """
     INSERT INTO geo_questions (
@@ -46,6 +46,24 @@ def _dedupe_question_items(items: list[dict], *, default_source: str) -> list[di
             }
         )
     return deduped
+
+
+def get_task_questions(user_id: str, task_id: str) -> dict | None:
+    init_db()
+    row = _fetch_one(
+        """SELECT id, task_name, category, brand, product, question_text, question_type
+           FROM geo_questions WHERE user_id = ? AND task_id = ?""",
+        (normalize_user_id(user_id, allow_default=False), normalize_task_id(task_id)),
+    )
+    if not row:
+        return None
+    texts, types = _align_question_lists(
+        _parse_question_list_field(row['question_text']), _parse_question_list_field(row['question_type'])
+    )
+    return {
+        'name': row['task_name'], 'category': row['category'], 'brand': row['brand'], 'product': row['product'],
+        'words': [{'id': row['id'], 'text': text, 'type': kind} for text, kind in zip(texts, types)],
+    }
 
 
 def save_recommended_questions(

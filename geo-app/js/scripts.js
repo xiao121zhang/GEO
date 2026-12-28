@@ -226,6 +226,7 @@ async function generate() {
   formData.append('count', count);
   formData.append('rules', JSON.stringify(getActiveRuleFiles().length ? extraRules : mergedRules));
 
+  const taskId = currentTaskId;
   generating = true;
   if ($('generateBtn')) {
     $('generateBtn').disabled = true;
@@ -238,6 +239,7 @@ async function generate() {
       body: formData
     });
     const data = await resp.json().catch(() => ({}));
+    if (currentTaskId !== taskId) return;
     if (!resp.ok || !data.ok) {
       const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
       const msg = data.error || `请求失败（HTTP ${resp.status}）`;
@@ -245,6 +247,7 @@ async function generate() {
       err.requestId = reqId;
       throw err;
     }
+    state.scriptsCleared = false;
     state.scriptGenerationMeta = {
       status: data.status || 'ok',
       mode: data.mode || '',
@@ -281,6 +284,7 @@ async function generate() {
           : `脚本已生成${partialTip}${truncTip}`
     );
   } catch (err) {
+    if (currentTaskId !== taskId) return;
     generating = false;
     if ($('generateBtn')) {
       $('generateBtn').disabled = false;
@@ -299,7 +303,26 @@ async function generate() {
   }
 }
 
+function restoreGeneratedScripts(scripts) {
+  if (state.scriptsCleared && !state.scripts.length) return;
+  const previous = state.scripts;
+  if (previous[0]?.fromHistory) {
+    const saved = scripts.find(s => s.id === previous[0].id);
+    if (!saved) return;
+    scripts = [saved];
+  }
+  const linked = previous[diagState.scriptIndex];
+  if (linked) {
+    diagState.scriptIndex = scripts.findIndex(s => s.id === linked.id && s.text === diagState.scriptText);
+  }
+  if (scripts.length !== previous.length || scripts.some((s, i) => s.id !== previous[i].id)) {
+    state.scriptGenerationMeta = null;
+  }
+  state.scripts = scripts.map(s => ({ ...previous.find(item => item.id === s.id), ...s }));
+}
+
 function clearCurrentScripts() {
+  state.scriptsCleared = true;
   state.scripts = [];
   state.scriptGenerationMeta = null;
   refreshGeneratedScriptsUI();
@@ -322,40 +345,8 @@ async function startNewScriptTask() {
     return;
   }
 
-  try {
-    const resp = await apiFetch('/api/rules', { method: 'DELETE' });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || `重置规则失败（HTTP ${resp.status}）`);
-    }
-  } catch (err) {
-    toast(err.message || '清空后端规则文件失败，请确认服务已启动');
-    return;
-  }
-
-  currentTaskId = createTaskId();
-  state.taskId = currentTaskId;
-  sessionStorage.setItem('geoTaskId', currentTaskId);
-  save();
-  scriptDraft.material = '';
-  scriptDraft.request = '';
-  scriptDraft.scriptType = '';
-  scriptDraft.duration = '60秒';
-  scriptDraft.customDuration = '';
-  scriptDraft.count = '1';
-  scriptDraft.materialFile = null;
-  scriptDraft.materialFileParsed = false;
-  scriptDraft.materialFileParsing = false;
-  scriptDraft.compareMaterial = '';
-  scriptDraft.compareMaterialFile = null;
-  scriptDraft.compareMaterialFileParsed = false;
-  scriptDraft.compareMaterialFileParsing = false;
-  scriptDraft.ruleFiles = [];
-  scriptDraft.customRuleFiles = [];
-  scriptDraft.manualRules = [];
-  state.customRules = [];
-  state.scripts = [];
-  resetDiagnosisState();
+  resetWorkspaceDraft();
+  page = 4;
   render();
   toast('已新建任务，可开始新的脚本创作');
 }

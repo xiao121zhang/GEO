@@ -32,6 +32,7 @@ from .diagnosis import (
 )
 from .questions import (
     _dedupe_question_items,
+    get_task_questions,
     save_recommended_questions,
     sync_task_questions,
 )
@@ -103,6 +104,7 @@ __all__ = [
     "get_reusable_video_profile",
     "get_rule_analysis_run",
     "get_store_summary",
+    "get_task_questions",
     "get_user_by_id",
     "get_user_by_username",
     "init_db",

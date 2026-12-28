@@ -21,7 +21,10 @@ function renderVideoDiagnosisPage() {
     }</span></div><div class="drop" tabindex="0" role="button" onclick="$('videoMovieInput').click()" ondragover="event.preventDefault();this.classList.add('over')" ondragleave="this.classList.remove('over')" ondrop="event.preventDefault();this.classList.remove('over');pickDiagnosisVideo(event.dataTransfer.files[0])">${icon(
       'upload'
     )}<h2>将拍摄好的视频拖到这里</h2><p class="muted">支持 MP4、MOV、WebM 格式（≤ 200MB，全片 10 秒分窗 1fps 抽帧 VLM ∥ 音轨 ASR 双轨取证）</p><button class="primary" type="button">选择视频</button></div><input hidden id="videoMovieInput" type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" onchange="pickDiagnosisVideo(this.files[0]);this.value=''"><p class="muted small">首次诊断自动执行全片抽帧观察与口播转写并缓存，后续修改规则或标题复诊秒级复用证据。</p></section>`;
-    return headerHtml + `<div class="production">${renderShootingListCard(false)}${uploadCard}</div>`;
+    const report = diagState.videoReview
+      ? `<section class="card"><p class="muted">上次诊断：${esc(diagState.videoName)}。预览或重新诊断需重新选择本地视频。</p><div id="videoReviewPanel">${renderVideoReviewPanel()}</div></section>`
+      : '';
+    return headerHtml + `<div class="production">${renderShootingListCard(false)}${uploadCard}</div>` + report;
   }
 
   const leftPanel = `<section class="card film"><div class="row between panelHead"><h2>${icon('video')} 成片预览</h2><span class="tag ${
@@ -111,7 +114,7 @@ function renderVideoReviewPanel() {
     .map(r => {
       const st = getScriptItemStatus(r);
       const dotCls = st === 'issue' ? 'warn' : '';
-      const nonSeekable = r.start === null || r.start === undefined || r.loc === '全片' || r.loc === '拟发布标题';
+      const nonSeekable = !diagState.videoFileUrl || r.start === null || r.start === undefined || r.loc === '全片' || r.loc === '拟发布标题';
       const locHtml = nonSeekable
         ? `<span class="muted loc">${esc(r.loc)}</span>`
         : `<button class="link loc" onclick="seekDiagnosisVideo(${Number(r.start) || 0})">${icon('play')}${esc(
@@ -124,7 +127,7 @@ function renderVideoReviewPanel() {
     })
     .join('')}</tbody></table></div>${
     diagState.onlyIssuesVideo && !issues ? '<p class="empty">没有待修改项，核心与红线规则均已达标！</p>' : ''
-  }<div class="footnote">终审引擎：${esc(diagState.videoModel || 'GEO 双轨引擎')} · 点击时间段可定位画面。</div>`;
+  }<div class="footnote">终审引擎：${esc(diagState.videoModel || 'GEO 双轨引擎')}${diagState.videoFileUrl ? ' · 点击时间段可定位画面。' : ''}</div>`;
 }
 
 function pickDiagnosisVideo(file) {

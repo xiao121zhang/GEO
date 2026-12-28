@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Request
 
 from app.core.auth import create_access_token, hash_password, validate_password, validate_username, verify_password
 from app.core.runtime import track_event
-from app.core.storage import create_user, get_user_by_username, list_rule_files
+from app.core.storage import create_user, get_task_questions, get_user_by_username, list_rule_files, list_script_history
 from .common import (
     CurrentUser, Timer, Unauthorized, extract_task_id, get_current_user, json_resp, logger, public_user, read_json_object,
 )
@@ -124,7 +124,20 @@ async def api_bootstrap(request: Request, user: CurrentUser):
         "service": "geo-video-analysis",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    files = await asyncio.to_thread(list_rule_files, task_id, "rule", user["username"])
+    owner = user["username"]
+    files, question_task, history = await asyncio.gather(
+        asyncio.to_thread(list_rule_files, task_id, "rule", owner),
+        asyncio.to_thread(get_task_questions, owner, task_id),
+        asyncio.to_thread(list_script_history, 3, task_id, owner),
+    )
+    # 一次最多生成三版，历史按 id 倒序返回，不能把上一批混进本次展示。
+    scripts = [
+        {"id": item["id"], "text": item["content"], "duration": item["duration"]}
+        for item in reversed(history) if item["request_id"] == history[0]["request_id"]
+    ]
     track_event("page_bootstrap", status="ok", task_id=task_id, duration_ms=timer.elapsed_ms(),
                 user_id=user["id"], rule_files_count=len(files))
-    return json_resp({"ok": True, **health, "user": user, "task_id": task_id, "files": files})
+    return json_resp({
+        "ok": True, **health, "user": user, "task_id": task_id, "files": files,
+        "question_task": question_task, "scripts": scripts,
+    })

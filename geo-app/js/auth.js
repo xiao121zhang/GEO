@@ -82,7 +82,6 @@ async function submitAuth() {
     setAuthSession(data.token, data.user);
     historyScope = data.user?.role === 'admin' ? 'all' : 'mine';
     toast(authMode === 'register' ? `注册成功，欢迎 ${data.user.username}` : `欢迎回来，${data.user.username}`);
-    render();
     await bootstrapFromServer();
   } catch (err) {
     setErr(err.message || '操作失败，请确认后端服务已启动');
@@ -115,18 +114,30 @@ async function logoutAccount() {
 }
 
 async function bootstrapFromServer() {
-  if (!authToken) return;
+  if (!authToken) return render();
+  const task = state;
+  const token = authToken;
+  $('app').textContent = '正在加载任务…';
+  $('nav').innerHTML = '';
   try {
-    const resp = await apiFetch('/api/bootstrap');
-    const data = await resp.json().catch(() => ({}));
-    if (resp.ok && data.ok) {
-      if (data.user) {
-        setAuthSession(authToken, data.user);
+    const resp = await apiFetch('/api/bootstrap', { cache: 'no-store' });
+    const data = await resp.json();
+    if (task !== state || token !== authToken) return;
+    if (!resp.ok || !data.ok || data.task_id !== currentTaskId) throw Error('任务加载失败');
+    if (data.user) {
+      if (currentUser && currentUser.id !== data.user.id) {
+        resetWorkspaceDraft();
+        setAuthSession(token, data.user);
+        return bootstrapFromServer();
       }
-      scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
-      render();
+      setAuthSession(token, data.user);
     }
-  } catch (e) {
-    // 离线静态预览时保持默认配置
+    scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
+    if ('question_task' in data) qRestoreQuestions(data.question_task);
+    if (Array.isArray(data.scripts)) restoreGeneratedScripts(data.scripts);
+  } catch {
+    if (task !== state || token !== authToken) return;
+    toast('未能重新加载任务数据，请检查网络后刷新');
   }
+  render();
 }
