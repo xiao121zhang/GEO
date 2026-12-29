@@ -124,11 +124,11 @@ async function removeRuleFile(filename) {
 }
 
 async function readCustomRules(e) {
-  const file = e.files?.[0];
-  if (!file) return;
+  const files = Array.from(e.files || []).filter(Boolean);
+  if (!files.length) return;
 
   const formData = new FormData();
-  formData.append('rules_file', file);
+  files.forEach(f => formData.append('rules_file', f));
 
   try {
     const resp = await apiFetch('/api/rules', {
@@ -145,18 +145,20 @@ async function readCustomRules(e) {
           reqId ? `<div class="notice">排查定位 ID：<code>${esc(reqId)}</code></div>` : ''
         }`
       );
-      e.value = '';
+      if (e && 'value' in e) e.value = '';
       return;
     }
     scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
-    if (!scriptDraft.customRuleFiles.includes(file.name)) {
-      scriptDraft.customRuleFiles.push(file.name);
-    }
+    files.forEach(f => {
+      if (!scriptDraft.customRuleFiles.includes(f.name)) {
+        scriptDraft.customRuleFiles.push(f.name);
+      }
+    });
     refreshAppliedRulesUI();
-    e.value = '';
-    toast(`已加载规则文件：${file.name}`);
+    if (e && 'value' in e) e.value = '';
+    toast(`已加载规则文件：${files.map(f => f.name).join('、')}`);
   } catch (err) {
-    e.value = '';
+    if (e && 'value' in e) e.value = '';
     modal('规则文件解析失败', '<p>解析规则文件需要启动本地后端服务，请先运行 <code>python main.py</code>。</p>');
   }
 }

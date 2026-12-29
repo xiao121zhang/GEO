@@ -19,7 +19,6 @@ from typing import Any
 
 import config
 from app.core.llm_client import AuditModelError, request_audit_json
-from app.core.prompt_text import wrap_xml_block
 from app.core.runtime import get_video_semaphore
 from app.core.storage import get_reusable_video_profile, save_video_feature_profile
 from app.diagnosis.video.audio import AUDIO_POLICY_VERSION
@@ -28,11 +27,13 @@ from app.diagnosis.video.pipeline import (
     _model_chain_identity,
     capture_video_evidence_async,
 )
-from app.diagnosis.video.prompts import FRAME_OBSERVATION_SYSTEM_PROMPT
 from app.diagnosis.video.timeline import fmt_stamp_m_ss
 from app.diagnosis.video.vision import FRAME_OBSERVATION_VERSION
-
-from .prompts import SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT
+from app.prompts.diagnosis import FRAME_OBSERVATION_SYSTEM_PROMPT
+from app.prompts.rule_analysis import (
+    SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT,
+    build_single_video_feature_user_prompt,
+)
 from .schemas import (
     FEATURE_EXTRACT_PROMPT_VERSION,
     PROFILE_SCHEMA_VERSION,
@@ -620,20 +621,14 @@ async def _analyze_single_video_core(
         )
         or "（无）"
     )
-    user_prompt = "\n\n".join(
-        [
-            wrap_xml_block(
-                "视频基础事实",
-                f"实际时长：{duration} 秒（{fmt_stamp_m_ss(duration)}）\n"
-                f"音轨状态：{facts_block['audio_status']}（has_audio={facts_block['has_audio']}）\n"
-                f"视觉覆盖率：{facts_block['visual_valid_segments']}/{facts_block['visual_total_segments']}（{facts_block['visual_coverage_percent']}%）\n"
-                f"证据选取：{selection_meta['coverage_note']}",
-            ),
-            wrap_xml_block("未观测画面区间", unavail_vis_text),
-            wrap_xml_block("音频缺失区间", unavail_aud_text),
-            wrap_xml_block("带编号证据时间轴", _format_indexed_evidence(selected_evidence)),
-            "请严格依据 `<带编号证据时间轴>` 输出单视频客观特征 JSON，所有固定维度顶层键必须存在，所有 evidence_ids 必须来自真实编号。",
-        ]
+    user_prompt = build_single_video_feature_user_prompt(
+        duration_sec=duration,
+        duration_mmss=fmt_stamp_m_ss(duration),
+        facts_block=facts_block,
+        coverage_note=selection_meta["coverage_note"],
+        unavail_vis_text=unavail_vis_text,
+        unavail_aud_text=unavail_aud_text,
+        indexed_evidence_text=_format_indexed_evidence(selected_evidence),
     )
     messages = [
         {"role": "system", "content": SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT},

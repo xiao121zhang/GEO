@@ -93,10 +93,13 @@ function openDiagRulesModal() {
     : '';
 
   const body = `<div>
-    <label style="margin:0 0 8px">上传自定义规则文件（支持 PDF / Word / Excel / MD / TXT / CSV）</label>
-    <div id="diagRuleDropZone" class="file-drop-zone" style="margin-bottom:8px;cursor:pointer" onclick="$('diagRuleFileInput').click()" ondragover="event.preventDefault();this.classList.add('drag-over')" ondragleave="this.classList.remove('drag-over')" ondrop="event.preventDefault();this.classList.remove('drag-over');uploadDiagRuleFile(event.dataTransfer.files[0])">
-      <input hidden id="diagRuleFileInput" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="uploadDiagRuleFile(this.files[0]);this.value=''">
-      <span id="diagRuleUploadTip" class="drop-tip" style="width:100%;text-align:center;padding:10px 0">点击选择或直接拖拽规则文件到此处（上传后自动入库并用于脚本/视频诊断）</span>
+    <div class="row between" style="margin:0 0 8px;flex-wrap:wrap;gap:8px">
+      <label style="margin:0">上传自定义规则文件（支持多选 PDF / Word / Excel / MD / TXT / CSV）</label>
+      <button type="button" class="btn-history-file" onclick="openDocHistoryModal('diag_rules')">历史记录</button>
+    </div>
+    <div id="diagRuleDropZone" class="file-drop-zone" style="margin-bottom:8px;cursor:pointer" onclick="$('diagRuleFileInput').click()" ondragover="event.preventDefault();this.classList.add('drag-over')" ondragleave="this.classList.remove('drag-over')" ondrop="event.preventDefault();this.classList.remove('drag-over');uploadDiagRuleFile(event.dataTransfer.files)">
+      <input hidden id="diagRuleFileInput" type="file" multiple accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="uploadDiagRuleFile(this.files);this.value=''">
+      <span id="diagRuleUploadTip" class="drop-tip" style="width:100%;text-align:center;padding:10px 0">点击多选或直接拖拽规则文件到此处（上传后自动入库并用于脚本/视频诊断）</span>
     </div>
     <label style="margin-top:12px">手动补充规则（本次诊断生效）</label>
     <div class="row" style="margin-bottom:14px">
@@ -112,12 +115,19 @@ function openDiagRulesModal() {
   modal('上传与管理诊断规则', body);
 }
 
-async function uploadDiagRuleFile(file) {
-  if (!file) return;
+async function uploadDiagRuleFile(fileOrList) {
+  const files =
+    fileOrList && typeof fileOrList.length === 'number' && !(fileOrList instanceof File)
+      ? Array.from(fileOrList).filter(Boolean)
+      : fileOrList
+        ? [fileOrList]
+        : [];
+  if (!files.length) return;
+  const label = files.map(f => f.name).join('、');
   const tip = $('diagRuleUploadTip');
-  if (tip) tip.textContent = `正在解析文档并提取核心规则：${file.name}…`;
+  if (tip) tip.textContent = `正在解析文档并提取核心规则：${label}…`;
   const formData = new FormData();
-  formData.append('rules_file', file);
+  files.forEach(f => formData.append('rules_file', f));
   try {
     const resp = await apiFetch('/api/rules', { method: 'POST', body: formData });
     const data = await resp.json().catch(() => ({}));
@@ -125,18 +135,20 @@ async function uploadDiagRuleFile(file) {
       throw new Error(data.error || `上传解析失败（HTTP ${resp.status}）`);
     }
     scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
-    if (!scriptDraft.customRuleFiles.includes(file.name)) {
-      scriptDraft.customRuleFiles.push(file.name);
-    }
+    files.forEach(f => {
+      if (!scriptDraft.customRuleFiles.includes(f.name)) {
+        scriptDraft.customRuleFiles.push(f.name);
+      }
+    });
     render();
     openDiagRulesModal();
     if (data.compile_status === 'failed') {
-      toast(data.compile_error || `已加载规则文件（提取失败，已回退原文）：${file.name}`);
+      toast(data.compile_error || `已加载规则文件（提取失败，已回退原文）：${label}`);
     } else {
-      toast(`已上传并提取结构化规则：${file.name}`);
+      toast(`已上传并提取结构化规则：${label}`);
     }
   } catch (err) {
-    if (tip) tip.textContent = '点击选择或直接拖拽规则文件到此处';
+    if (tip) tip.textContent = '点击多选或直接拖拽规则文件到此处';
     toast(err.message || '规则文件解析失败，请检查文件格式');
   }
 }

@@ -50,51 +50,10 @@ _MEASUREMENT_DEVICE_HINT_RE = re.compile(r"体脂秤|血压计|血糖仪|智能�
 _INLINE_CONFLICT_LEAK_RE = re.compile(r"部分页面表述为|另一页(?:写|标注)|不同页面.*?(?:不一致|冲突)")
 _IRRELEVANT_SOURCE_RE = re.compile(r"与本品无直接关联|与本产品无直接关联|无直接关联")
 
+from app.prompts.documents import REFERENCE_COMPILE_SYSTEM_PROMPT, build_reference_compile_user_prompt
+
 # 进程级参考资料提纯 Singleflight 去重表（预热任务与生成请求共享同一次 LLM 提纯）
 _REF_COMPILE_INFLIGHT: dict[str, asyncio.Task[dict[str, Any]]] = {}
-
-REFERENCE_COMPILE_SYSTEM_PROMPT = (
-    "你是一位资深的短视频编导与产品素材整理专家。你的任务是将用户上传的原始产品资料（可能含重复页面、目录装饰语、无关背景文献与高危违规案例）"
-    "整理成一份**去噪保真、信息饱满、可直接用于写短视频脚本的《产品创作素材包》JSON**。\n"
-    "【核心原则：服务创作，不要写成干瘪的法务审核报告】\n"
-    "1. **充分保留创作干货（不刻意压缩字数）**：完整提取产品的核心卖点、差异化亮点、研发/工艺背景、全部无冲突的量化参数与配料/配置细节、"
-    "包装标注、真实使用方式/便携性/口感或操作体验，以及具体的目标人群痛点场景；若资料包含多款产品（如主推产品与对比产品），须分别完整保留各自参数与差异。\n"
-    "2. **精准界定「真冲突」vs「可同时成立」**：\n"
-    "   - 只有两处表述**互相排斥、不可能同时成立**时才写入 `conflicts`（例如同一款产品同一规格在不同页面标注了互斥的规格数量或参数值）；\n"
-    "   - **严禁把可同时成立的数据误判为冲突**！例如：包装标注的保底下限（「≥X」）与内页实测或具体添加值（「Y」，且 Y≥X 完全成立）、"
-    "整装总量与单份量、不同系列/SKU 规格，均属于正常共存事实，必须直接保留在 `product_facts` 中。\n"
-    "3. **字段级分流，绝不因局部小争议丢弃整条核心卖点**：\n"
-    "   - 真正互斥的规格数值**只写入 `conflicts`，严禁写进 `product_facts`**（也不要在 `product_facts` 中用括号写「部分页面表述为…」）；\n"
-    "   - 若某条事实含多个要素、仅其中一个局部名称存在口径差异，则在 `product_facts` 中保留无争议主体并对差异词做中性概括，"
-    "同时把命名差异记入 `conflicts`。\n"
-    "4. **第三方背书做减法（只留对写稿有直接价值的）**：\n"
-    "   - **直接丢弃**与本产品无直接关联的背景科普论文、无关期刊文章或无法引用的杂项文献；\n"
-    "   - `third_party_sources` 仅保留 **0～4 条与本品直接相关的权威背书**（如市场地位认证、核心专利/期刊、权威机构实测），每条用一句短话写明安全引用口径。\n"
-    "5. **隔离高危受限宣传**：凡涉及非医疗品类的「个人疾病指标前后变化案例」「疾病治疗功效断言」「与药物类比」，以及各品类通用的「极限词」「无依据单方面竞品倍数拉踩」，"
-    "**严禁把具体违规案例或数值写入任何素材字段**，仅在 `restricted_claims` 中用极简短词组列出禁区类别（不超过 5 项）。\n"
-    "6. **数字与单位严格有据**：严禁混淆质量/容量单位与包装数量单位；包装份数只引用原文明确标注的数量，不得自行凭空推算。"
-    "核对总量与单份量×份数的换算关系，存在算术矛盾或无法核对的数值只记录在 `conflicts` 中，不得进入定位、卖点、产品事实或使用体验。\n"
-    "【严格输出 JSON 格式】\n"
-    "只返回一个合法 JSON 对象：\n"
-    "{\n"
-    '  "product_name": "产品全称（多款产品用「 / 」分隔）",\n'
-    '  "category": "产品品类（如 普通食品 / 3C数码 / 家电 / 美妆护肤 等）",\n'
-    '  "positioning": "一句话清晰定位与边界",\n'
-    '  "core_selling_points": ["核心卖点与差异化亮点（保留工艺、研发背景与消费者易懂的使用价值，可写 4～10 条）"],\n'
-    '  "product_facts": [\n'
-    '    {"fact": "完整无冲突的客观事实、规格、配料/配置、包装标注或研发事实（保留单位与计量口径）", "source": "出处页码或章节（无则写资料原文）"}\n'
-    "  ],\n"
-    '  "third_party_sources": [\n'
-    '    {"name": "与本品直接相关的权威背书名称", "safe_usage": "一句话安全引用口径（如仅作原料/技术背景，不等同成品实际效果）"}\n'
-    "  ],\n"
-    '  "user_experience": ["有出处的包装形态、使用方式、便携性、口感/体感或实操场景细节"],\n'
-    '  "suitable_for": ["具体适用人群与典型痛点场景"],\n'
-    '  "not_suitable_for": ["不适用人群、使用禁忌或客观短板"],\n'
-    '  "conflicts": ["仅真正互斥的规格/名称冲突，无则空数组"],\n'
-    '  "restricted_claims": ["极简禁区短标签（如 个人健康指标前后对比案例），无则空数组"]\n'
-    "}\n"
-    "格式要求：JSON 字符串内引号请用中文「」或“”，避免未转义英文双引号。"
-)
 
 
 def _ref_cache_dir() -> Path:
@@ -372,7 +331,7 @@ async def compile_reference_async(
                 request_audit_json(
                     [
                         {"role": "system", "content": REFERENCE_COMPILE_SYSTEM_PROMPT},
-                        {"role": "user", "content": f"【原始参考资料】\n{compile_input}"},
+                        {"role": "user", "content": build_reference_compile_user_prompt(compile_input)},
                     ],
                     validate=validate,
                     task_type="text",

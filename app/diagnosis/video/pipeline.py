@@ -29,15 +29,18 @@ import config
 from app.core.adaptive_rate_pool import AdaptiveRatePool
 from app.core.call_log import call_batch
 from app.core.llm_client import request_audit_json
-from app.core.prompt_text import wrap_xml_block
 from app.core.runtime import atomic_write_text, log_ref, track_event
 from app.core.storage import list_rule_documents, normalize_user_id, save_video_diagnosis
 from app.core.task_scope import normalize_task_id
 from app.documents.rule_compiler import RULE_COMPILER_VERSION, format_rules_for_stage
+from app.prompts.diagnosis import (
+    FRAME_OBSERVATION_SYSTEM_PROMPT,
+    VIDEO_FINAL_REVIEW_SYSTEM_PROMPT,
+    build_video_final_review_user_prompt,
+)
 
 from .audio import AUDIO_POLICY_VERSION, _transcribe_audio_async
 from .ffmpeg import probe_video_file
-from .prompts import FRAME_OBSERVATION_SYSTEM_PROMPT, VIDEO_FINAL_REVIEW_SYSTEM_PROMPT
 from .review import (
     REVIEW_SCHEMA_VERSION,
     _apply_video_evidence_guards,
@@ -471,49 +474,29 @@ async def _diagnose_video_file_core(
         )
 
     # 5. 纯文本终审（DeepSeek 优先 → qwen3.7-max 兜底，带 4 级 JSON 自愈）
-    has_baseline = bool((script_text or "").strip())
     compact_evidence = _compact_timeline_for_review(tl["timeline"])
-    prompt_parts: list[str] = [
-        wrap_xml_block("任务", "视频成片 GEO 终审"),
-        wrap_xml_block(
-            "视频信息",
-            f"时长：{round(duration, 2)} 秒（{fmt_stamp_m_ss(duration)}）\n"
-            f"有效视觉分段：{tl['valid_segments']}/{tl['total_segments']}（覆盖率 {tl['coverage_percent']}%）",
-        ),
-        wrap_xml_block(
-            "拟发布标题",
-            "（未提供有效标题；跳过标题类检查，严禁把文件名当标题批）" if title_is_placeholder else clean_title,
-        ),
-    ]
-    if rules_payload:
-        for rp in rules_payload:
-            if rp.get("content"):
-                prompt_parts.append(
-                    wrap_xml_block("规则", rp["content"], {"文件": rp.get("filename") or "规则文档"})
-                )
-    else:
-        prompt_parts.append(wrap_xml_block("规则", "（无上传规则文档）"))
-    manual_text = "\n\n".join(numbered_manual_rules) if numbered_manual_rules else "（无）"
-    prompt_parts.append(wrap_xml_block("手动规则", manual_text))
-    if has_baseline:
-        prompt_parts.append(
-            wrap_xml_block(
-                "对照脚本",
-                (script_text or "").strip()[:3500],
-                {"说明": "仅供参考，严禁当作实际成片口播引用"},
-            )
-        )
-    if tl["unavailable_intervals"]:
-        unavail_lines = "\n".join(
+    unavail_lines = (
+        "\n".join(
             f"- {fmt_stamp_m_ss(u.get('start', 0))}–{fmt_stamp_m_ss(u.get('end', 0))}：{u.get('reason') or '画面未观测'}"
             for u in tl["unavailable_intervals"]
         )
-        prompt_parts.append(wrap_xml_block("未观测区间", unavail_lines))
-    prompt_parts.append(wrap_xml_block("证据时间轴", _format_evidence_lines(compact_evidence)))
-    prompt_parts.append(
-        "请严格依据上述 `<证据时间轴>` 对照 `<规则>` 逐条审核，非全片项必须原样照抄对应行的 `M:SS–M:SS` 与秒数，只输出 JSON。"
+        if tl["unavailable_intervals"]
+        else ""
     )
-    user_prompt = "\n\n".join(prompt_parts)
+    user_prompt = build_video_final_review_user_prompt(
+        duration=duration,
+        duration_mmss=fmt_stamp_m_ss(duration),
+        valid_segments=tl["valid_segments"],
+        total_segments=tl["total_segments"],
+        coverage_percent=tl["coverage_percent"],
+        clean_title=clean_title,
+        title_is_placeholder=title_is_placeholder,
+        rules_payload=rules_payload,
+        numbered_manual_rules=numbered_manual_rules,
+        script_text=script_text,
+        unavailable_lines=unavail_lines,
+        formatted_evidence_lines=_format_evidence_lines(compact_evidence),
+    )
 
     review_obj, model_used = await request_audit_json(
         [

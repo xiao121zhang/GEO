@@ -32,6 +32,7 @@ try {
 
 let qPage = 1;
 let generating = false;
+let matchingCompetitors = false;
 let scriptHistoryCache = [];
 let historyScope = 'all';
 
@@ -48,10 +49,13 @@ const scriptDraft = {
   customDuration: '',
   count: '1',
   materialFile: null,
+  materialFileNames: [],
   materialFileParsed: false,
   materialFileParsing: false,
   compareMaterial: '',
+  competitorHint: '',
   compareMaterialFile: null,
+  compareMaterialFileNames: [],
   compareMaterialFileParsed: false,
   compareMaterialFileParsing: false,
   customRuleFiles: [],
@@ -132,10 +136,13 @@ function resetWorkspaceDraft() {
   scriptDraft.customDuration = '';
   scriptDraft.count = '1';
   scriptDraft.materialFile = null;
+  scriptDraft.materialFileNames = [];
   scriptDraft.materialFileParsed = false;
   scriptDraft.materialFileParsing = false;
   scriptDraft.compareMaterial = '';
+  scriptDraft.competitorHint = '';
   scriptDraft.compareMaterialFile = null;
+  scriptDraft.compareMaterialFileNames = [];
   scriptDraft.compareMaterialFileParsed = false;
   scriptDraft.compareMaterialFileParsing = false;
   scriptDraft.ruleFiles = [];
@@ -143,20 +150,21 @@ function resetWorkspaceDraft() {
   scriptDraft.manualRules = [];
   scriptHistoryCache = [];
   generating = false;
+  matchingCompetitors = false;
   qPage = 1;
   resetDiagnosisState();
 }
 
 function saveWorkspaceSession() {
   if (!currentUser || !authToken) return;
-  const { material, request, scriptType, duration, customDuration, count, compareMaterial, manualRules } = scriptDraft;
+  const { material, request, scriptType, duration, customDuration, count, compareMaterial, competitorHint, manualRules } = scriptDraft;
   const { videoFileObj, videoFileUrl, videoBusy, scriptBusy, shotBusy, ...diagnosis } = diagState;
   const { scripts, scriptGenerationMeta, scriptsCleared } = state;
   const session = { userId: currentUser.id, taskId: currentTaskId, page };
   try {
     sessionStorage.setItem('geoWorkspace', JSON.stringify({
       ...session, scripts, scriptGenerationMeta, scriptsCleared, diagnosis,
-      draft: { material, request, scriptType, duration, customDuration, count, compareMaterial, manualRules }
+      draft: { material, request, scriptType, duration, customDuration, count, compareMaterial, competitorHint, manualRules }
     }));
   } catch {
     // 大资料可能超出浏览器配额，至少保留重读数据库所需的定位信息。

@@ -5,7 +5,15 @@ from fastapi import APIRouter, Depends, Request
 
 from app.core.auth import create_access_token, hash_password, validate_password, validate_username, verify_password
 from app.core.runtime import track_event
-from app.core.storage import create_user, get_task_questions, get_user_by_username, list_rule_files, list_script_history
+from app.core.storage import (
+    create_user,
+    get_task_questions,
+    get_user_by_username,
+    list_document_history,
+    list_rule_files,
+    list_script_history,
+    normalize_doc_type,
+)
 from .common import (
     CurrentUser, Timer, Unauthorized, extract_task_id, get_current_user, json_resp, logger, public_user, read_json_object,
 )
@@ -119,12 +127,36 @@ async def api_auth_action(request: Request):
 async def api_bootstrap(request: Request, user: CurrentUser):
     timer = Timer()
     task_id = extract_task_id(request)
+    owner = user["username"]
+    query_params = request.query_params if request.scope.get("query_string") else {}
+    clean_history_type = (query_params.get("history_doc_type") or "").strip()
+    if clean_history_type:
+        raw_limit = (query_params.get("history_limit") or "50").strip()
+        try:
+            history_limit = int(raw_limit)
+            if history_limit < 1 or history_limit > 100:
+                raise ValueError("history_limit 必须在 1～100 之间")
+            dtype = normalize_doc_type(clean_history_type)
+            items = await asyncio.to_thread(list_document_history, dtype, owner, history_limit)
+        except ValueError as exc:
+            return json_resp({"ok": False, "error": str(exc)}, 400)
+        track_event(
+            "doc_history_view", status="ok", task_id=task_id, duration_ms=timer.elapsed_ms(),
+            user_id=user["id"], doc_type=dtype, returned_count=len(items),
+        )
+        return json_resp({
+            "ok": True,
+            "user": user,
+            "task_id": task_id,
+            "doc_type": dtype,
+            "document_history": items,
+        })
+
     health = {
         "status": "ok",
         "service": "geo-video-analysis",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-    owner = user["username"]
     files, question_task, history = await asyncio.gather(
         asyncio.to_thread(list_rule_files, task_id, "rule", owner),
         asyncio.to_thread(get_task_questions, owner, task_id),

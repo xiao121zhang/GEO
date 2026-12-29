@@ -17,12 +17,28 @@ import config
 from app.core.llm_client import AuditModelError, complete_model_async
 from app.core.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
 from app.documents.doc_parser import MAX_DOC_CHARS, extract_document_text
-from app.scripts.prompts import (
+from app.scripts.delivery import (
+    check_revision_needed,
+    clean_headline_candidate,
+    comparison_names,
+    extract_raw_sections,
+    finalize_script,
+    needs_llm_headline_shrink,
+)
+from app.prompts.scripts import (
+    COMPETITOR_ANCHOR_SYSTEM_PROMPT,
+    COMPETITOR_MATCH_SYSTEM_PROMPT,
+    DURATION_WORD_BOUNDS,
+    HEADLINE_SHRINK_SYSTEM_PROMPT,
     SCRIPT_FRAMEWORKS,
     SCRIPT_SYSTEM_PROMPT,
+    build_competitor_anchor_user_prompt,
+    build_competitor_match_user_prompt,
+    build_script_revision_user_prompt,
     build_script_user_prompt,
+    get_duration_word_bounds,
 )
-from app.documents.reference_compiler import SCRIPT_GEN_REFERENCE_COMPILE_CHARS, compile_reference_async
+from app.documents.reference_compiler import SCRIPT_GEN_REFERENCE_COMPILE_CHARS, compile_reference_async, sanitize_reference_text
 from app.documents.rule_compiler import format_rules_for_stage
 from app.core.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
 from app.core.storage import (
@@ -35,7 +51,7 @@ from app.core.task_scope import normalize_task_id
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_DURATIONS = ("60秒", "90秒", "120秒")
+ALLOWED_DURATIONS = tuple(DURATION_WORD_BOUNDS)
 MIN_CUSTOM_DURATION_SEC = 5
 MAX_CUSTOM_DURATION_SEC = 1800
 ALLOWED_COUNTS = (1, 2, 3)
@@ -486,6 +502,14 @@ async def generate_scripts_async(
             parsed_doc["truncated"],
         )
 
+    is_comparison = script_type in ('framework_1', 'framework_4')
+    compare_text = ''
+    if is_comparison:
+        main, marker, old_compare = reference_text.partition('【对比产品参考资料】')
+        if marker:
+            reference_text = main.removeprefix('【主推产品参考资料】').strip()
+        compare_text = fields.get('compare_reference_text', old_compare).strip()
+
     merged_reference, merged_truncated, truncate_info = _merge_reference_with_info(
         reference_text,
         parsed_doc["text"] if parsed_doc else "",
@@ -505,6 +529,26 @@ async def generate_scripts_async(
 
     if not merged_reference:
         raise ValueError("请填写参考资料或上传参考资料文件")
+
+    auto_match_flag = (fields.get("auto_match_competitors") or "").strip().lower() in ("1", "true", "yes")
+    competitor_hint = (fields.get("competitor_hint") or "").strip()
+    matched_compare_text = ""
+    main_reference = merged_reference
+    if auto_match_flag and is_comparison and not compare_text:
+        match_res = await match_competitors_async(
+            reference_text=merged_reference,
+            script_type=script_type,
+            target_question=target_question,
+            requirements=requirements,
+            competitor_hint=competitor_hint,
+            task_id=tid,
+        )
+        matched_compare_text = str(match_res.get("compare_text") or "").strip()
+        if not matched_compare_text:
+            raise ValueError('未匹配到竞品，请重试或补充对比资料')
+        compare_text = matched_compare_text
+    if compare_text:
+        merged_reference = f'【主推产品参考资料】\n{main_reference}\n\n【对比产品参考资料】\n{compare_text}'
 
     rules_list = parse_rules_json(raw_rules)
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
@@ -558,14 +602,30 @@ async def generate_scripts_async(
         preformatted_rules = format_rules_for_stage(rule_docs, stage="script").payload if rule_docs else []
 
         ref_compile_status = "skipped"
-        effective_reference = merged_reference
+        effective_reference = main_reference
         if use_live_pipeline:
             compiled_ref = await compile_reference_async(
-                merged_reference,
+                main_reference,
                 min_chars=SCRIPT_GEN_REFERENCE_COMPILE_CHARS,
             )
-            effective_reference = compiled_ref.get("prompt_text") or merged_reference
-            ref_compile_status = str(compiled_ref.get("status") or "skipped")
+            effective_reference = compiled_ref.get('prompt_text') or sanitize_reference_text(main_reference)[0]
+            ref_compile_status = str(compiled_ref.get('status') or 'skipped')
+
+        # 竞品不参与主推资料的缓存键和截断预算；剔除仅供编导参考的“待核对项/参考来源”行后再入模写稿，防止模型把“公开资料未查到”念进台词。
+        if compare_text:
+            cleaned_cmp_lines = [
+                ln for ln in compare_text.splitlines()
+                if not re.match(r"^\s*-\s*(?:待核对项|参考来源|来源（待核实）)[：:]", ln)
+            ]
+            comparison, _ = sanitize_reference_text("\n".join(cleaned_cmp_lines), max_chars=MAX_DOC_CHARS)
+            if not comparison:
+                raise ValueError('对比资料清理后为空，请重新匹配或补充竞品资料')
+            logger.info('对比资料独立处理: main=%d->%d compare=%d->%d status=%s',
+                        len(main_reference), len(effective_reference), len(compare_text), len(comparison), ref_compile_status)
+            effective_reference = f'【主推产品参考资料】\n{effective_reference}\n\n【对比产品参考资料】\n{comparison}'
+        names = comparison_names(effective_reference, script_type)
+        if is_comparison and not compare_text and len(names) == 1:
+            raise ValueError('仅识别到一款产品，请自动匹配竞品或补充对比产品资料')
 
         logger.info(
             "生成参数就绪: task=%s duration=%s script_type=%s "
@@ -606,12 +666,14 @@ async def generate_scripts_async(
                     preformatted_rules=preformatted_rules,
                     script_type=script_type,
                 )
-                try:
-                    text, model_tag = await complete_model_async(
-                        [
-                            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-                            {"role": "user", "content": user_prompt},
-                        ],
+                messages = [
+                    {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ]
+
+                async def request_draft():
+                    return await complete_model_async(
+                        messages,
                         task_type="text",
                         json_mode=False,
                         long_context=False,
@@ -622,11 +684,73 @@ async def generate_scripts_async(
                         web_search=False,
                         disable_thinking=True,
                     )
+
+                async def shrink_headline_if_needed(draft_text: str) -> str:
+                    overlong = needs_llm_headline_shrink(draft_text, target_question)
+                    if not overlong:
+                        return ""
+                    try:
+                        shrunk, _ = await complete_model_async(
+                            [
+                                {"role": "system", "content": HEADLINE_SHRINK_SYSTEM_PROMPT},
+                                {"role": "user", "content": overlong},
+                            ],
+                            task_type="text",
+                            json_mode=False,
+                            temperature=0.2,
+                            max_tokens=48,
+                            timeout_sec=8.0,
+                            deadline_monotonic=deadline_monotonic,
+                            attempts=attempts,
+                            web_search=False,
+                            disable_thinking=True,
+                        )
+                        cand = clean_headline_candidate(shrunk)
+                        return cand if 0 < len(cand) <= 20 else ""
+                    except Exception:
+                        return ""
+
+                try:
+                    text, model_tag = await request_draft()
+                    if script_type or len(clean_headline_candidate(target_question)) > 20:
+                        lo, hi = get_duration_word_bounds(duration)
+                        raw_body = ""
+                        parse_err = ""
+                        try:
+                            _, _, _, raw_body = extract_raw_sections(text)
+                        except ValueError as exc:
+                            parse_err = str(exc)
+
+                        revision_prompt = parse_err or (
+                            check_revision_needed(raw_body, names, script_type, lo, hi) if script_type else ""
+                        )
+                        if revision_prompt:
+                            messages.extend([
+                                {"role": "assistant", "content": text},
+                                {"role": "user", "content": build_script_revision_user_prompt(revision_prompt)},
+                            ])
+                            try:
+                                revised_text, revised_tag = await request_draft()
+                                extract_raw_sections(revised_text)
+                                text, model_tag = revised_text, revised_tag
+                            except Exception:
+                                if parse_err:
+                                    raise
+                        shrunk = await shrink_headline_if_needed(text)
+                        text = finalize_script(
+                            text,
+                            target_question,
+                            names,
+                            script_type,
+                            shrunk_headline=shrunk,
+                        )
                     item_mode = "llm"
                     if ":" in model_tag:
                         item_provider, item_model = model_tag.split(":", 1)
                     else:
                         item_provider, item_model = "llm", model_tag
+                except ValueError:
+                    raise
                 except Exception as exc:
                     failure = exc
                     if not attempts:
@@ -717,9 +841,12 @@ async def generate_scripts_async(
                     index=i,
                 )
 
-            text = normalize_script_output(text, reference=effective_reference)
+            name_lines = ''.join(f'\n产品名称：{name}' for name in names)
+            text = normalize_script_output(text, reference=effective_reference + name_lines)
 
+            size = len(''.join(_extract_spoken_body(text).split()))
             return {
+                "body_chars": size,
                 "status": "passed",
                 "target": target_question,
                 "duration": duration,
@@ -823,6 +950,7 @@ async def generate_scripts_async(
                 "count": count,
                 "rules_count": len(rules_list),
                 "rule_files_count": len(rule_docs),
+                "matched_compare_text": matched_compare_text,
             },
             "scripts": scripts,
         }
@@ -837,6 +965,234 @@ async def generate_scripts_async(
                 _SCRIPT_GEN_INFLIGHT.pop(inflight_key, None)
 
     return await _execute_batch()
+
+
+COMPETITOR_MATCH_TIMEOUT_SEC = 45.0
+
+
+def _build_mock_competitors(script_type: str) -> str:
+    if script_type == "framework_4":
+        return (
+            "1. **同品类主流对比机型 A**\n"
+            "- 产品定位与参考价位：同价位段主流在售款，主打均衡日常场景体验。\n"
+            "- 核心公开参数：采用常规标准规格设计，覆盖日常基础使用需求。\n"
+            "- 对比切入点与适用场景：适合对比主推产品在核心卖点、功能细节与适用人群上的差异。"
+        )
+    return (
+        "1. **同品类代表竞品 A（性能进阶款）**\n"
+        "- 产品定位与参考价位：同品类中高配在售机型，侧重高负载多场景使用。\n"
+        "- 核心公开参数：具备主流高规格配置，体积与便携性偏常规方案。\n"
+        "- 对比切入点与适用场景：适合对比性能上限、体积重量与日常携带便利度。\n\n"
+        "2. **同品类代表竞品 B（均衡实用款）**\n"
+        "- 产品定位与参考价位：同价位段大众热门款，主打稳健耐用与通用兼容。\n"
+        "- 核心公开参数：均衡型核心配置，满足标准办公与日常通勤需求。\n"
+        "- 对比切入点与适用场景：适合对比细分功能创新、使用便捷度与目标人群匹配度。"
+    )
+
+
+COMPETITOR_ANCHOR_MIN_CHARS = 240
+
+
+async def _extract_competitor_anchor_async(
+    reference_text: str,
+    target_question: str,
+    requirements: str,
+    attempts: list[ModelAttempt],
+) -> dict[str, Any] | None:
+    """从长篇主推产品资料中提炼无专有配方污染的通用消费者赛道检索锚点（离线轻量调用）。"""
+    clean = (reference_text or "").strip()
+    if len(clean) < COMPETITOR_ANCHOR_MIN_CHARS and not target_question.strip():
+        return None
+    user_payload = build_competitor_anchor_user_prompt(clean, target_question, requirements)
+    try:
+        raw, _ = await complete_model_async(
+            [
+                {"role": "system", "content": COMPETITOR_ANCHOR_SYSTEM_PROMPT},
+                {"role": "user", "content": user_payload},
+            ],
+            task_type="text",
+            json_mode=True,
+            temperature=0.1,
+            max_tokens=400,
+            timeout_sec=15.0,
+            attempts=attempts,
+            web_search=False,
+            disable_thinking=True,
+        )
+        from app.scripts.competitors import _extract_json_payload
+
+        parsed = _extract_json_payload(raw)
+        if isinstance(parsed, dict) and (parsed.get("consumer_category") or parsed.get("broad_category")):
+            return parsed
+    except Exception:
+        logger.debug("提取竞品检索赛道锚点降级为直接摘要输入", exc_info=True)
+    return None
+
+
+def _build_fallback_competitor_stub(script_type: str, anchor: dict[str, Any] | None) -> dict[str, Any]:
+    cat = str((anchor or {}).get("consumer_category") or (anchor or {}).get("broad_category") or "同赛道主流产品").strip()
+    aud = str((anchor or {}).get("audience_and_form") or "同目标人群与形态").strip()
+    count = 1 if script_type == "framework_4" else 2
+    competitors = []
+    names = []
+    blocks = []
+    for idx in range(count):
+        label = f"{cat}主流竞品{idx + 1}（请替换为具体品牌型号）"
+        names.append(label)
+        competitors.append(
+            {
+                "brand": cat,
+                "model": f"主流竞品{idx + 1}",
+                "category": cat,
+                "positioning": aud,
+                "specs": [],
+                "common_dimensions": [],
+                "unverified_dimensions": ["品牌型号与具体公开规格"],
+                "source_urls": [],
+            }
+        )
+        blocks.append(
+            f"{idx + 1}. **{label}**\n"
+            f"- 产品定位与人群差异：{aud}\n"
+            f"- 公开规格与特点：具体细分参数待核对（暂未检索到确切公开规格，请按需微调或填入指定型号）"
+        )
+    return {
+        "compare_text": "\n\n".join(blocks),
+        "competitors": competitors,
+        "competitor_names": names,
+    }
+
+
+async def match_competitors_async(
+    *,
+    reference_text: str,
+    script_type: str = "framework_1",
+    target_question: str = "",
+    requirements: str = "",
+    competitor_hint: str = "",
+    task_id: str | None = None,
+) -> dict:
+    """两步法联网匹配同赛道主流竞品：
+    1. 先从长资料中剥离自研菌株/专有配方词，提炼通用消费者选购品类锚点；
+    2. 由默认主模型 DeepSeek 基于通用赛道词联网检索（仅在接口/网络故障时才降级 Qwen，绝不因筛选问题盲切 Qwen）；
+    3. 搜到多少真实可用信息就展示多少，缺失细分项直接标注“待核对”，不做报错拦截、不返回 warnings 字段。
+    """
+    tid = normalize_task_id(task_id)
+    clean_ref = (reference_text or "").strip()
+    if not clean_ref:
+        raise ValueError("请先填写或上传主推产品的参考资料，再使用 AI 自动匹配竞品")
+    norm_type = normalize_script_type(script_type) or "framework_1"
+    if norm_type not in ("framework_1", "framework_4"):
+        norm_type = "framework_1"
+
+    model_chain = config.get_model_chain("text")
+    if not model_chain:
+        if config.is_test_runtime():
+            mock_text = _build_mock_competitors(norm_type)
+            return {
+                "ok": True,
+                "mode": "mock",
+                "model": "mock",
+                "script_type": norm_type,
+                "compare_text": mock_text,
+            }
+        raise RuntimeError("未配置可用的文本生成模型，无法自动匹配竞品")
+
+    from app.scripts.competitors import parse_competitors
+
+    attempts: list[ModelAttempt] = []
+    started = time.perf_counter()
+
+    # Step 1: 长资料先提炼无专有配方污染的消费者选购品类锚点
+    anchor = await _extract_competitor_anchor_async(clean_ref, target_question, requirements, attempts)
+
+    # Step 2: 主模型联网检索（若首轮候选为空，在同一主模型链内自动放宽大类词重搜一次，不盲切 Qwen）
+    search_meta: dict[str, Any] = {}
+    user_prompt = build_competitor_match_user_prompt(
+        reference_text=clean_ref,
+        script_type=norm_type,
+        target_question=target_question,
+        requirements=requirements,
+        competitor_hint=competitor_hint,
+        anchor=anchor,
+        broaden=False,
+    )
+    content, model_tag = await complete_model_async(
+        [
+            {"role": "system", "content": COMPETITOR_MATCH_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        task_type="text",
+        temperature=0.3,
+        timeout_sec=COMPETITOR_MATCH_TIMEOUT_SEC,
+        attempts=attempts,
+        force_web_search=True,
+        search_meta_out=search_meta,
+        disable_thinking=True,
+    )
+    sources = [*(search_meta.get("search_results") or []), *(search_meta.get("citations") or [])]
+    parsed = parse_competitors(
+        content,
+        clean_ref,
+        norm_type,
+        sources=sources if sources else None,
+        anchor=anchor,
+    )
+
+    has_search_evidence = bool(search_meta.get("web_search_requests") or sources)
+    if not parsed["competitors"]:
+        logger.info("首轮竞品检索未命中有效候选，在当前模型链内放宽通用赛道词重搜: task=%s type=%s", tid, norm_type)
+        broad_meta: dict[str, Any] = {}
+        broad_prompt = build_competitor_match_user_prompt(
+            reference_text=clean_ref,
+            script_type=norm_type,
+            target_question=target_question,
+            requirements=requirements,
+            competitor_hint=competitor_hint,
+            anchor=anchor,
+            broaden=True,
+        )
+        content2, model_tag2 = await complete_model_async(
+            [
+                {"role": "system", "content": COMPETITOR_MATCH_SYSTEM_PROMPT},
+                {"role": "user", "content": broad_prompt},
+            ],
+            task_type="text",
+            temperature=0.3,
+            timeout_sec=COMPETITOR_MATCH_TIMEOUT_SEC,
+            attempts=attempts,
+            force_web_search=True,
+            search_meta_out=broad_meta,
+            disable_thinking=True,
+        )
+        sources2 = [*(broad_meta.get("search_results") or []), *(broad_meta.get("citations") or [])]
+        has_search_evidence = has_search_evidence or bool(broad_meta.get("web_search_requests") or sources2)
+        parsed = parse_competitors(
+            content2,
+            clean_ref,
+            norm_type,
+            sources=sources2 if sources2 else None,
+            anchor=anchor,
+        )
+        model_tag = model_tag2
+
+    if not parsed["compare_text"]:
+        parsed = _build_fallback_competitor_stub(norm_type, anchor)
+
+    cleaned = parsed["compare_text"]
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    logger.info(
+        "AI竞品匹配生成完成 (%dms): task=%s script_type=%s model=%s count=%d out_chars=%d",
+        elapsed_ms, tid, norm_type, model_tag, len(parsed["competitors"]), len(cleaned),
+    )
+    return {
+        "ok": True,
+        "mode": "llm",
+        "model": model_tag,
+        "script_type": norm_type,
+        "search_evidence": has_search_evidence,
+        **parsed,
+    }
 
 
 def build_script_docx_bytes(text: str, title: str = "") -> bytes:

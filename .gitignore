@@ -21,6 +21,12 @@ logs/*
 # 测试文件与压测报告中间产物
 tests/*
 !tests/questions.test.cjs
+!tests/scripts.test.cjs
+!tests/test_script_prompts.py
+!tests/test_script_delivery.py
+!tests/test_comparison_pipeline.py
+!tests/test_competitors.py
+!tests/test_feedback_improvements.py
 !tests/workspace_reload.test.js
 !tests/test_workspace_reload.py
 !tests/test_question_prompt.py

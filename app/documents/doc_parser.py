@@ -14,8 +14,9 @@ import time
 
 import config
 from app.core.call_log import count_metric, model_request
-from app.documents.pdf_parser import extract_pdf_text
 from app.core.runtime import log_ref
+from app.documents.pdf_parser import extract_pdf_text
+from app.prompts.documents import IMAGE_VISION_SYSTEM_PROMPT, build_image_vision_user_text
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +30,6 @@ SUPPORTED_EXTENSIONS = RULE_SUPPORTED_EXTENSIONS | IMAGE_EXTENSIONS
 _IMAGE_CACHE_MAX_ITEMS = 32
 _IMAGE_PARSE_CACHE: "OrderedDict[str, str]" = OrderedDict()
 _IMAGE_CACHE_LOCK = threading.Lock()
-
-IMAGE_VISION_SYSTEM_PROMPT = (
-    "你是高精度的产品资料与图片信息转写引擎。请客观、完整提取图片中清晰可读的全部文字、产品名称、规格参数、"
-    "配料/成分表、价格、卖点、图表数据（转为标准 Markdown 表格）、日期与单位。\n"
-    "核心防幻觉要求：\n"
-    "1. 只提取图片中清晰可见的内容，看不清的细小文字直接跳过，严禁编造人名、编号或数值；\n"
-    "2. 严格保留原始数字、规格与计量单位（不要擅自换算、省略口径或改词）；\n"
-    "3. 若为纯产品实拍图且文字较少，可简洁客观补充图片中可见的外观/形态特征；\n"
-    "4. 禁止输出 ```markdown 代码块包裹、HTML 标签或寒暄解释。"
-)
 
 
 def decode_text_bytes(data: bytes) -> str:
@@ -239,10 +230,7 @@ def _call_qwen_image_vision(provider_cfg: dict[str, str], image_data_url: str, f
             {
                 "role": "user",
                 "content": [
-                    {
-                        "type": "text",
-                        "text": f"请完整提取图片（{filename}）中的产品资料、文字、参数与表格内容，输出为简洁清晰的 Markdown。",
-                    },
+                    {"type": "text", "text": build_image_vision_user_text(filename)},
                     {"type": "image_url", "image_url": {"url": image_data_url}},
                 ],
             },

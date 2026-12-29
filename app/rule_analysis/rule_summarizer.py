@@ -10,9 +10,10 @@ from statistics import median
 from typing import Any
 
 from app.core.llm_client import request_audit_json
-from app.core.prompt_text import wrap_xml_block
-
-from .prompts import GROUP_RULE_SUMMARY_SYSTEM_PROMPT
+from app.prompts.rule_analysis import (
+    GROUP_RULE_SUMMARY_SYSTEM_PROMPT,
+    build_group_rule_summary_user_prompt,
+)
 from .schemas import (
     ALLOWED_EVIDENCE_SCOPES, ALLOWED_RELEVANCE_STATUSES, ALLOWED_TEMPORAL_SCOPES,
     MAX_GROUP_PROMPT_CHARS, MISSING_INTENT_KEY, RULE_SCORING_VERSION,
@@ -97,12 +98,12 @@ def _build_group_context(*, question_type: str, intent: str, questions: list[Que
             lines.append(f"[{e['evidence_id']}] {e.get('source')} {e.get('start_sec')}-{e.get('end_sec')}s "
                          f"precision={e.get('time_precision')} {e.get('text')}")
         blocks.append("\n".join(lines))
-    prompt = "\n\n".join([
-        wrap_xml_block("分组范围", f"question_type={question_type}\nintent={intent}"),
-        wrap_xml_block("本组提问词快照", "\n".join(q.text for q in questions)),
-        wrap_xml_block("本组独立视频样本", "\n\n".join(blocks)),
-        "逐关联判断相关性，逐视频判断规则，严格按要求输出 JSON。",
-    ])
+    prompt = build_group_rule_summary_user_prompt(
+        question_type=question_type,
+        intent=intent,
+        question_texts=[q.text for q in questions],
+        video_sample_blocks=blocks,
+    )
     return prompt, lookup
 
 

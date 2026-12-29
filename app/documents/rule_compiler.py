@@ -60,47 +60,9 @@ _NUM_UNIT_RE = re.compile(
 )
 _TABLE_OR_LIST_RULE_LINE_RE = re.compile(r"^(?:\|[^|\n]+\|[^|\n]+\||\d+[、.．]\s*\S|[-*•]\s*\S|#{3,4}\s+\S|\*\*[^*\n]{2,20}\*\*[：:])")
 _NOISE_CANDIDATE_RE = re.compile(r"权重核算|待办|修订记录|changelog|universal_rules|维度\s*\||变量名称\s*\||序号\s*\|")
-_CRITICAL_RULE_KEYWORDS = ("合规", "信源", "结论前置", "大字卡片", "字幕")
+from app.prompts.documents import RULE_COMPILE_SYSTEM_PROMPT, build_rule_compile_user_prompt
 
-RULE_COMPILE_SYSTEM_PROMPT = (
-    "你是一位资深的规则文档编译专家。你的任务是将用户上传的 GEO 规则文档（可能混杂背景介绍、权重公式、"
-    "历史修订记录、待办备注、案例话术）编译为干净、准确、可直接执行的原子规则清单 JSON。\n"
-    "【核心提取原则（必须严格遵守）】\n"
-    "1. 只提取脚本与视频成片可直接核查的生效执行规则，彻底剔除以下内容（不要输出）：\n"
-    "   - 背景说明、算分权重公式、历史修订日志、待办冲突备注、示例话术；\n"
-    "   - 所有「0 权重无效避坑项 / 不优化项」（如封面不优化、背景音乐不优化、主播颜值不优化、AI数字人不优化、视频时长不优化、播放量不优化等）；\n"
-    "   - 所有账号/发布/运营侧规则（如企业蓝V/账号资质、账号更新频率、账号垂直匹配度、历史内容质量、发布时间、跨平台一致性、合集/主题聚类、评论区回复、发布描述文案、账号原创度百分比等单条脚本/视频无法观测的项）。\n"
-    "1.5 同类/同义规则必须合并去重：凡是描述同一核查维度的「门槛条款」与「评分/进阶条款」、或前文主规则与后文《实操检查清单》中的重复项"
-    "（例如「最低信源门槛」与「独立第三方信源数量」、「关键词精准度」与「关键词变体覆盖」、「标题句式匹配度」与「疑问式标题优先」、「结论前置性」与「前15秒结论句检查」、「画面信息强化」与「关键数据大字卡片」），"
-    "**必须合并为 1 条信息最完整的原子规则**（在 requirement 与 pass_criteria 中同时写清最低门槛与理想/满分标准，level 取较高等级），严禁拆成多条类同规则重复输出。\n"
-    "2. 忠于原文语气，严禁擅自升级规则强度：若原文写「建议 / 优先 / 鼓励 / 可」，提取后的 requirement 与 pass_criteria "
-    "必须保留建议性语气，严禁擅自改写成「必须 / 严禁 / 不得 / 否则不符合」，也严禁将建议项标为 level='veto'。\n"
-    "3. 保真关键硬指标：原文中的所有数字门槛（如前15秒、≥2个信源、3个月内、数值配比等）、单位、否定词（不得/严禁/不能）"
-    "和必须声明的合规原话必须完整保留，不得过度概括丢失。\n"
-    "4. 混合规则拆分：若一条规则同时包含「脚本文本/口播」要求和「成片画面/字幕呈现」要求，必须拆分为两条独立的原子规则，"
-    "分别标记 stage='script'（或 'both'）与 stage='video'。\n"
-    "5. 准确标记 stage（适用阶段，仅允许以下 3 种）：\n"
-    "   - 'both'：脚本与视频成片都可直接核查的内容规则（如合规红线、开头前15秒给结论、数据化程度、第三方信源、结构化信息门槛、标题要求等）；\n"
-    "   - 'script'：仅在脚本阶段核查的规则；\n"
-    "   - 'video'：仅在视频成片画面/字幕/音画阶段核查的规则（如大字卡片、高亮弹窗、字幕高亮/同步、镜头展示，以及要求「对比表格 / 数字卡片 / 画面分点 / 非纯口播」的视觉呈现类规则如「结构呈现形式」）。\n"
-    "6. 准确标记 level（优先级）：'veto'（明确为一票否决或合规红线）、'core'（核心必检规则）、'bonus'（加分项/建议优化项）。\n"
-    "7. 原文锚定：每条规则必须填 source_text，原样摘录输入文档中对应的核心原句（15～120字），不得编造。\n"
-    "【严格输出 JSON 格式】\n"
-    "只返回一个合法 JSON 对象：\n"
-    "{\n"
-    '  "rules": [\n'
-    "    {\n"
-    '      "name": "简洁规则名称",\n'
-    '      "level": "veto | core | bonus",\n'
-    '      "stage": "both | script | video",\n'
-    '      "requirement": "完整具体的执行要求（保留全部数字门槛、单位与否定词，语气与原文一致）",\n'
-    '      "pass_criteria": "一句话明确合格与不合格的判定边界",\n'
-    '      "source_text": "原样摘录自输入文档的对应原文片段"\n'
-    "    }\n"
-    "  ]\n"
-    "}\n"
-    "格式要求：rules 为非空数组；JSON 字符串内引号请用中文「」或“”，避免未转义英文双引号。"
-)
+_CRITICAL_RULE_KEYWORDS = ("合规", "信源", "结论前置", "大字卡片", "字幕")
 
 
 def _rule_cache_dir() -> Path:
@@ -379,8 +341,7 @@ async def compile_rules_async(
     chunk_sem = asyncio.Semaphore(3)
 
     async def _compile_chunk(idx: int, chunk_text: str) -> tuple[list[dict[str, Any]], str]:
-        label = f"{filename or '未命名规则'}（第 {idx + 1}/{len(chunks)} 段）" if len(chunks) > 1 else (filename or "未命名规则")
-        user_payload = f"【规则文档：{label}】\n\n{chunk_text}"
+        user_payload = build_rule_compile_user_prompt(chunk_text, filename=filename, chunk_index=idx, total_chunks=len(chunks))
         async with chunk_sem:
             compiled_obj, model_used = await request_audit_json(
                 [

@@ -67,10 +67,10 @@ function scriptsPage() {
     '<button onclick="openScriptHistory()">查看历史脚本</button><button class="primary" onclick="startNewScriptTask()">＋ 新建任务</button>';
   const pageHeader = head('脚本生成', '将自定义规则与参考资料结合，生成短视频脚本。', topActions);
   return pageHeader +
-    `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等（支持直接拖拽文件到此处解析）" oninput="onMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')">${esc(
+    `<div class="card"><h2>创作配置</h2><label>参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，文本或文件至少提供一项，支持一次选择或拖拽多个文档累加）</span></label><textarea id="material" placeholder="粘贴品牌信息、产品参数、真实案例、卖点等（支持直接拖拽一个或多个文件到此处解析）" oninput="onMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')">${esc(
       scriptDraft.material
-    )}</textarea><div class="file-upload-row"><div id="materialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')"><input id="materialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
-      scriptDraft.materialFile ? '' : 'display:none'
+    )}</textarea><div class="file-upload-row"><div id="materialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'material')"><input id="materialFile" type="file" multiple accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readMaterial(this)"><span class="drop-tip">支持点击多选或直接拖拽文件到此处</span></div><button type="button" class="btn-history-file" onclick="openDocHistoryModal('material')">历史记录</button><button type="button" id="clearMaterialFileBtn" class="btn-clear-file" style="${
+      scriptDraft.materialFile || (scriptDraft.materialFileNames && scriptDraft.materialFileNames.length) ? '' : 'display:none'
     }" onclick="clearMaterialFile()">删除文件</button></div><p id="materialFileHint" class="muted small">${renderMaterialFileHintHtml()}</p><label>创作要求（可选）</label><textarea id="request" placeholder="例如：口语化、突出真实使用场景、不使用夸张表达" oninput="scriptDraft.request=this.value">${esc(
       scriptDraft.request
     )}</textarea><label>脚本类型（可选，再次点击可取消）</label><div id="scriptTypeGroup" class="script-type-group">${SCRIPT_TYPE_OPTIONS.map(
@@ -84,14 +84,19 @@ function scriptsPage() {
       getScriptTypeDesc(scriptDraft.scriptType) ? '' : 'display:none'
     }">${esc(getScriptTypeDesc(scriptDraft.scriptType))}</p><div id="compareMaterialWrap" style="margin-top:12px;padding:14px 16px;border:1px solid #d9e6ff;border-radius:10px;background:#f8fbff;${
       isCompareFramework(scriptDraft.scriptType) ? '' : 'display:none'
-    }"><label style="margin-top:0">对比产品参考资料 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（框架一/框架四需额外提供对比产品资料，文本或文件至少提供一项）</span></label><textarea id="compareMaterial" placeholder="粘贴对比产品的品牌信息、核心参数、价格、卖点等（支持直接拖拽文件到此处解析）" oninput="onCompareMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')">${esc(
+    }"><div class="row between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px"><label style="margin:0">对比产品参考资料 <span class="muted small" style="font-weight:400">（可选，可点击右侧 AI 自动匹配竞品，留空时将在生成时尝试自动匹配）</span></label><div class="row" style="gap:8px;flex-wrap:wrap"><input id="competitorHint" value="${esc(
+      scriptDraft.competitorHint || ''
+    )}" oninput="scriptDraft.competitorHint=this.value" placeholder="可选：指定竞品品牌/型号或对比侧重点" style="width:240px;padding:7px 10px;font-size:12px"><button type="button" id="matchCompetitorBtn" class="btn-ai-match" onclick="matchCompetitorsByAI()" ${
+      matchingCompetitors ? 'disabled' : ''
+    }>${matchingCompetitors ? '正在匹配竞品…' : '✦ AI 自动匹配竞品'}</button></div></div><textarea id="compareMaterial" placeholder="可点击右上角「✦ AI 自动匹配竞品」查找同级竞品（也可手动粘贴/拖拽文件，或直接留空由系统生成时自动匹配）" oninput="onCompareMaterialTextInput(this.value)" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')">${esc(
       scriptDraft.compareMaterial || ''
-    )}</textarea><div class="file-upload-row"><div id="compareMaterialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')"><input id="compareMaterialFile" type="file" accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readCompareMaterial(this)"><span class="drop-tip">支持点击选择或直接拖拽对比产品资料文件到此处</span></div><button type="button" id="clearCompareMaterialFileBtn" class="btn-clear-file" style="${
-      scriptDraft.compareMaterialFile ? '' : 'display:none'
+    )}</textarea><div class="file-upload-row"><div id="compareMaterialDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'compare_material')"><input id="compareMaterialFile" type="file" multiple accept=".txt,.md,.csv,.pdf,.docx,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp" onchange="readCompareMaterial(this)"><span class="drop-tip">支持点击多选或直接拖拽对比产品资料文件到此处</span></div><button type="button" class="btn-history-file" onclick="openDocHistoryModal('compare_material')">历史记录</button><button type="button" id="clearCompareMaterialFileBtn" class="btn-clear-file" style="${
+      scriptDraft.compareMaterialFile || (scriptDraft.compareMaterialFileNames && scriptDraft.compareMaterialFileNames.length) ? '' : 'display:none'
     }" onclick="clearCompareMaterialFile()">删除文件</button></div><p id="compareMaterialFileHint" class="muted small" style="margin-bottom:0">${renderCompareMaterialFileHintHtml()}</p></div><div class="grid two"><div><label>视频时长</label><select id="duration" onchange="onDurationChange(this.value)">${[
       { value: '60秒', label: '60秒' },
       { value: '90秒', label: '90秒' },
       { value: '120秒', label: '120秒' },
+      { value: '180秒', label: '180秒' },
       { value: 'custom', label: '自定义时长' }
     ]
       .map(d => `<option value="${d.value}" ${scriptDraft.duration === d.value ? 'selected' : ''}>${d.label}</option>`)
@@ -103,7 +108,7 @@ function scriptsPage() {
       .map(c => `<option ${String(scriptDraft.count) === c ? 'selected' : ''}>${c}</option>`)
       .join('')}</select></div></div><div class="row between" style="margin-top:16px"><label style="margin:0">应用规则 <span style="color:#e5484d">*</span><span class="muted small" style="font-weight:400">（必填，手动新增或上传规则文件至少选择一项，可同时提供）</span></label><span id="clearCustomRulesWrap">${
       customRules.length ? '<button class="link" onclick="clearCustomRules()">清空自定义规则</button>' : ''
-    }</span></div><p id="appliedRulesList">${renderAppliedRulesHtml()}</p><label>手动新增自定义规则</label><div class="row"><input id="customRuleInput" placeholder="例如：前 3 秒必须抛出消费者痛点" onkeydown="if(event.key==='Enter'){event.preventDefault();addManualCustomRule();}"><button style="white-space:nowrap" onclick="addManualCustomRule()">＋ 添加规则</button></div><label style="margin-top:14px">上传自定义规则文件</label><div id="customRulesDropZone" class="file-drop-zone" style="margin-top:8px" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'rules')"><input id="customRulesFile" type="file" accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="readCustomRules(this)"><span class="drop-tip">支持点击选择或直接拖拽文件到此处</span></div><p id="customRulesFileHint" class="muted small">${renderCustomRulesFileHintHtml()}</p><div class="actions"><button id="generateBtn" class="primary" onclick="generate()" ${generating ? 'disabled' : ''}>${
+    }</span></div><p id="appliedRulesList">${renderAppliedRulesHtml()}</p><label>手动新增自定义规则</label><div class="row"><input id="customRuleInput" placeholder="例如：前 3 秒必须抛出消费者痛点" onkeydown="if(event.key==='Enter'){event.preventDefault();addManualCustomRule();}"><button style="white-space:nowrap" onclick="addManualCustomRule()">＋ 添加规则</button></div><label style="margin-top:14px">上传自定义规则文件</label><div class="file-upload-row"><div id="customRulesDropZone" class="file-drop-zone" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="onFileDrop(event,this,'rules')"><input id="customRulesFile" type="file" multiple accept=".txt,.md,.json,.csv,.pdf,.docx,.xlsx,.xls" onchange="readCustomRules(this)"><span class="drop-tip">支持点击多选或直接拖拽文件到此处</span></div><button type="button" class="btn-history-file" onclick="openDocHistoryModal('rules')">历史记录</button></div><p id="customRulesFileHint" class="muted small">${renderCustomRulesFileHintHtml()}</p><div class="actions"><button id="generateBtn" class="primary" onclick="generate()" ${generating ? 'disabled' : ''}>${
       generating ? '生成中…' : '生成脚本'
     }</button></div></div><div id="generatedScriptsArea">${renderGeneratedScriptsHtml()}</div>`;
 }
@@ -159,7 +164,7 @@ async function generate() {
   if (generating) return;
 
   const targetQuestion = ($('target')?.value || '').trim();
-  const referenceText = ($('material')?.value || scriptDraft.material || '').trim();
+  const referenceText = ($('material')?.value ?? scriptDraft.material ?? '').trim();
   const referenceFile = scriptDraft.materialFile || $('materialFile')?.files?.[0] || null;
   const requirements = ($('request')?.value || scriptDraft.request || '').trim();
   const scriptType = (scriptDraft.scriptType || '').trim();
@@ -188,34 +193,34 @@ async function generate() {
     duration = `${sec}秒`;
   }
 
-  if (!referenceText && !referenceFile) {
+  if (!referenceText && (!referenceFile || scriptDraft.materialFileParsed)) {
     toast('请先填写参考资料或上传参考资料文件');
     return;
   }
 
-  let finalReferenceText = referenceText;
-  if (isCompareFramework(scriptType)) {
-    const compareText = ($('compareMaterial')?.value || scriptDraft.compareMaterial || '').trim();
-    const compareFile = scriptDraft.compareMaterialFile || $('compareMaterialFile')?.files?.[0] || null;
-    scriptDraft.compareMaterial = compareText;
-    scriptDraft.compareMaterialFile = compareFile;
-    if (scriptDraft.compareMaterialFileParsing) {
-      toast('对比产品资料正在解析中，请稍候片刻再生成');
-      return;
-    }
-    if (!compareText && !compareFile) {
-      toast('选择多产品对比框架时，请先填写或上传对比产品参考资料');
-      if ($('compareMaterial')) $('compareMaterial').focus();
-      return;
-    }
-    if (compareText) {
-      finalReferenceText = `【主推产品参考资料】\n${referenceText || '（见附件）'}\n\n【对比产品参考资料】\n${compareText}`;
-    }
-  }
-
   const formData = new FormData();
   formData.append('target_question', targetQuestion);
-  formData.append('reference_text', finalReferenceText);
+  formData.append('reference_text', referenceText);
+  let needAutoMatchCompetitors = false;
+  if (isCompareFramework(scriptType)) {
+    const compareText = ($('compareMaterial')?.value ?? scriptDraft.compareMaterial ?? '').trim();
+    const compareFile = scriptDraft.compareMaterialFile || $('compareMaterialFile')?.files?.[0] || null;
+    const competitorHint = ($('competitorHint')?.value ?? scriptDraft.competitorHint ?? '').trim();
+    scriptDraft.compareMaterial = compareText;
+    scriptDraft.compareMaterialFile = compareFile;
+    scriptDraft.competitorHint = competitorHint;
+    if (scriptDraft.compareMaterialFileParsing || matchingCompetitors) {
+      toast('对比产品资料正在处理中，请稍候片刻再生成');
+      return;
+    }
+    if (compareText) formData.append('compare_reference_text', compareText);
+    needAutoMatchCompetitors = !compareText && (!compareFile || scriptDraft.compareMaterialFileParsed);
+  }
+
+  if (needAutoMatchCompetitors) {
+    formData.append('auto_match_competitors', '1');
+    formData.append('competitor_hint', (scriptDraft.competitorHint || '').trim());
+  }
   // 若文件已预解析并填入文本框，以用户当前文本框（可能已人工校对）为准，不再重复上传二进制文件
   if (referenceFile && !scriptDraft.materialFileParsed) {
     formData.append('reference_file', referenceFile);
@@ -230,7 +235,7 @@ async function generate() {
   generating = true;
   if ($('generateBtn')) {
     $('generateBtn').disabled = true;
-    $('generateBtn').textContent = '生成中…';
+    $('generateBtn').textContent = needAutoMatchCompetitors ? '正在匹配竞品并生成中…' : '生成中…';
   }
 
   try {
@@ -246,6 +251,10 @@ async function generate() {
       const err = new Error(msg);
       err.requestId = reqId;
       throw err;
+    }
+    if (data.received?.matched_compare_text) {
+      scriptDraft.compareMaterial = data.received.matched_compare_text;
+      if ($('compareMaterial')) $('compareMaterial').value = scriptDraft.compareMaterial;
     }
     state.scriptsCleared = false;
     state.scriptGenerationMeta = {

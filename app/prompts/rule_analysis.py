@@ -1,4 +1,25 @@
-"""规则分析模块提示词（V2）：单视频客观事实整理 + 同组多关联相关性评估与共性规则提炼。"""
+"""【模块 2：规则分析】全量提示词与 User Prompt 组装文件。
+
+包含子功能：
+1. 单视频客观内容特征整理（SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT + build_single_video_feature_user_prompt）
+   - 注：SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT 参与视频特征画像版本指纹计算（SHA-256）。
+2. 同组多视频相关性评估与候选共性规则归纳（GROUP_RULE_SUMMARY_SYSTEM_PROMPT + build_group_rule_summary_user_prompt）
+
+调用入口：`app/rule_analysis/video_analyzer.py`、`app/rule_analysis/rule_summarizer.py`
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.core.prompt_text import wrap_xml_block
+
+# =====================================================================
+# 【子功能 1：单视频客观内容特征提取（System Prompt + User Prompt 组装）】
+# 调用位置：app/rule_analysis/video_analyzer.py -> analyze_single_video_async()
+# 缓存关联：参与 _compute_profile_version() SHA-256 指纹计算。
+# 作用：基于双轨取证得到的带编号证据时间轴（E001..），整理单条视频的开场、结构、观点、收尾、论据与剪辑节奏 JSON。
+# =====================================================================
 
 SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT = """你是视频内容客观事实整理助手。你会收到一条视频的基础事实、取证完整性信息、省略说明以及带编号的证据时间轴（每条证据都有唯一 evidence_id，如 E001、E002）。
 
@@ -63,6 +84,40 @@ SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT = """你是视频内容客观事实整理助�
 }
 """
 
+
+def build_single_video_feature_user_prompt(
+    *,
+    duration_sec: float | int,
+    duration_mmss: str,
+    facts_block: dict[str, Any],
+    coverage_note: str,
+    unavail_vis_text: str,
+    unavail_aud_text: str,
+    indexed_evidence_text: str,
+) -> str:
+    """组装单视频客观特征提取的 User Prompt。"""
+    return "\n\n".join(
+        [
+            wrap_xml_block(
+                "视频基础事实",
+                f"实际时长：{duration_sec} 秒（{duration_mmss}）\n"
+                f"音轨状态：{facts_block['audio_status']}（has_audio={facts_block['has_audio']}）\n"
+                f"视觉覆盖率：{facts_block['visual_valid_segments']}/{facts_block['visual_total_segments']}（{facts_block['visual_coverage_percent']}%）\n"
+                f"证据选取：{coverage_note}",
+            ),
+            wrap_xml_block("未观测画面区间", unavail_vis_text or "（无）"),
+            wrap_xml_block("音频缺失区间", unavail_aud_text or "（无）"),
+            wrap_xml_block("带编号证据时间轴", indexed_evidence_text),
+            "请严格依据 `<带编号证据时间轴>` 输出单视频客观特征 JSON，所有固定维度顶层键必须存在，所有 evidence_ids 必须来自真实编号。",
+        ]
+    )
+
+
+# =====================================================================
+# 【子功能 2：同组多视频样本相关性评估与候选共性规则归纳（System + User）】
+# 调用位置：app/rule_analysis/rule_summarizer.py -> summarize_group_rules_async()
+# 作用：在同一「提问词类型 + 用户意图」分组内，逐关联核验相关性，并基于独立视频证据提炼候选共性规则 JSON。
+# =====================================================================
 
 GROUP_RULE_SUMMARY_SYSTEM_PROMPT = """你是短视频样本共性分析助手。你会收到同一「提问词类型 + 用户意图」分组下的提问词快照，以及多条独立视频的客观内容画像、逐条采集关联（含 sample_key 与标题快照）和带编号证据。
 
@@ -144,3 +199,29 @@ GROUP_RULE_SUMMARY_SYSTEM_PROMPT = """你是短视频样本共性分析助手。
   ]
 }
 """
+
+
+def build_group_rule_summary_user_prompt(
+    *,
+    question_type: str,
+    intent: str,
+    question_texts: list[str],
+    video_sample_blocks: list[str],
+) -> str:
+    """组装同组多视频样本共性规则归纳的 User Prompt。"""
+    return "\n\n".join(
+        [
+            wrap_xml_block("分组范围", f"question_type={question_type}\nintent={intent}"),
+            wrap_xml_block("本组提问词快照", "\n".join(question_texts)),
+            wrap_xml_block("本组独立视频样本", "\n\n".join(video_sample_blocks)),
+            "逐关联判断相关性，逐视频判断规则，严格按要求输出 JSON。",
+        ]
+    )
+
+
+__all__ = [
+    "GROUP_RULE_SUMMARY_SYSTEM_PROMPT",
+    "SINGLE_VIDEO_FEATURE_SYSTEM_PROMPT",
+    "build_group_rule_summary_user_prompt",
+    "build_single_video_feature_user_prompt",
+]

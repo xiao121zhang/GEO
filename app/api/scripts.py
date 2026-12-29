@@ -6,11 +6,12 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import UploadFile
 
+from app.core.llm_client import AuditModelError
 from app.core.runtime import get_doc_semaphore, get_request_id, track_event
 from app.core.storage import delete_script_history, list_script_history, save_rule_document, update_script_history
 from app.documents.doc_parser import extract_document_text
 from app.documents.reference_compiler import schedule_reference_prewarm
-from app.scripts.generator import build_script_docx_bytes, generate_scripts_async
+from app.scripts.generator import build_script_docx_bytes, generate_scripts_async, match_competitors_async
 from .common import (
     MAX_UPLOAD_BYTES, CurrentUser, Timer, UserLookup, _resolve_history_scope, extract_task_id, json_resp, logger, read_json_object,
 )
@@ -112,49 +113,106 @@ async def _handle_generate_scripts(
         form = await request.form()
         fields: dict[str, str] = {}
         files: dict[str, dict] = {}
+        ref_uploads: list[dict] = []
         for key, val in form.multi_items():
             if isinstance(val, UploadFile):
                 if val.filename:
                     data = await val.read()
                     if len(data) > MAX_UPLOAD_BYTES:
                         raise ValueError("上传的参考资料超过 20MB 限制")
-                    if key == "reference_file":
-                        ref_ext = Path(val.filename).suffix.lower()
-                    files[key] = {
+                    item = {
                         "filename": val.filename,
                         "content_type": val.content_type or "application/octet-stream",
                         "content": data,
                     }
+                    if key in ("reference_file", "reference_files"):
+                        ref_ext = Path(val.filename).suffix.lower()
+                        ref_uploads.append(item)
+                    files[key] = item
             else:
                 fields[key] = str(val)
 
         task_id = extract_task_id(request, fields.get("task_id", ""))
-        form_action = force_action or (fields.get("action") or "").strip().lower()
+        explicit_action = (fields.get("action") or "").strip().lower()
+        form_action = explicit_action if (force_action == "parse_reference" and explicit_action == "match_competitors") else (force_action or explicit_action)
+        if form_action == "match_competitors":
+            operation = "competitor_match"
+            ref_text = (fields.get("reference_text") or "").strip()
+            if ref_uploads and not ref_text:
+                async def _extract_one(item: dict) -> str:
+                    async with get_doc_semaphore():
+                        doc = await asyncio.to_thread(extract_document_text, item["filename"], item["content"])
+                    return str(doc.get("text") or "").strip()
+
+                parts = await asyncio.gather(*(_extract_one(item) for item in ref_uploads))
+                ref_text = "\n\n".join(p for p in parts if p)
+            match_result = await match_competitors_async(
+                reference_text=ref_text,
+                script_type=(fields.get("script_type") or "framework_1").strip(),
+                target_question=(fields.get("target_question") or "").strip(),
+                requirements=(fields.get("requirements") or "").strip(),
+                competitor_hint=(fields.get("competitor_hint") or "").strip(),
+                task_id=task_id,
+            )
+            track_event(
+                "competitor_match", status="ok", task_id=task_id, duration_ms=timer.elapsed_ms(),
+                user_id=user["id"], mode=match_result.get("mode"), model=match_result.get("model"),
+                script_type=match_result.get("script_type"), output_chars=len(match_result.get("compare_text") or ""),
+            )
+            return json_resp(match_result)
+
         if form_action == "parse_reference":
             operation = "reference_parse"
-            ref_file = files.get("reference_file") or next(iter(files.values()), None)
-            if not ref_file:
+            upload_batch = ref_uploads or ([next(iter(files.values()))] if files else [])
+            if not upload_batch:
                 raise ValueError("缺少上传文件字段：reference_file")
-            async with get_doc_semaphore():
-                parsed_doc = await asyncio.to_thread(
-                    extract_document_text, ref_file["filename"], ref_file["content"]
+            if len(upload_batch) > 20:
+                raise ValueError("单次最多同时上传 20 份参考资料文件")
+
+            async def _parse_and_save(item: dict) -> dict:
+                async with get_doc_semaphore():
+                    doc = await asyncio.to_thread(
+                        extract_document_text, item["filename"], item["content"]
+                    )
+                await asyncio.to_thread(
+                    save_rule_document, doc["filename"], doc["text"], task_id, "reference", user["username"],
                 )
-            await asyncio.to_thread(
-                save_rule_document, parsed_doc["filename"], parsed_doc["text"], task_id, "reference", user["username"],
-            )
-            schedule_reference_prewarm(parsed_doc["text"])
+                return doc
+
+            parsed_docs = list(await asyncio.gather(*(_parse_and_save(item) for item in upload_batch)))
+            merged_text = "\n\n".join(str(d["text"]).strip() for d in parsed_docs if str(d.get("text") or "").strip())
+            total_chars = sum(int(d.get("char_count") or 0) for d in parsed_docs)
+            any_truncated = any(bool(d.get("truncated")) for d in parsed_docs)
+            first_doc = parsed_docs[0]
+            if merged_text:
+                schedule_reference_prewarm(merged_text)
             elapsed_ms = timer.elapsed_ms()
             logger.info(
-                "参考文档预解析完成 (%dms): user_id=%d task=%s ext=%s chars=%d truncated=%s",
-                elapsed_ms, user["id"], task_id, parsed_doc["ext"], parsed_doc["char_count"], parsed_doc["truncated"],
+                "参考文档预解析完成 (%dms): user_id=%d task=%s count=%d ext=%s chars=%d truncated=%s",
+                elapsed_ms, user["id"], task_id, len(parsed_docs), first_doc["ext"], total_chars, any_truncated,
             )
             track_event(
                 "reference_parse", status="ok", task_id=task_id, duration_ms=elapsed_ms, user_id=user["id"],
-                file_ext=parsed_doc["ext"], chars=parsed_doc["char_count"], truncated=bool(parsed_doc["truncated"]),
+                file_count=len(parsed_docs), file_ext=first_doc["ext"], chars=total_chars, truncated=any_truncated,
             )
             return json_resp({
-                "ok": True, "filename": parsed_doc["filename"], "ext": parsed_doc["ext"], "text": parsed_doc["text"],
-                "char_count": parsed_doc["char_count"], "truncated": parsed_doc["truncated"],
+                "ok": True,
+                "filename": first_doc["filename"] if len(parsed_docs) == 1 else "、".join(d["filename"] for d in parsed_docs),
+                "filenames": [d["filename"] for d in parsed_docs],
+                "ext": first_doc["ext"],
+                "text": first_doc["text"] if len(parsed_docs) == 1 else merged_text,
+                "char_count": first_doc["char_count"] if len(parsed_docs) == 1 else len(merged_text),
+                "truncated": any_truncated,
+                "items": [
+                    {
+                        "filename": d["filename"],
+                        "ext": d["ext"],
+                        "text": d["text"],
+                        "char_count": d["char_count"],
+                        "truncated": d["truncated"],
+                    }
+                    for d in parsed_docs
+                ],
             })
 
         result = await generate_scripts_async(fields, files, task_id=task_id, user_id=user["username"])
@@ -208,10 +266,52 @@ async def api_generate_scripts(request: Request, user: CurrentUser):
     return await _handle_generate_scripts(request, content_type, user, force_action="generate")
 
 
+async def _handle_match_competitors_json(request: Request, user: dict) -> JSONResponse:
+    timer = Timer()
+    task_id = extract_task_id(request)
+    try:
+        body = await read_json_object(request)
+        action = str(body.get("action") or "").strip().lower()
+        if action and action != "match_competitors":
+            raise ValueError(f"不支持的 action：{action}，JSON 请求仅支持 match_competitors")
+        task_id = extract_task_id(request, str(body.get("task_id") or ""))
+        result = await match_competitors_async(
+            reference_text=str(body.get("reference_text") or "").strip(),
+            script_type=str(body.get("script_type") or "framework_1").strip(),
+            target_question=str(body.get("target_question") or "").strip(),
+            requirements=str(body.get("requirements") or "").strip(),
+            competitor_hint=str(body.get("competitor_hint") or "").strip(),
+            task_id=task_id,
+        )
+    except ValueError as exc:
+        track_event(
+            "competitor_match", status="invalid", task_id=task_id, duration_ms=timer.elapsed_ms(),
+            user_id=user["id"], error_type=type(exc).__name__,
+        )
+        return json_resp({"ok": False, "error": str(exc)}, 400)
+    except Exception as exc:
+        logger.exception("AI竞品自动匹配接口异常: task=%s duration_ms=%d", task_id, timer.elapsed_ms())
+        track_event(
+            "competitor_match", status="error", task_id=task_id, duration_ms=timer.elapsed_ms(),
+            user_id=user["id"], error_type=type(exc).__name__,
+        )
+        safe_msg = str(exc) if isinstance(exc, AuditModelError) else "AI 自动匹配竞品失败，请稍后重试或手动填写对比资料"
+        return json_resp({"ok": False, "error": safe_msg}, 500)
+
+    track_event(
+        "competitor_match", status="ok", task_id=task_id, duration_ms=timer.elapsed_ms(),
+        user_id=user["id"], mode=result.get("mode"), model=result.get("model"),
+        script_type=result.get("script_type"), output_chars=len(result.get("compare_text") or ""),
+    )
+    return json_resp(result)
+
+
 @router.post("/api/references/parse")
 async def api_parse_reference(request: Request, user: CurrentUser):
-    """专职参考资料预解析与后台预热接口（multipart/form-data）。"""
+    """参考资料预解析与后台预热接口（同时兼容 action=match_competitors 的 AI 联网竞品匹配）。"""
     content_type = (request.headers.get("Content-Type") or "").lower()
+    if "application/json" in content_type:
+        return await _handle_match_competitors_json(request, user)
     return await _handle_generate_scripts(request, content_type, user, force_action="parse_reference")
 
 

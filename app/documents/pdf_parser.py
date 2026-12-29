@@ -102,22 +102,7 @@ def _set_cached_pdf_text(file_hash: str, text: str) -> None:
         while len(_PDF_PARSE_CACHE) > PDF_CACHE_MAX_ITEMS:
             _PDF_PARSE_CACHE.popitem(last=False)
 
-PDF_VISION_SYSTEM_PROMPT = (
-    "你是高精度的文档文字与图表转写引擎。只提取 PDF 页面图片中**清晰可读**的正文、标题、图注、表格（标准 Markdown 表格）、"
-    "数值、型号、日期和单位。\n"
-    "核心防幻觉铁律（宁缺毋滥，宁可不写也绝不猜字）：\n"
-    "1. 缩略图细字严禁辨认与编造：遇到并排缩小的专利证书、荣誉证书或论文截图，只提取页面大字正文与图片下方图注标题；"
-    "严禁尝试辨认或编造缩略图内部看不清的发明人姓名、专利号、申请/授权日期、印章/局长签名、完整英文作者列表，看不清一律跳过不写；\n"
-    "2. 严守单位与原词：准确区分总量与单份量、标称值与实测值，保留原始计量单位与量级；严禁混淆质量/容量单位（如 g/kg/ml）与包装数量单位（如袋/包/瓶/支），严禁凭包装外观推断未标注的包装数量；"
-    "严禁擅自替换相近专业词或英文缩写，图表坐标轴与图例标签须逐字符核对；\n"
-    "3. 关键标注不遗漏：若页面有明确方框/箭头标注的设备/仪器屏幕信息（如检测日期、时间、实测数值）或清晰的统计/科研图表标题及坐标轴趋势，准确简洁提取。\n"
-    "严格禁止输出以下冗余内容：\n"
-    "1. 禁止使用 ```markdown 代码块包裹输出；\n"
-    "2. 禁止输出任何 HTML 标签（如 <span>、<br>、style 属性）；\n"
-    "3. 禁止输出 ![](...) 图片占位符、背景颜色、字体颜色、排版布局或图片外观描述；\n"
-    "4. 若整页仅为章节过渡页或致谢页，仅输出标题文字，不要重复抄写装饰性包装图上的文字；\n"
-    "5. 不要输出任何额外解释或寒暄。"
-)
+from app.prompts.documents import PDF_VISION_SYSTEM_PROMPT, build_pdf_page_vision_hint
 
 _VISION_FAILURE_MARKERS = (
     "无法识别",
@@ -584,12 +569,7 @@ def _call_vision_model(provider_cfg: dict[str, str], image_urls: list[str], page
         base_url = base_url[: -len("/chat/completions")]
 
     client = _get_vision_client(base_url, provider_cfg["api_key"])
-
-    hint = (
-        f"请完整转写第 {page_num} 页 PDF 的全部内容为 Markdown（保留标题、段落、表格、数值与单位）。"
-        if level < 3
-        else f"以下包含第 {page_num} 页 PDF 的高清整页图及 4 张局部放大图，请综合所有图片完整转写该页全部内容为 Markdown，确保小字、表格数值与单位无遗漏、不重复。"
-    )
+    hint = build_pdf_page_vision_hint(page_num, level)
     user_content: list[dict] = [{"type": "text", "text": hint}]
     for url in image_urls:
         user_content.append({"type": "image_url", "image_url": {"url": url}})

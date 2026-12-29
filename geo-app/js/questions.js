@@ -337,8 +337,8 @@ function qGenerate() {
   if (!qReady('ai')) return;
   qDrawer('✦ AI 智能生成', `<div style="display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:14px"><div><label for="recommendType">提问词类型</label><select id="recommendType" style="width:100%"><option value="generic">通用提问词　·　不含品牌及型号</option><option value="brand">品牌定向提问词　·　包含 ${esc(state.brand)}</option></select></div>
     <div><label for="recommendCount">提问词数量</label><select id="recommendCount" style="width:100%">${Q_COUNTS.map(n => `<option value="${n}">${n} 个</option>`).join('')}</select></div></div>
-    <label for="material">产品资料 *</label><small class="qHintLine">上传文件或直接填写，资料随任务保存，可重复使用。</small>
-    <label class="upload" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="qDropMaterial(event,this)">↑　上传产品资料（支持 PDF / Word / Excel / TXT / 图片）<input hidden type="file" id="materialFile" accept="${Q_MATERIAL_ACCEPT}" onchange="qUpload(this)"></label><small id="materialFileHint" class="qHintLine"></small>
+    <label for="material">产品资料 *</label><small class="qHintLine">上传文件（支持一次选择多篇累加）或直接填写，也可从历史记录载入。</small>
+    <div class="file-upload-row" style="margin-top:6px"><label class="upload" style="flex:1;margin:0" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="qDropMaterial(event,this)">↑　上传产品资料（支持多选 PDF / Word / Excel / TXT / 图片）<input hidden type="file" multiple id="materialFile" accept="${Q_MATERIAL_ACCEPT}" onchange="qUpload(this)"></label><button type="button" class="btn-history-file" onclick="openDocHistoryModal('question_material')">历史记录</button></div><small id="materialFileHint" class="qHintLine"></small>
     <textarea id="material" class="qMaterialBox" rows="6" placeholder="上传或填写产品卖点、使用场景、目标人群等">${esc(state.questionMaterial ?? scriptDraft.material)}</textarea><div class="qSaveRow"><button class="link" id="qSaveInfo" onclick="qSaveMaterial()">保存产品资料</button></div>`, '生成并加入清单　→', qGenerateAndSave);
   $('recommendType').value = recommendType;
   $('recommendCount').value = recommendCount;
@@ -348,30 +348,30 @@ function qDropMaterial(event, zone) {
   event.preventDefault();
   event.stopPropagation();
   zone?.classList.remove('drag-over');
-  const file = event.dataTransfer?.files?.[0];
-  if (!file) return;
-  qUpload({ files: [file], value: '', isConnected: true });
+  const files = Array.from(event.dataTransfer?.files || []).filter(Boolean);
+  if (!files.length) return;
+  qUpload({ files, value: '', isConnected: true });
 }
 
 async function qUpload(input) {
-  const file = input.files?.[0];
-  if (!file) return;
-  if (file.size > Q_MAX_MATERIAL_BYTES || !Q_MATERIAL_EXT_RE.test(file.name)) {
+  const files = Array.from(input.files || []).filter(Boolean);
+  if (!files.length) return;
+  if (files.some(f => f.size > Q_MAX_MATERIAL_BYTES || !Q_MATERIAL_EXT_RE.test(f.name))) {
     input.value = '';
-    $('qErr').textContent = '请检查文件格式及大小（支持 PDF/Word/Excel/TXT/CSV/MD/图片，限 20 MB）';
+    $('qErr').textContent = '请检查文件格式及大小（支持 PDF/Word/Excel/TXT/CSV/MD/图片，单文件限 20 MB）';
     return;
   }
-  const previous = $('material').value.trim();
   const controls = [input, $('material'), $('qOk'), $('qSaveInfo')];
-  controls.forEach(el => el.disabled = true);
+  controls.forEach(el => { if (el) el.disabled = true; });
   $('qErr').textContent = '';
+  scriptDraft.materialFileParsed = false;
   await readMaterial(input);
   if (!input.isConnected) return;
-  controls.forEach(el => el.disabled = false);
+  controls.forEach(el => { if (el) el.disabled = false; });
   if (!scriptDraft.materialFileParsed) $('qErr').textContent = $('toast').textContent || '资料解析失败';
   else {
-    $('material').value = [previous, scriptDraft.material].filter(Boolean).join('\n');
-    $('materialFileHint').textContent = `已读取 ${file.name}`;
+    $('material').value = scriptDraft.material;
+    $('materialFileHint').textContent = `已读取 ${files.map(f => f.name).join('、')}`;
   }
 }
 

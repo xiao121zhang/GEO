@@ -70,7 +70,7 @@ GEO视频分析/
 │   ├── core/                         # 基础支撑层
 │   │   ├── __init__.py
 │   │   ├── auth.py                   # 账号校验与 HS256 JWT 签发/验证
-│   │   ├── storage.py                # 数据库连接、初始化和按用户/任务隔离的读写
+│   │   ├── storage/                  # 数据库连接、初始化与按领域拆分的持久化读写（connection/users/rules/questions/scripts/diagnosis/rule_analysis）
 │   │   ├── storage_migrations.py     # MySQL / SQLite 旧表迁移
 │   │   ├── runtime.py                # 分层滚动日志、脱敏格式化、request_id 上下文、并发信号量与埋点
 │   │   ├── call_log.py               # 外部模型调用批次与单次请求观测统计
@@ -111,7 +111,6 @@ GEO视频分析/
 │   ├── test_reference_numbers.py     # 参考资料数值完整性与 PDF 规格解析回归测试
 │   ├── test_script_formatting.py     # 生成脚本段落、空白与 Word 导出格式测试
 │   └── test_logging_policy.py        # 日志脱敏规范、调用观测与隐私保护测试
-├── docs/                             # 设计与改造方案文档
 ├── data/                             # 运行期数据与缓存（geo.db / rule_cache / reference_cache / video_cache）
 ├── logs/                             # 运行日志目录（app.log / error.log / events.jsonl，测试写入 logs/test）
 ├── config.py                         # .env 加载、并发限流参数与模型调用链配置
@@ -167,9 +166,9 @@ python main.py
 ### 4. 运行测试
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py" -v
+python -m pytest -p no:cacheprovider -q tests/test_*.py
 node --check geo-app/app.js
-node --test tests/test_question_frontend.cjs
+node --test tests/test_question_frontend.cjs tests/questions.test.cjs tests/workspace_reload.test.js
 ```
 
 ---

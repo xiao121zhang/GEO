@@ -11,8 +11,9 @@ from app.core.call_log import count_metric, record_failure
 from app.core.llm_client import AuditModelError, complete_model_async
 from app.core.runtime import atomic_write_text
 
+from app.prompts.diagnosis import FRAME_OBSERVATION_SYSTEM_PROMPT, build_frame_observation_messages
+
 from .ffmpeg import _extract_window_frames_sync
-from .prompts import FRAME_OBSERVATION_SYSTEM_PROMPT
 
 FRAME_OBSERVATION_VERSION = 7
 
@@ -174,29 +175,19 @@ async def _observe_window_async(
             "observation": None,
         }
 
-    pad_note = f"\n注意：本窗共传入 {len(data_urls)} 张图，仅前 {real_count} 张为真实帧，其余为尾帧补齐，不得为其建段。" if real_count < len(data_urls) else ""
     last_reason = ""
 
     for attempt in range(2):
         if attempt:
             count_metric("retries")
-        correction = f"\n上一轮未通过取证校验：{last_reason}。请核对 JSON 格式与 frame_labels 时间标签。" if last_reason else ""
-        user_content: list[dict[str, Any]] = [
-            {
-                "type": "text",
-                "text": json.dumps(
-                    {"task": "客观记录视频画面", "window": window, "frame_labels": frame_labels},
-                    ensure_ascii=False,
-                ),
-            },
-            # 优先使用 DashScope 原生帧序列协议（P95 更稳且更省视觉 Token）
-            {"type": "video", "video": data_urls, "fps": max(1, int(round(fps)))},
-        ]
-
-        messages = [
-            {"role": "system", "content": FRAME_OBSERVATION_SYSTEM_PROMPT + pad_note + correction},
-            {"role": "user", "content": user_content},
-        ]
+        messages = build_frame_observation_messages(
+            window=window,
+            frame_labels=frame_labels,
+            data_urls=data_urls,
+            real_count=real_count,
+            fps=fps,
+            last_reason=last_reason,
+        )
 
         await vision_pool.acquire()
         rate_limited = False

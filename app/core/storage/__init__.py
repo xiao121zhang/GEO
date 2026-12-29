@@ -38,9 +38,12 @@ from .questions import (
 )
 from .rules import (
     clear_custom_rules,
+    delete_document_history,
     delete_rules_by_file,
+    list_document_history,
     list_rule_documents,
     list_rule_files,
+    reuse_history_documents,
     save_rule_document,
 )
 from .rule_analysis import (
@@ -97,6 +100,7 @@ __all__ = [
     "claim_pending_run",
     "create_rule_analysis_run",
     "create_user",
+    "delete_document_history",
     "delete_rules_by_file",
     "delete_script_history",
     "finalize_run",
@@ -109,6 +113,7 @@ __all__ = [
     "get_user_by_username",
     "init_db",
     "list_collected_videos",
+    "list_document_history",
     "list_rule_analysis_runs",
     "list_rule_documents",
     "list_rule_files",
@@ -119,6 +124,7 @@ __all__ = [
     "normalize_task_id",
     "normalize_user_id",
     "reconcile_stale_runs",
+    "reuse_history_documents",
     "save_collected_videos",
     "save_generated_scripts",
     "save_recommended_questions",
