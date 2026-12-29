@@ -10,99 +10,203 @@ function appendAccumulatedText(existingText, addedText) {
   return `${prev}\n\n${next}`;
 }
 
-function renderCompareMaterialFileHintHtml() {
-  if (matchingCompetitors) {
+const MATERIAL_SLOTS = {
+  main: {
+    isCompare: false,
+    textKey: 'material',
+    fileKey: 'materialFile',
+    namesKey: 'materialFileNames',
+    parsingKey: 'materialFileParsing',
+    parsedKey: 'materialFileParsed',
+    textareaId: 'material',
+    fileInputId: 'materialFile',
+    hintId: 'materialFileHint',
+    clearBtnId: 'clearMaterialFileBtn',
+    genBusyText: '解析文档中…',
+    okToastPrefix: '已解析并保存文档',
+    errToast: '文档解析失败，请检查文件格式或后端服务',
+    clearToast: '已清空参考资料文件'
+  },
+  compare: {
+    isCompare: true,
+    textKey: 'compareMaterial',
+    fileKey: 'compareMaterialFile',
+    namesKey: 'compareMaterialFileNames',
+    parsingKey: 'compareMaterialFileParsing',
+    parsedKey: 'compareMaterialFileParsed',
+    textareaId: 'compareMaterial',
+    fileInputId: 'compareMaterialFile',
+    hintId: 'compareMaterialFileHint',
+    clearBtnId: 'clearCompareMaterialFileBtn',
+    genBusyText: '解析对比文档中…',
+    okToastPrefix: '已解析对比产品文档',
+    errToast: '对比产品文档解析失败，请检查文件格式或后端服务',
+    clearToast: '已清空对比产品参考资料文件'
+  }
+};
+
+function _getSlotFileNames(slot) {
+  const names = scriptDraft[slot.namesKey];
+  if (Array.isArray(names) && names.length) return names;
+  return scriptDraft[slot.fileKey] ? [scriptDraft[slot.fileKey].name] : [];
+}
+
+function _renderSlotFileHintHtml(slot) {
+  if (slot.isCompare && matchingCompetitors) {
     return '正在匹配同品类竞品资料与对比维度，请稍候…';
   }
-  const names =
-    Array.isArray(scriptDraft.compareMaterialFileNames) && scriptDraft.compareMaterialFileNames.length
-      ? scriptDraft.compareMaterialFileNames
-      : scriptDraft.compareMaterialFile
-        ? [scriptDraft.compareMaterialFile.name]
-        : [];
+  const prefix = slot.isCompare ? '对比产品' : '';
+  const docLabel = slot.isCompare ? '对比产品资料' : '产品资料';
+  const names = _getSlotFileNames(slot);
   if (!names.length) {
-    return '支持一次选择或拖拽多个 .txt / .md / .csv / .pdf / .docx / .xlsx / .xls / 图片（png/jpg/webp/bmp）对比产品资料';
+    return `支持一次选择或拖拽多个 .txt / .md / .csv / .pdf / .docx / .xlsx / .xls / 图片（png/jpg/webp/bmp）${docLabel}`;
   }
-  if (scriptDraft.compareMaterialFileParsing) {
-    return names.length > 1
-      ? `正在解析 ${names.length} 份对比产品资料：<b>${names.map(esc).join('、')}</b>，请稍候…`
-      : /\.(png|jpe?g|webp|bmp)$/i.test(names[0])
-        ? `正在使用视觉模型解析对比产品图片：<b>${esc(names[0])}</b>，请稍候…`
-        : `正在解析对比产品文档：<b>${esc(names[0])}</b>，请稍候…`;
+  if (scriptDraft[slot.parsingKey]) {
+    if (names.length > 1) {
+      return `正在解析 ${names.length} 份${docLabel}：<b>${names.map(esc).join('、')}</b>，请稍候…`;
+    }
+    return /\.(png|jpe?g|webp|bmp)$/i.test(names[0])
+      ? `正在使用视觉模型解析${prefix}图片：<b>${esc(names[0])}</b>，请稍候…`
+      : `正在解析${prefix}文档：<b>${esc(names[0])}</b>，请稍候…`;
   }
   if (names.length > 1) {
-    return `已解析 ${names.length} 份对比产品资料：<b>${names.map(esc).join('、')}</b>（内容已累加至上方文本框，可直接预览或修改）`;
+    return `已解析 ${names.length} 份${docLabel}：<b>${names.map(esc).join('、')}</b>（内容已累加至上方文本框，可直接预览或修改）`;
   }
   const onlyName = names[0];
   const lower = onlyName.toLowerCase();
-  const isImage = /\.(png|jpe?g|webp|bmp)$/.test(lower);
-  const isRichDoc = /\.(pdf|docx?|xlsx?)$/.test(lower);
-  if (isImage) {
-    return scriptDraft.compareMaterialFileParsed
-      ? `已解析对比产品图片：<b>${esc(onlyName)}</b>（内容已填充至上方文本框，可直接预览或修改）`
-      : `已选择对比产品图片附件：<b>${esc(onlyName)}</b>`;
+  const parsed = Boolean(scriptDraft[slot.parsedKey]);
+  if (/\.(png|jpe?g|webp|bmp)$/.test(lower)) {
+    return parsed
+      ? `已解析${prefix}图片：<b>${esc(onlyName)}</b>（内容已填充至上方文本框，可直接预览或修改）`
+      : `已选择${prefix}图片附件：<b>${esc(onlyName)}</b>`;
   }
-  return isRichDoc
-    ? scriptDraft.compareMaterialFileParsed
-      ? `已解析对比产品文档：<b>${esc(onlyName)}</b>（内容已填充至上方文本框，可直接预览或修改）`
-      : `已选择对比产品文档附件：<b>${esc(onlyName)}</b>`
-    : `已加载对比产品文本文件：<b>${esc(onlyName)}</b>`;
+  if (/\.(pdf|docx?|xlsx?)$/.test(lower)) {
+    return parsed
+      ? `已解析${prefix}文档：<b>${esc(onlyName)}</b>（内容已填充至上方文本框，可直接预览或修改）`
+      : `已选择${prefix}文档附件：<b>${esc(onlyName)}</b>`;
+  }
+  return `已加载${prefix}文本文件：<b>${esc(onlyName)}</b>`;
+}
+
+function _updateSlotFileUI(slot) {
+  const hint = $(slot.hintId);
+  if (hint) hint.innerHTML = _renderSlotFileHintHtml(slot);
+  const clearBtn = $(slot.clearBtnId);
+  const hasAny = Boolean(scriptDraft[slot.fileKey] || _getSlotFileNames(slot).length);
+  if (clearBtn) clearBtn.style.display = hasAny ? '' : 'none';
+  if (slot.isCompare) {
+    const matchBtn = $('matchCompetitorBtn');
+    if (matchBtn) {
+      matchBtn.disabled = Boolean(matchingCompetitors || scriptDraft[slot.parsingKey]);
+      matchBtn.textContent = matchingCompetitors ? '正在匹配竞品…' : '✦ AI 自动匹配竞品';
+    }
+  } else if ($('qOk') && $(slot.fileInputId)) {
+    $('qOk').textContent = scriptDraft[slot.parsingKey] ? '解析产品资料中…' : '生成并加入清单　→';
+  }
+}
+
+function _onSlotTextInput(slot, val) {
+  scriptDraft[slot.textKey] = val;
+  if (!val.trim() && (scriptDraft[slot.fileKey] || _getSlotFileNames(slot).length)) {
+    scriptDraft[slot.fileKey] = null;
+    scriptDraft[slot.namesKey] = [];
+    scriptDraft[slot.parsedKey] = false;
+    if ($(slot.fileInputId)) $(slot.fileInputId).value = '';
+    _updateSlotFileUI(slot);
+  }
+}
+
+async function _readSlotFiles(slot, e) {
+  const files = Array.from(e.files || []).filter(Boolean);
+  const uploadTaskId = currentTaskId;
+  if (!files.length) {
+    _updateSlotFileUI(slot);
+    return;
+  }
+  const textareaEl = $(slot.textareaId);
+  const prevText = (textareaEl ? textareaEl.value : scriptDraft[slot.textKey] || '').trim();
+  const prevNames = Array.isArray(scriptDraft[slot.namesKey]) ? [...scriptDraft[slot.namesKey]] : [];
+  const prevFile = scriptDraft[slot.fileKey];
+  const prevParsed = scriptDraft[slot.parsedKey];
+
+  scriptDraft[slot.fileKey] = files[files.length - 1];
+  scriptDraft[slot.namesKey] = [...new Set([...prevNames, ...files.map(f => f.name)])];
+  scriptDraft[slot.parsingKey] = true;
+  _updateSlotFileUI(slot);
+  if ($('generateBtn')) {
+    $('generateBtn').disabled = true;
+    $('generateBtn').textContent = slot.genBusyText;
+  }
+  try {
+    const formData = new FormData();
+    files.forEach(f => formData.append('reference_file', f));
+    const resp = await apiFetch('/api/references/parse', { method: 'POST', body: formData });
+    const data = await resp.json().catch(() => ({}));
+    if (currentTaskId !== uploadTaskId) return;
+    if (!resp.ok || !data.ok) {
+      const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
+      throw new Error(`${data.error || `解析失败（HTTP ${resp.status}）`}${reqId ? ` [ID: ${reqId}]` : ''}`);
+    }
+    const parsedText = String(data.text || '').trim();
+    scriptDraft[slot.textKey] = appendAccumulatedText(prevText, parsedText);
+    scriptDraft[slot.parsedKey] = true;
+    if ($(slot.textareaId)) $(slot.textareaId).value = scriptDraft[slot.textKey];
+    if (e && 'value' in e) e.value = '';
+    const label = files.length > 1 ? `${files.length} 份文档（${files.map(f => f.name).join('、')}）` : files[0].name;
+    toast(`${slot.okToastPrefix}：${label}（新增 ${data.char_count || parsedText.length} 字）`);
+  } catch (err) {
+    if (currentTaskId !== uploadTaskId) return;
+    scriptDraft[slot.fileKey] = prevFile;
+    scriptDraft[slot.namesKey] = prevNames;
+    scriptDraft[slot.parsedKey] = prevParsed;
+    if ($(slot.fileInputId)) $(slot.fileInputId).value = '';
+    toast(err.message || slot.errToast);
+  } finally {
+    if (currentTaskId === uploadTaskId) {
+      scriptDraft[slot.parsingKey] = false;
+      _updateSlotFileUI(slot);
+      if ($('generateBtn') && !generating) {
+        $('generateBtn').disabled = false;
+        $('generateBtn').textContent = '生成脚本';
+      }
+    }
+  }
+}
+
+function _clearSlotFile(slot) {
+  scriptDraft[slot.fileKey] = null;
+  scriptDraft[slot.namesKey] = [];
+  scriptDraft[slot.parsedKey] = false;
+  scriptDraft[slot.parsingKey] = false;
+  if ($(slot.fileInputId)) $(slot.fileInputId).value = '';
+  scriptDraft[slot.textKey] = '';
+  if ($(slot.textareaId)) $(slot.textareaId).value = '';
+  _updateSlotFileUI(slot);
+  toast(slot.clearToast);
 }
 
 function renderMaterialFileHintHtml() {
-  const names =
-    Array.isArray(scriptDraft.materialFileNames) && scriptDraft.materialFileNames.length
-      ? scriptDraft.materialFileNames
-      : scriptDraft.materialFile
-        ? [scriptDraft.materialFile.name]
-        : [];
-  if (!names.length) {
-    return '支持一次选择或拖拽多个 .txt / .md / .csv / .pdf / .docx / .xlsx / .xls / 图片（png/jpg/webp/bmp）产品资料';
-  }
-  if (scriptDraft.materialFileParsing) {
-    return names.length > 1
-      ? `正在解析 ${names.length} 份产品资料：<b>${names.map(esc).join('、')}</b>，请稍候…`
-      : /\.(png|jpe?g|webp|bmp)$/i.test(names[0])
-        ? `正在使用视觉模型解析图片：<b>${esc(names[0])}</b>，请稍候…`
-        : `正在解析文档：<b>${esc(names[0])}</b>，请稍候…`;
-  }
-  if (names.length > 1) {
-    return `已解析 ${names.length} 份产品资料：<b>${names.map(esc).join('、')}</b>（内容已累加至上方文本框，可直接预览或修改）`;
-  }
-  const onlyName = names[0];
-  const lower = onlyName.toLowerCase();
-  const isImage = /\.(png|jpe?g|webp|bmp)$/.test(lower);
-  const isRichDoc = /\.(pdf|docx?|xlsx?)$/.test(lower);
-  if (isImage) {
-    return scriptDraft.materialFileParsed
-      ? `已解析图片：<b>${esc(onlyName)}</b>（内容已填充至上方文本框，可直接预览或修改）`
-      : `已选择图片附件：<b>${esc(onlyName)}</b>`;
-  }
-  return isRichDoc
-    ? scriptDraft.materialFileParsed
-      ? `已解析文档：<b>${esc(onlyName)}</b>（内容已填充至上方文本框，可直接预览或修改）`
-      : `已选择文档附件：<b>${esc(onlyName)}</b>`
-    : `已加载文本文件：<b>${esc(onlyName)}</b>`;
+  return _renderSlotFileHintHtml(MATERIAL_SLOTS.main);
+}
+
+function renderCompareMaterialFileHintHtml() {
+  return _renderSlotFileHintHtml(MATERIAL_SLOTS.compare);
 }
 
 function updateMaterialFileUI() {
-  if ($('materialFileHint')) $('materialFileHint').innerHTML = renderMaterialFileHintHtml();
-  const clearBtn = $('clearMaterialFileBtn');
-  const hasAny = Boolean(scriptDraft.materialFile || (scriptDraft.materialFileNames && scriptDraft.materialFileNames.length));
-  if (clearBtn) clearBtn.style.display = hasAny ? '' : 'none';
-  if ($('qOk') && $('materialFile')) $('qOk').textContent = scriptDraft.materialFileParsing ? '解析产品资料中…' : '生成并加入清单　→';
+  _updateSlotFileUI(MATERIAL_SLOTS.main);
+}
+
+function updateCompareMaterialFileUI() {
+  _updateSlotFileUI(MATERIAL_SLOTS.compare);
 }
 
 function onMaterialTextInput(val) {
-  scriptDraft.material = val;
-  // 若用户清空了文本框，且当前挂载的是已填充至文本框的文件，一并清除防止残留提交
-  if (!val.trim() && (scriptDraft.materialFile || (scriptDraft.materialFileNames && scriptDraft.materialFileNames.length))) {
-    scriptDraft.materialFile = null;
-    scriptDraft.materialFileNames = [];
-    scriptDraft.materialFileParsed = false;
-    if ($('materialFile')) $('materialFile').value = '';
-    updateMaterialFileUI();
-  }
+  _onSlotTextInput(MATERIAL_SLOTS.main, val);
+}
+
+function onCompareMaterialTextInput(val) {
+  _onSlotTextInput(MATERIAL_SLOTS.compare, val);
 }
 
 function onFileDragOver(event, zone) {
@@ -158,15 +262,12 @@ async function onFileDrop(event, zone, kind) {
     }
   }
 
-  // 将拖入的文件同步到原生 file input，保持文件名显示与点击上传完全一致
   if (inputEl && typeof DataTransfer !== 'undefined') {
     try {
       const dt = new DataTransfer();
       files.forEach(f => dt.items.add(f));
       inputEl.files = dt.files;
-    } catch (e) {
-      // 极少数旧浏览器不支持赋值 input.files 时，使用伪对象兜底传入
-    }
+    } catch (e) {}
   }
 
   const target = inputEl && inputEl.files?.length ? inputEl : { files, value: '' };
@@ -180,171 +281,19 @@ async function onFileDrop(event, zone, kind) {
 }
 
 async function readMaterial(e) {
-  const files = Array.from(e.files || []).filter(Boolean);
-  const uploadTaskId = currentTaskId;
-  if (!files.length) {
-    updateMaterialFileUI();
-    return;
-  }
-  const prevText = ($('material') ? $('material').value : scriptDraft.material || '').trim();
-  const prevNames = Array.isArray(scriptDraft.materialFileNames) ? [...scriptDraft.materialFileNames] : [];
-  const prevFile = scriptDraft.materialFile;
-  const prevParsed = scriptDraft.materialFileParsed;
-
-  scriptDraft.materialFile = files[files.length - 1];
-  scriptDraft.materialFileNames = [...new Set([...prevNames, ...files.map(f => f.name)])];
-  scriptDraft.materialFileParsing = true;
-  updateMaterialFileUI();
-  if ($('generateBtn')) {
-    $('generateBtn').disabled = true;
-    $('generateBtn').textContent = '解析文档中…';
-  }
-  try {
-    const formData = new FormData();
-    files.forEach(f => formData.append('reference_file', f));
-    const resp = await apiFetch('/api/references/parse', {
-      method: 'POST',
-      body: formData
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (currentTaskId !== uploadTaskId) return;
-    if (!resp.ok || !data.ok) {
-      const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
-      throw new Error(`${data.error || `解析失败（HTTP ${resp.status}）`}${reqId ? ` [ID: ${reqId}]` : ''}`);
-    }
-    const parsedText = String(data.text || '').trim();
-    scriptDraft.material = appendAccumulatedText(prevText, parsedText);
-    scriptDraft.materialFileParsed = true;
-    if ($('material')) $('material').value = scriptDraft.material;
-    if (e && 'value' in e) e.value = '';
-    const label = files.length > 1 ? `${files.length} 份文档（${files.map(f => f.name).join('、')}）` : files[0].name;
-    toast(`已解析并保存文档：${label}（新增 ${data.char_count || parsedText.length} 字）`);
-  } catch (err) {
-    if (currentTaskId !== uploadTaskId) return;
-    scriptDraft.materialFile = prevFile;
-    scriptDraft.materialFileNames = prevNames;
-    scriptDraft.materialFileParsed = prevParsed;
-    if ($('materialFile')) $('materialFile').value = '';
-    toast(err.message || '文档解析失败，请检查文件格式或后端服务');
-  } finally {
-    if (currentTaskId === uploadTaskId) {
-      scriptDraft.materialFileParsing = false;
-      updateMaterialFileUI();
-      if ($('generateBtn') && !generating) {
-        $('generateBtn').disabled = false;
-        $('generateBtn').textContent = '生成脚本';
-      }
-    }
-  }
-}
-
-function onCompareMaterialTextInput(val) {
-  scriptDraft.compareMaterial = val;
-  if (!val.trim() && (scriptDraft.compareMaterialFile || (scriptDraft.compareMaterialFileNames && scriptDraft.compareMaterialFileNames.length))) {
-    scriptDraft.compareMaterialFile = null;
-    scriptDraft.compareMaterialFileNames = [];
-    scriptDraft.compareMaterialFileParsed = false;
-    if ($('compareMaterialFile')) $('compareMaterialFile').value = '';
-    updateCompareMaterialFileUI();
-  }
-}
-
-function updateCompareMaterialFileUI() {
-  const hint = $('compareMaterialFileHint');
-  if (hint) hint.innerHTML = renderCompareMaterialFileHintHtml();
-  const clearBtn = $('clearCompareMaterialFileBtn');
-  const hasAny = Boolean(
-    scriptDraft.compareMaterialFile || (scriptDraft.compareMaterialFileNames && scriptDraft.compareMaterialFileNames.length)
-  );
-  if (clearBtn) clearBtn.style.display = hasAny ? '' : 'none';
-  const matchBtn = $('matchCompetitorBtn');
-  if (matchBtn) {
-    matchBtn.disabled = Boolean(matchingCompetitors || scriptDraft.compareMaterialFileParsing);
-    matchBtn.textContent = matchingCompetitors ? '正在匹配竞品…' : '✦ AI 自动匹配竞品';
-  }
+  return _readSlotFiles(MATERIAL_SLOTS.main, e);
 }
 
 async function readCompareMaterial(e) {
-  const files = Array.from(e.files || []).filter(Boolean);
-  const uploadTaskId = currentTaskId;
-  if (!files.length) {
-    updateCompareMaterialFileUI();
-    return;
-  }
-  const prevText = ($('compareMaterial') ? $('compareMaterial').value : scriptDraft.compareMaterial || '').trim();
-  const prevNames = Array.isArray(scriptDraft.compareMaterialFileNames) ? [...scriptDraft.compareMaterialFileNames] : [];
-  const prevFile = scriptDraft.compareMaterialFile;
-  const prevParsed = scriptDraft.compareMaterialFileParsed;
-
-  scriptDraft.compareMaterialFile = files[files.length - 1];
-  scriptDraft.compareMaterialFileNames = [...new Set([...prevNames, ...files.map(f => f.name)])];
-  scriptDraft.compareMaterialFileParsing = true;
-  updateCompareMaterialFileUI();
-  if ($('generateBtn')) {
-    $('generateBtn').disabled = true;
-    $('generateBtn').textContent = '解析对比文档中…';
-  }
-  try {
-    const formData = new FormData();
-    files.forEach(f => formData.append('reference_file', f));
-    const resp = await apiFetch('/api/references/parse', {
-      method: 'POST',
-      body: formData
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (currentTaskId !== uploadTaskId) return;
-    if (!resp.ok || !data.ok) {
-      const reqId = data.request_id || resp.headers.get('X-Request-Id') || '';
-      throw new Error(`${data.error || `解析失败（HTTP ${resp.status}）`}${reqId ? ` [ID: ${reqId}]` : ''}`);
-    }
-    const parsedText = String(data.text || '').trim();
-    scriptDraft.compareMaterial = appendAccumulatedText(prevText, parsedText);
-    scriptDraft.compareMaterialFileParsed = true;
-    if ($('compareMaterial')) $('compareMaterial').value = scriptDraft.compareMaterial;
-    if (e && 'value' in e) e.value = '';
-    const label = files.length > 1 ? `${files.length} 份文档（${files.map(f => f.name).join('、')}）` : files[0].name;
-    toast(`已解析对比产品文档：${label}（新增 ${data.char_count || parsedText.length} 字）`);
-  } catch (err) {
-    if (currentTaskId !== uploadTaskId) return;
-    scriptDraft.compareMaterialFile = prevFile;
-    scriptDraft.compareMaterialFileNames = prevNames;
-    scriptDraft.compareMaterialFileParsed = prevParsed;
-    if ($('compareMaterialFile')) $('compareMaterialFile').value = '';
-    toast(err.message || '对比产品文档解析失败，请检查文件格式或后端服务');
-  } finally {
-    if (currentTaskId === uploadTaskId) {
-      scriptDraft.compareMaterialFileParsing = false;
-      updateCompareMaterialFileUI();
-      if ($('generateBtn') && !generating) {
-        $('generateBtn').disabled = false;
-        $('generateBtn').textContent = '生成脚本';
-      }
-    }
-  }
+  return _readSlotFiles(MATERIAL_SLOTS.compare, e);
 }
 
 function clearCompareMaterialFile() {
-  scriptDraft.compareMaterialFile = null;
-  scriptDraft.compareMaterialFileNames = [];
-  scriptDraft.compareMaterialFileParsed = false;
-  scriptDraft.compareMaterialFileParsing = false;
-  if ($('compareMaterialFile')) $('compareMaterialFile').value = '';
-  scriptDraft.compareMaterial = '';
-  if ($('compareMaterial')) $('compareMaterial').value = '';
-  updateCompareMaterialFileUI();
-  toast('已清空对比产品参考资料文件');
+  _clearSlotFile(MATERIAL_SLOTS.compare);
 }
 
 function clearMaterialFile() {
-  scriptDraft.materialFile = null;
-  scriptDraft.materialFileNames = [];
-  scriptDraft.materialFileParsed = false;
-  scriptDraft.materialFileParsing = false;
-  if ($('materialFile')) $('materialFile').value = '';
-  scriptDraft.material = '';
-  if ($('material')) $('material').value = '';
-  updateMaterialFileUI();
-  toast('已清空参考资料文件');
+  _clearSlotFile(MATERIAL_SLOTS.main);
 }
 
 async function matchCompetitorsByAI() {
@@ -418,7 +367,7 @@ async function matchCompetitorsByAI() {
 
 // ==========================================
 // 全站通用个人历史文档 / 规则模板选择器（严格按当前账号隔离）
-// targetKind: 'material' | 'compare_material' | 'question_material' | 'rules' | 'diag_rules'
+// targetKind: 'material' | 'compare_material' | 'rules' | 'diag_rules'
 // ==========================================
 let _docHistoryState = {
   targetKind: 'material',
@@ -647,12 +596,6 @@ async function reuseDocHistoryIds(ids) {
       scriptDraft.compareMaterialFileParsed = true;
       if ($('compareMaterial')) $('compareMaterial').value = scriptDraft.compareMaterial;
       updateCompareMaterialFileUI();
-    } else if (targetKind === 'question_material') {
-      const prev = ($('material') ? $('material').value : state.questionMaterial || '').trim();
-      const nextVal = appendAccumulatedText(prev, mergedText);
-      scriptDraft.material = nextVal;
-      if ($('material')) $('material').value = nextVal;
-      if ($('materialFileHint')) $('materialFileHint').textContent = `已从历史记录载入：${names.join('、')}`;
     } else if (targetKind === 'rules') {
       scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
       names.forEach(n => {

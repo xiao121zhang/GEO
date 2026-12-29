@@ -9,10 +9,13 @@ import threading
 import config
 from app.core.auth import hash_password
 from app.core.storage_migrations import (
+    _compute_run_backfill_counts,
     _format_dt,
     _migrate_geo_questions_mysql,
     _migrate_geo_questions_sqlite,
     _migrate_mysql_task_isolation,
+    _migrate_rule_analysis_runs_mysql,
+    _migrate_rule_analysis_runs_sqlite,
     _now_str,
 )
 from app.core.task_scope import DEFAULT_TASK_ID, normalize_task_id
@@ -190,117 +193,29 @@ def init_db(force: bool = False) -> None:
         targets.add(target)
 
 
-def _ensure_default_admin_mysql(cur) -> None:
-    cur.execute("SELECT id FROM geo_users WHERE username = %s", (config.ADMIN_USERNAME,))
-    if not cur.fetchone():
+def _ensure_default_admin_row(executor, placeholder: str) -> None:
+    row = executor.execute(
+        f"SELECT id FROM geo_users WHERE username = {placeholder}",
+        (config.ADMIN_USERNAME,),
+    )
+    exists = executor.fetchone() if hasattr(executor, "fetchone") else row.fetchone()
+    if not exists:
         now = _now_str()
-        cur.execute(
-            """
+        executor.execute(
+            f"""
             INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
-            VALUES (%s, %s, 'admin', 1, %s, %s)
+            VALUES ({placeholder}, {placeholder}, 'admin', 1, {placeholder}, {placeholder})
             """,
             (config.ADMIN_USERNAME, hash_password(config.ADMIN_PASSWORD), now, now),
         )
+
+
+def _ensure_default_admin_mysql(cur) -> None:
+    _ensure_default_admin_row(cur, "%s")
 
 
 def _ensure_default_admin_sqlite(conn) -> None:
-    row = conn.execute("SELECT id FROM geo_users WHERE username = ?", (config.ADMIN_USERNAME,)).fetchone()
-    if not row:
-        now = _now_str()
-        conn.execute(
-            """
-            INSERT INTO geo_users (username, password_hash, role, is_active, created_at, updated_at)
-            VALUES (?, ?, 'admin', 1, ?, ?)
-            """,
-            (config.ADMIN_USERNAME, hash_password(config.ADMIN_PASSWORD), now, now),
-        )
-
-
-def _compute_run_backfill_counts(result_json: str | dict | None) -> tuple[int, int]:
-    """从已有 result_json 计算 (usable_rule_count, incomplete_videos)，用于无损增量迁移回填。"""
-    data = _parse_json_field(result_json, {})
-    if not isinstance(data, dict):
-        return 0, 0
-    def objects(items):
-        if isinstance(items, list):
-            yield from (item for item in items if isinstance(item, dict))
-
-    usable = sum(1 for group in objects(data.get('groups'))
-                 for key in ('common_rules', 'dynamic_rules') for _ in objects(group.get(key)))
-    counts = data.get('counts')
-    incomplete = sum(v.get('status') == 'incomplete' for v in objects(data.get('videos')))
-    if isinstance(counts, dict):
-        incomplete = max(incomplete, _snapshot_int(counts.get('incomplete_videos')))
-    return usable, incomplete
-
-
-def _snapshot_int(value) -> int:
-    text = str(value).strip()
-    return int(text) if text.isdecimal() and len(text) <= 9 else 0
-
-
-def _backfill_runs(cur, placeholder: str) -> None:
-    cur.execute('''
-        SELECT run_id, result_json FROM geo_rule_analysis_runs
-        WHERE scoring_version = 0 AND result_json IS NOT NULL
-    ''')
-    for row in cur.fetchall():
-        data = _parse_json_field(row['result_json'], {})
-        if not data:
-            continue
-        usable, incomplete = _compute_run_backfill_counts(data)
-        version = _snapshot_int(data.get('scoring_version'))
-        # MySQL ON UPDATE 会把迁移时间误记为完成时间，必须显式保留原值。
-        cur.execute('''
-            UPDATE geo_rule_analysis_runs SET
-                usable_rule_count = CASE WHEN usable_rule_count = 0 THEN ? ELSE usable_rule_count END,
-                incomplete_videos = CASE WHEN incomplete_videos = 0 THEN ? ELSE incomplete_videos END,
-                scoring_version = ?, updated_at = updated_at
-            WHERE run_id = ? AND scoring_version = 0
-              AND ((usable_rule_count = 0 AND ? > 0) OR (incomplete_videos = 0 AND ? > 0) OR ? > 0)
-        '''.replace('?', placeholder), (usable, incomplete, version, row['run_id'], usable, incomplete, version))
-
-
-def _migrate_rule_analysis_runs_mysql(cur) -> None:
-    """无损增量迁移 geo_rule_analysis_runs：补充 incomplete_videos / usable_rule_count 列、索引与历史回填。"""
-    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'incomplete_videos'")
-    if not cur.fetchone():
-        cur.execute(
-            "ALTER TABLE geo_rule_analysis_runs "
-            "ADD COLUMN incomplete_videos INT NOT NULL DEFAULT 0 COMMENT '部分解析独立视频数' AFTER parsed_videos"
-        )
-    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'usable_rule_count'")
-    if not cur.fetchone():
-        cur.execute(
-            "ALTER TABLE geo_rule_analysis_runs "
-            "ADD COLUMN usable_rule_count INT NOT NULL DEFAULT 0 COMMENT '通过校验的有效共性规则数' AFTER missing_media_count"
-        )
-    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'scoring_version'")
-    if not cur.fetchone():
-        cur.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN scoring_version INT NOT NULL DEFAULT 0")
-    cur.execute("SHOW INDEX FROM geo_rule_analysis_runs WHERE Key_name = 'idx_geo_ra_latest_v2'")
-    if not cur.fetchone():
-        cur.execute(
-            "CREATE INDEX idx_geo_ra_latest_v2 "
-            "ON geo_rule_analysis_runs (user_id, task_id, source_mode, status, scoring_version, updated_at, run_id)"
-        )
-    _backfill_runs(cur, '%s')
-
-
-def _migrate_rule_analysis_runs_sqlite(conn) -> None:
-    """无损增量迁移 SQLite geo_rule_analysis_runs：补充 incomplete_videos / usable_rule_count 列、索引与历史回填。"""
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_analysis_runs)").fetchall()}
-    if "incomplete_videos" not in cols:
-        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN incomplete_videos INTEGER NOT NULL DEFAULT 0")
-    if "usable_rule_count" not in cols:
-        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN usable_rule_count INTEGER NOT NULL DEFAULT 0")
-    if 'scoring_version' not in cols:
-        conn.execute('ALTER TABLE geo_rule_analysis_runs ADD COLUMN scoring_version INTEGER NOT NULL DEFAULT 0')
-    conn.execute('''
-        CREATE INDEX IF NOT EXISTS idx_geo_ra_latest_v2
-            ON geo_rule_analysis_runs(user_id, task_id, source_mode, status, scoring_version, updated_at, run_id)
-    ''')
-    _backfill_runs(conn.cursor(), '?')
+    _ensure_default_admin_row(conn, "?")
 
 
 def _init_db_once() -> None:

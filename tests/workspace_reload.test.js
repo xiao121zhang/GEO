@@ -125,3 +125,33 @@ test('reload displays completed video report without restoring blob URLs or busy
   assert.equal(next.run('diagState.shotBusy'), false);
   assert.match(next.nodes.app.innerHTML, /GEO 视频诊断结果/);
 });
+
+test('editing script after diagnosis preserves existing review until re-diagnosis', async () => {
+  const { load } = tab();
+  const pageTab = await load({
+    items: [{ rule: '新规则', loc: '第1行', line_start: 1, line_end: 1, ok: true, status: 'pass', why: '已达标', advice: '' }],
+    model: 'deepseek-flash'
+  });
+  pageTab.run(`
+    go(5);
+    diagState.scriptText = '初版脚本内容';
+    diagState.scriptReview = [{ rule: '标题长度', loc: '第1行', line_start: 1, line_end: 1, ok: false, status: 'issue', why: '偏长', advice: '缩短至20字以内' }];
+    diagState.scriptVersion = 1;
+    diagState.scriptDirty = false;
+    render();
+    onDiagDraftInput('修改后的脚本内容1');
+    onDiagDraftInput('修改后的脚本内容2');
+  `);
+  assert.equal(pageTab.run('diagState.scriptReview.length'), 1);
+  assert.equal(pageTab.run('diagState.scriptReview[0].rule'), '标题长度');
+  assert.equal(pageTab.run('diagState.scriptDirty'), true);
+  assert.equal(pageTab.run('diagState.scriptVersion'), 2);
+  assert.match(pageTab.nodes.reviewPanel.innerHTML, /标题长度/);
+  assert.match(pageTab.nodes.reviewPanel.innerHTML, /保留上一版诊断结果/);
+  assert.match(pageTab.nodes.diagRunBtn.innerHTML, /重新诊断/);
+
+  await pageTab.run('runScriptDiagnosis()');
+  assert.equal(pageTab.run('diagState.scriptDirty'), false);
+  assert.equal(pageTab.run('diagState.scriptReview[0].rule'), '新规则');
+  assert.match(pageTab.nodes.app.innerHTML, /V2 · 已诊断/);
+});

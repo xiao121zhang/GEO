@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Callable
 
@@ -35,7 +36,46 @@ logger = logging.getLogger(__name__)
 _DEEPSEEK_FAIL_STREAK = 0
 _DEEPSEEK_COOLDOWN_UNTIL = 0.0
 
+# 进程级同步多模态 OpenAI 客户端连接池（供 PDF 多页并发与图片解析线程复用 TLS 连接）
+_SYNC_VISION_CLIENTS: dict[tuple[str, str], Any] = {}
+_SYNC_VISION_LOCK = threading.Lock()
+
 TRANSIENT_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def call_sync_vision_chat(
+    provider_cfg: dict[str, str],
+    system_prompt: str,
+    user_content: list[dict[str, Any]],
+) -> str:
+    """同步调用多模态视觉模型（复用连接池并自动剥离 Markdown 代码块围栏）。"""
+    from openai import OpenAI
+
+    base_url = provider_cfg["base_url"].rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        base_url = base_url[: -len("/chat/completions")]
+
+    key = (base_url, provider_cfg["api_key"])
+    with _SYNC_VISION_LOCK:
+        client = _SYNC_VISION_CLIENTS.get(key)
+        if client is None:
+            client = OpenAI(
+                api_key=provider_cfg["api_key"],
+                base_url=base_url,
+                timeout=90.0,
+                max_retries=1,
+            )
+            _SYNC_VISION_CLIENTS[key] = client
+
+    completion = client.chat.completions.create(
+        model=provider_cfg["model"],
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        temperature=0.0,
+    )
+    return _strip_json_fences(completion.choices[0].message.content or "")
 
 
 class AuditModelError(RuntimeError):
@@ -521,40 +561,54 @@ async def complete_model_async(
             failure_stage = "model_client"
             started = time.perf_counter()
             try:
-                async with model_slot():
-                    remaining = remaining_budget()
-                    attempt_timeout = min(req_timeout, remaining) if remaining is not None else req_timeout
-                    attempt_deadline = time.monotonic() + attempt_timeout if remaining is not None else None
-                    async with AsyncOpenAI(
-                        api_key=cfg["api_key"],
-                        base_url=base_url,
-                        timeout=attempt_timeout,
-                        max_retries=0,
-                    ) as client:
-                        failure_stage = None  # SDK 调用异常已由 model_request 记录。
-                        try:
-                            resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
-                        except Exception as inner_exc:
-                            # 兼容部分 OpenAI 兼容网关不支持 extra_body(thinking/enable_search) 或 tools(web_search) 的情况
-                            inner_msg = str(inner_exc).lower()
-                            if not force_web_search and (extra_body or search_tools) and any(
-                                k in inner_msg for k in ("thinking", "extra", "tool", "search", "unsupported")
-                            ):
-                                count_metric("retries")
-                                count_metric("unsupported_params")
-                                kwargs.pop("tools", None)
-                                kwargs.pop("extra_body", None)
-                                if search_requested:
-                                    count_metric('search_disabled_retry')
-                                search_requested = False
-                                resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
-                            else:
-                                raise
+                resp = None
+                for provider_try in range(2):
+                    failure_stage = "model_client"
+                    try:
+                        async with model_slot():
+                            remaining = remaining_budget()
+                            attempt_timeout = min(req_timeout, remaining) if remaining is not None else req_timeout
+                            attempt_deadline = time.monotonic() + attempt_timeout if remaining is not None else None
+                            async with AsyncOpenAI(
+                                api_key=cfg["api_key"],
+                                base_url=base_url,
+                                timeout=attempt_timeout,
+                                max_retries=0,
+                            ) as client:
+                                failure_stage = None  # SDK 调用异常已由 model_request 记录。
+                                try:
+                                    resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
+                                except Exception as inner_exc:
+                                    inner_msg = str(inner_exc).lower()
+                                    if not force_web_search and (extra_body or search_tools) and any(
+                                        k in inner_msg for k in ("thinking", "extra", "tool", "search", "unsupported")
+                                    ):
+                                        count_metric("retries")
+                                        count_metric("unsupported_params")
+                                        kwargs.pop("tools", None)
+                                        kwargs.pop("extra_body", None)
+                                        if search_requested:
+                                            count_metric("search_disabled_retry")
+                                        search_requested = False
+                                        resp = await _send(client, kwargs, f"{provider}:{model}", attempt_deadline)
+                                    else:
+                                        raise
+                        break
+                    except Exception as retry_cand_exc:
+                        _, cand_status, _ = _extract_error_meta(retry_cand_exc)
+                        rem = remaining_budget()
+                        # 仅对服务端瞬时 5xx 做 1 次快速同模型自愈重试（0.4s），避免偶发 500 盲切慢速备选模型
+                        if provider_try == 0 and cand_status in {500, 502, 503, 504} and (rem is None or rem > 20.0):
+                            count_metric("retries")
+                            await asyncio.sleep(0.4)
+                            continue
+                        raise
 
                 failure_stage = "model_response"
                 choice = resp.choices[0]
+                msg_obj = getattr(choice, "message", None)
                 finish_reason = getattr(choice, "finish_reason", None)
-                content = (choice.message.content or "").strip()
+                content = (getattr(msg_obj, "content", None) or "").strip()
                 _record_provider_outcome(provider, ok=True)
 
                 if search_requested:

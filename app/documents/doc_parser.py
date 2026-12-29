@@ -14,6 +14,7 @@ import time
 
 import config
 from app.core.call_log import count_metric, model_request
+from app.core.llm_client import call_sync_vision_chat
 from app.core.runtime import log_ref
 from app.documents.pdf_parser import extract_pdf_text
 from app.prompts.documents import IMAGE_VISION_SYSTEM_PROMPT, build_image_vision_user_text
@@ -210,39 +211,16 @@ def _extract_xls_text(data: bytes, filename: str) -> str:
 
 
 def _call_qwen_image_vision(provider_cfg: dict[str, str], image_data_url: str, filename: str) -> str:
-    """调用千问多模态模型（qwen3-vl-plus）解析参考图片内容。"""
-    from openai import OpenAI
-
-    base_url = provider_cfg["base_url"].rstrip("/")
-    if base_url.endswith("/chat/completions"):
-        base_url = base_url[: -len("/chat/completions")]
-
-    client = OpenAI(
-        api_key=provider_cfg["api_key"],
-        base_url=base_url,
-        timeout=90.0,
-        max_retries=1,
-    )
-    completion = client.chat.completions.create(
-        model=provider_cfg["model"],
-        messages=[
-            {"role": "system", "content": IMAGE_VISION_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": build_image_vision_user_text(filename)},
-                    {"type": "image_url", "image_url": {"url": image_data_url}},
-                ],
-            },
+    """调用千问多模态模型解析参考图片内容（统一复用 llm_client 同步连接池）。"""
+    raw = call_sync_vision_chat(
+        provider_cfg,
+        IMAGE_VISION_SYSTEM_PROMPT,
+        [
+            {"type": "text", "text": build_image_vision_user_text(filename)},
+            {"type": "image_url", "image_url": {"url": image_data_url}},
         ],
-        temperature=0.0,
     )
-    raw = (completion.choices[0].message.content or "").strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```[a-zA-Z]*\s*\n?", "", raw)
-        raw = re.sub(r"\n?```\s*$", "", raw)
-    raw = re.sub(r"<[^>]+>", "", raw)
-    return raw.strip()
+    return re.sub(r"<[^>]+>", "", raw).strip()
 
 
 def _extract_image_text(data: bytes, filename: str) -> str:

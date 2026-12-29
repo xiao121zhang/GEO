@@ -48,6 +48,7 @@ function loadScriptDiagHistory(idx) {
   diagState.scriptIndex = -1;
   diagState.scriptText = rec.script_text || '';
   diagState.scriptVersion = 1;
+  diagState.scriptDirty = false;
   diagState.scriptApproved = false;
   diagState.scriptReview = Array.isArray(rec.items) ? rec.items : [];
   diagState.scriptMeta = null;

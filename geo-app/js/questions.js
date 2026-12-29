@@ -337,8 +337,8 @@ function qGenerate() {
   if (!qReady('ai')) return;
   qDrawer('✦ AI 智能生成', `<div style="display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:14px"><div><label for="recommendType">提问词类型</label><select id="recommendType" style="width:100%"><option value="generic">通用提问词　·　不含品牌及型号</option><option value="brand">品牌定向提问词　·　包含 ${esc(state.brand)}</option></select></div>
     <div><label for="recommendCount">提问词数量</label><select id="recommendCount" style="width:100%">${Q_COUNTS.map(n => `<option value="${n}">${n} 个</option>`).join('')}</select></div></div>
-    <label for="material">产品资料 *</label><small class="qHintLine">上传文件（支持一次选择多篇累加）或直接填写，也可从历史记录载入。</small>
-    <div class="file-upload-row" style="margin-top:6px"><label class="upload" style="flex:1;margin:0" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="qDropMaterial(event,this)">↑　上传产品资料（支持多选 PDF / Word / Excel / TXT / 图片）<input hidden type="file" multiple id="materialFile" accept="${Q_MATERIAL_ACCEPT}" onchange="qUpload(this)"></label><button type="button" class="btn-history-file" onclick="openDocHistoryModal('question_material')">历史记录</button></div><small id="materialFileHint" class="qHintLine"></small>
+    <label for="material">产品资料 *</label><small class="qHintLine">上传文件（支持一次选择多篇累加）或直接填写。</small>
+    <label class="upload" ondragenter="onFileDragOver(event,this)" ondragover="onFileDragOver(event,this)" ondragleave="onFileDragLeave(event,this)" ondrop="qDropMaterial(event,this)">↑　上传产品资料（支持多选 PDF / Word / Excel / TXT / 图片）<input hidden type="file" multiple id="materialFile" accept="${Q_MATERIAL_ACCEPT}" onchange="qUpload(this)"></label><small id="materialFileHint" class="qHintLine"></small>
     <textarea id="material" class="qMaterialBox" rows="6" placeholder="上传或填写产品卖点、使用场景、目标人群等">${esc(state.questionMaterial ?? scriptDraft.material)}</textarea><div class="qSaveRow"><button class="link" id="qSaveInfo" onclick="qSaveMaterial()">保存产品资料</button></div>`, '生成并加入清单　→', qGenerateAndSave);
   $('recommendType').value = recommendType;
   $('recommendCount').value = recommendCount;

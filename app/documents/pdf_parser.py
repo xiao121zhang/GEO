@@ -21,6 +21,7 @@ from contextvars import copy_context
 
 import config
 from app.core.call_log import call_batch, count_metric, model_request, record_failure
+from app.core.llm_client import call_sync_vision_chat
 from app.core.runtime import atomic_write_text, log_ref
 from app.documents.reference_integrity import (
     prefer_native_specifications,
@@ -40,9 +41,6 @@ _PDF_INFLIGHT: dict[str, threading.Event] = {}
 _PDF_CACHE_LOCK = threading.Lock()
 # PDFium 底层 C 库非线程安全，全进程内所有 pdfium 打开/取页/渲染操作必须串行加锁
 _PDFIUM_LOCK = threading.Lock()
-# 复用同步 OpenAI 客户端连接池，避免多页 PDF 视觉并发每页重复 TLS 握手
-_VISION_CLIENTS: dict[tuple[str, str], object] = {}
-_VISION_CLIENTS_LOCK = threading.Lock()
 
 
 def _pdf_cache_key(file_hash: str) -> str:
@@ -61,23 +59,6 @@ def _pdf_disk_cache_path(cache_key: str) -> "Path":
     d = Path(config.DATA_DIR) / "pdf_cache"
     d.mkdir(parents=True, exist_ok=True)
     return d / f"pdf-{cache_key}.txt"
-
-
-def _get_vision_client(base_url: str, api_key: str):
-    from openai import OpenAI
-
-    key = (base_url, api_key)
-    with _VISION_CLIENTS_LOCK:
-        client = _VISION_CLIENTS.get(key)
-        if client is None:
-            client = OpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=90.0,
-                max_retries=1,
-            )
-            _VISION_CLIENTS[key] = client
-        return client
 
 
 def clear_pdf_cache() -> None:
@@ -563,30 +544,11 @@ def _render_page_images(pdfium_doc, page_idx: int, level: int) -> list[str]:
 
 
 def _call_vision_model(provider_cfg: dict[str, str], image_urls: list[str], page_num: int, level: int) -> str:
-    """调用千问多模态模型（qwen3-vl-plus）将页面图片转写为 Markdown（复用连接池）。"""
-    base_url = provider_cfg["base_url"].rstrip("/")
-    if base_url.endswith("/chat/completions"):
-        base_url = base_url[: -len("/chat/completions")]
-
-    client = _get_vision_client(base_url, provider_cfg["api_key"])
-    hint = build_pdf_page_vision_hint(page_num, level)
-    user_content: list[dict] = [{"type": "text", "text": hint}]
+    """调用千问多模态模型将页面图片转写为 Markdown（统一复用 llm_client 同步连接池）。"""
+    user_content: list[dict] = [{"type": "text", "text": build_pdf_page_vision_hint(page_num, level)}]
     for url in image_urls:
         user_content.append({"type": "image_url", "image_url": {"url": url}})
-
-    completion = client.chat.completions.create(
-        model=provider_cfg["model"],
-        messages=[
-            {"role": "system", "content": PDF_VISION_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=0.0,
-    )
-    raw = (completion.choices[0].message.content or "").strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```[a-zA-Z]*\s*\n?", "", raw)
-        raw = re.sub(r"\n?```\s*$", "", raw)
-    return raw.strip()
+    return call_sync_vision_chat(provider_cfg, PDF_VISION_SYSTEM_PROMPT, user_content)
 
 
 def _transcribe_page_with_vision(

@@ -127,6 +127,7 @@ function loadHistoryScript(idx) {
     diagState.scriptIndex = 0;
     diagState.scriptText = item.content || '';
     diagState.scriptVersion = 1;
+    diagState.scriptDirty = false;
     diagState.scriptApproved = false;
     diagState.scriptReview = null;
     diagState.shotItems = [];

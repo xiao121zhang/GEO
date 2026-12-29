@@ -133,6 +133,28 @@ def _is_main_product_duplicate(brand: str, model: str, ref_key: str, anchor: dic
     return False
 
 
+def extract_main_product_profile(raw: str) -> str:
+    """从竞品匹配响应 JSON 中提取顺带补齐的主推产品公开画像（供主推资料极简时补全信息对称度）。"""
+    payload = _extract_json_payload(raw)
+    if not isinstance(payload, dict) or not isinstance(payload.get("main_product"), dict):
+        return ""
+    mp = payload["main_product"]
+    mp_brand = _text(mp.get("brand"))
+    mp_raw_model = _text(mp.get("model") or mp.get("product_name") or mp.get("name"))
+    mp_model = mp_raw_model.removeprefix(mp_brand).strip() if mp_brand else mp_raw_model
+    mp_name = f"{mp_brand} {mp_model}".strip()
+    mp_pos = _text(mp.get("positioning"))
+    mp_specs, _, _ = _extract_spec_list(mp)
+    if not mp_name or not (mp_pos or mp_specs):
+        return ""
+    mp_lines = [f"产品名称：{mp_name}"]
+    if mp_pos:
+        mp_lines.append(f"- 核心定位与适用人群：{mp_pos}")
+    if mp_specs:
+        mp_lines.append(f"- 公开特征与亮点：{'；'.join(mp_specs[:5])}")
+    return "\n".join(mp_lines)
+
+
 def parse_competitors(
     raw: str,
     reference: str,

@@ -4,6 +4,7 @@ function openScriptInDiagnosis(idx) {
   diagState.scriptIndex = idx;
   diagState.scriptText = item.text || '';
   diagState.scriptVersion = 1;
+  diagState.scriptDirty = false;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
   diagState.scriptMeta = null;
@@ -27,6 +28,7 @@ function selectDiagnosisScript(val) {
     diagState.scriptText = '';
   }
   diagState.scriptVersion = 1;
+  diagState.scriptDirty = false;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
   diagState.scriptMeta = null;
@@ -40,28 +42,31 @@ function selectDiagnosisScript(val) {
 function onDiagDraftInput(val) {
   if (diagState.scriptApproved) return;
   diagState.scriptText = val;
-  diagState.scriptMeta = null;
   diagState.videoMeta = null;
   diagState.videoReview = null;
   diagState.videoCoverage = null;
   if (diagState.scriptIndex >= 0 && state.scripts[diagState.scriptIndex]) {
     state.scripts[diagState.scriptIndex].text = val;
   }
-  let clearedReview = false;
-  if (diagState.scriptReview) {
+  let markedDirty = false;
+  if (diagState.scriptReview && !diagState.scriptDirty) {
     diagState.scriptVersion += 1;
-    diagState.scriptReview = null;
-    clearedReview = true;
+    diagState.scriptDirty = true;
+    markedDirty = true;
   }
   if ($('diagCountText')) $('diagCountText').textContent = val.trim().length + ' 字';
-  if ($('diagVersionTag')) $('diagVersionTag').textContent = `V${diagState.scriptVersion} · 待诊断`;
+  if ($('diagVersionTag')) {
+    $('diagVersionTag').textContent = diagState.scriptReview
+      ? `V${diagState.scriptVersion} · 已修改，待重新诊断`
+      : `V${diagState.scriptVersion} · 待诊断`;
+  }
   if ($('diagApproveBtn')) $('diagApproveBtn').disabled = !val.trim() || diagState.scriptBusy;
-  if (clearedReview) {
+  if (markedDirty) {
     if ($('reviewPanel')) $('reviewPanel').innerHTML = renderScriptReviewPanel();
     const runBtn = $('diagRunBtn');
     if (runBtn) {
       runBtn.className = 'primary';
-      runBtn.innerHTML = `${icon('refresh')} 开始脚本诊断`;
+      runBtn.innerHTML = `${icon('refresh')} 重新诊断`;
     }
   }
 }
@@ -97,7 +102,13 @@ function renderScriptDiagnosisPage() {
   const leftPanel = `<section class="card manuscript"><div class="row between panelHead"><h2>${icon('edit')} ${
     diagState.scriptApproved ? '定稿脚本' : '脚本原文'
   }</h2><span class="tag ${diagState.scriptApproved ? 'green' : ''}" id="diagVersionTag">V${diagState.scriptVersion} · ${
-    diagState.scriptApproved ? '已定稿' : diagState.scriptReview ? '已诊断' : '待诊断'
+    diagState.scriptApproved
+      ? '已定稿'
+      : diagState.scriptReview
+      ? diagState.scriptDirty
+        ? '已修改，待重新诊断'
+        : '已诊断'
+      : '待诊断'
   }</span></div><textarea id="diagDraft" placeholder="在此粘贴需要诊断的短视频脚本，或在「脚本生成」页生成后一键带入…" oninput="onDiagDraftInput(this.value)" ${
     diagState.scriptApproved ? 'readonly' : ''
   }>${esc(diagState.scriptText)}</textarea><div class="row between editorFoot"><span id="diagCountText" class="muted small">${
@@ -113,7 +124,7 @@ function renderScriptDiagnosisPage() {
   }</span><div class="row">${
     diagState.scriptApproved
       ? '<button onclick="unlockDiagScript()">修改定稿</button><button class="primary" onclick="go(6)">进入视频诊断 →</button>'
-      : `<button id="diagRunBtn" class="${diagState.scriptReview ? '' : 'primary'}" onclick="runScriptDiagnosis()" ${
+      : `<button id="diagRunBtn" class="${!diagState.scriptReview || diagState.scriptDirty ? 'primary' : ''}" onclick="runScriptDiagnosis()" ${
           diagState.scriptBusy ? 'disabled' : ''
         }>${icon('refresh')} ${
           diagState.scriptBusy ? '诊断中…' : diagState.scriptReview ? '重新诊断' : '开始脚本诊断'
@@ -153,10 +164,13 @@ function renderScriptReviewPanel() {
   const { issues, optionals, unverifiables, passed } = summarizeDiagCounts(rows);
   const visible = rows.filter(r => !diagState.onlyIssuesScript || getScriptItemStatus(r) === 'issue');
   const meta = diagState.scriptMeta || {};
+  const dirtyNotice = diagState.scriptDirty
+    ? '<div class="notice" style="margin:8px 0">脚本内容已修改，当前保留上一版诊断结果供对照；修改完成后点击下方「重新诊断」即可生成最新结果。</div>'
+    : '';
   const metaNotice = meta.save_warning
     ? `<div class="notice" style="margin:8px 0">${esc(meta.save_warning)}</div>`
     : '';
-  return `${metaNotice}<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
+  return `${dirtyNotice}${metaNotice}<div class="panelHead row between"><h2>${icon('doc')} GEO 诊断结果</h2><div class="row"><button class="link" onclick="copyText(buildDiagMarkdown(false))">${icon(
     'copy'
   )} 复制 Markdown</button><button class="link" onclick="download('GEO_脚本诊断报告.md', buildDiagMarkdown(false))">${icon(
     'collect'
@@ -208,6 +222,7 @@ async function runScriptDiagnosis() {
       throw new Error(data.error || `诊断失败（HTTP ${resp.status}）`);
     }
     diagState.scriptReview = data.items || [];
+    diagState.scriptDirty = false;
     diagState.scriptMeta = {
       status: data.status || 'ok',
       saved: data.saved !== false,

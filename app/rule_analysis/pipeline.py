@@ -157,13 +157,18 @@ async def submit_rule_analysis_run_async(
 
 
 async def _heartbeat_loop(run_id: str, stopped: asyncio.Event) -> None:
+    fail_count = 0
+    last_err = ""
     while not stopped.is_set():
         await asyncio.sleep(HEARTBEAT_INTERVAL_SEC)
         try:
             if not await asyncio.to_thread(touch_run_heartbeat, run_id):
                 stopped.set()
-        except Exception:
-            logger.exception("规则分析心跳更新失败，下轮重试: run_id=%s", run_id)
+        except Exception as exc:
+            fail_count += 1
+            last_err = type(exc).__name__
+    if fail_count:
+        logger.warning("规则分析心跳更新累计异常: run_id=%s failed_ticks=%d last_type=%s", run_id, fail_count, last_err)
 
 
 async def execute_rule_analysis_run_async(

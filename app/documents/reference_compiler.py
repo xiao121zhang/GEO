@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 REFERENCE_COMPILER_VERSION = 8
 REFERENCE_COMPILE_TIMEOUT_SEC = 28.0
 MIN_REFERENCE_COMPILE_CHARS = 350
-SCRIPT_GEN_REFERENCE_COMPILE_CHARS = 2500
+SCRIPT_GEN_REFERENCE_COMPILE_CHARS = 5000
 MAX_REFERENCE_COMPILE_CHARS = 24000
 
 _RESTRICTED_LINE_RE = re.compile(
@@ -60,6 +60,47 @@ def _ref_cache_dir() -> Path:
     d = config.DATA_DIR / "reference_cache"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _strip_restricted_food_claims(obj: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """对食品/膳食类提纯结果中偶发残留的受限疾病指标升降句或内联冲突备注原地剥离，避免触发 18s 整包重跑。"""
+    if not isinstance(obj, dict):
+        return obj, False
+    cat = str(obj.get("category") or "")
+    is_food = any(k in cat for k in ("食品", "膳食", "营养", "保健", "奶粉", "饮料", "饮品"))
+    changed = False
+    out = obj.copy()
+    restricted = list(out.get("restricted_claims") or []) if isinstance(out.get("restricted_claims"), list) else []
+
+    raw_facts = out.get("product_facts")
+    if isinstance(raw_facts, list):
+        kept_facts = []
+        for item in raw_facts:
+            ftext = str(item.get("fact") if isinstance(item, dict) else item)
+            if (is_food and _RESTRICTED_LINE_RE.search(ftext)) or _INLINE_CONFLICT_LEAK_RE.search(ftext):
+                changed = True
+                if is_food and _RESTRICTED_LINE_RE.search(ftext) and "个人疾病指标变化案例（已自动脱敏）" not in restricted:
+                    restricted.append("个人疾病指标变化案例（已自动脱敏）")
+                continue
+            kept_facts.append(item)
+        # 仅在剥离后仍有有效事实时原地替换；若全部为空则交由 _validate_compiled_reference 正常拦截
+        if kept_facts:
+            out["product_facts"] = kept_facts
+
+    if is_food and isinstance(out.get("core_selling_points"), list):
+        kept_sp = []
+        for sp in out["core_selling_points"]:
+            if _RESTRICTED_LINE_RE.search(str(sp)):
+                changed = True
+                if "个人疾病指标变化案例（已自动脱敏）" not in restricted:
+                    restricted.append("个人疾病指标变化案例（已自动脱敏）")
+                continue
+            kept_sp.append(sp)
+        out["core_selling_points"] = kept_sp
+
+    if changed:
+        out["restricted_claims"] = restricted
+    return out, changed
 
 
 def _isolate_disputed_claims(obj: dict[str, Any], source_text: str) -> dict[str, Any]:
@@ -298,10 +339,13 @@ async def compile_reference_async(
         known_conflicts: list[str] = []
         isolated = False
 
+        last_raw_candidate: dict[str, Any] | None = None
+
         def validate(data: dict[str, Any]) -> list[str]:
-            nonlocal isolated
+            nonlocal isolated, last_raw_candidate
             if not isinstance(data, dict):
                 return ["返回结果必须是 JSON 对象"]
+            last_raw_candidate = copy.deepcopy(data)
             conflicts = data.get("conflicts") or []
             if not isinstance(conflicts, list) or not all(isinstance(c, str) for c in conflicts):
                 return ["conflicts 必须为字符串数组"]
@@ -390,6 +434,21 @@ async def compile_reference_async(
             )
             return result
         except Exception:
+            # 若 1 轮修复后仅因残留单条受限健康指标句未过校验，由程序原地剥离该句并保留其余已提纯事实，避免整包丢弃退回 1.2 万字原文
+            if last_raw_candidate is not None:
+                stripped_cand, had_rest = _strip_restricted_food_claims(last_raw_candidate)
+                if had_rest:
+                    cleaned_cand = _isolate_disputed_claims(stripped_cand, compile_input)
+                    if not _validate_compiled_reference(cleaned_cand, source_text=compile_input, skip_disputed_check=True):
+                        logger.info("参考资料提纯修复轮后原地剥离残留受限指标表述，保留 %d 条产品事实", len(cleaned_cand["product_facts"]))
+                        return {
+                            "status": "partial",
+                            "version": REFERENCE_COMPILER_VERSION,
+                            "model": primary_model,
+                            "data": cleaned_cand,
+                            "warnings": ["已自动剥离受限的个人疾病指标变化表述，保留其余客观产品事实"],
+                            "prompt_text": format_compiled_reference_for_prompt(cleaned_cand, source_text=compile_input),
+                        }
             logger.exception("参考资料提纯失败: key=%s chars=%d", cache_key, len(raw))
             logger.info("参考资料提纯完成: status=degraded fallback=sanitized")
             fallback = sanitized_raw

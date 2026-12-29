@@ -292,3 +292,113 @@ def _migrate_geo_questions_sqlite(conn) -> None:
                 entry["updated_at"],
             ),
         )
+
+
+def _parse_json_obj(val) -> dict:
+    if isinstance(val, dict):
+        return val
+    if not val:
+        return {}
+    try:
+        parsed = json.loads(val) if isinstance(val, str) else val
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _snapshot_int(value) -> int:
+    text = str(value).strip()
+    return int(text) if text.isdecimal() and len(text) <= 9 else 0
+
+
+def _compute_run_backfill_counts(result_json: str | dict | None) -> tuple[int, int]:
+    """从已有 result_json 计算 (usable_rule_count, incomplete_videos)，用于无损增量迁移回填。"""
+    data = _parse_json_obj(result_json)
+    if not data:
+        return 0, 0
+
+    def objects(items):
+        if isinstance(items, list):
+            yield from (item for item in items if isinstance(item, dict))
+
+    usable = sum(
+        1
+        for group in objects(data.get("groups"))
+        for key in ("common_rules", "dynamic_rules")
+        for _ in objects(group.get(key))
+    )
+    counts = data.get("counts")
+    incomplete = sum(v.get("status") == "incomplete" for v in objects(data.get("videos")))
+    if isinstance(counts, dict):
+        incomplete = max(incomplete, _snapshot_int(counts.get("incomplete_videos")))
+    return usable, incomplete
+
+
+def _backfill_runs(cur, placeholder: str) -> None:
+    cur.execute(
+        """
+        SELECT run_id, result_json FROM geo_rule_analysis_runs
+        WHERE scoring_version = 0 AND result_json IS NOT NULL
+        """
+    )
+    for row in cur.fetchall():
+        data = _parse_json_obj(row["result_json"])
+        if not data:
+            continue
+        usable, incomplete = _compute_run_backfill_counts(data)
+        version = _snapshot_int(data.get("scoring_version"))
+        cur.execute(
+            """
+            UPDATE geo_rule_analysis_runs SET
+                usable_rule_count = CASE WHEN usable_rule_count = 0 THEN ? ELSE usable_rule_count END,
+                incomplete_videos = CASE WHEN incomplete_videos = 0 THEN ? ELSE incomplete_videos END,
+                scoring_version = ?, updated_at = updated_at
+            WHERE run_id = ? AND scoring_version = 0
+              AND ((usable_rule_count = 0 AND ? > 0) OR (incomplete_videos = 0 AND ? > 0) OR ? > 0)
+            """.replace("?", placeholder),
+            (usable, incomplete, version, row["run_id"], usable, incomplete, version),
+        )
+
+
+def _migrate_rule_analysis_runs_mysql(cur) -> None:
+    """无损增量迁移 MySQL geo_rule_analysis_runs：补充列、索引与历史回填。"""
+    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'incomplete_videos'")
+    if not cur.fetchone():
+        cur.execute(
+            "ALTER TABLE geo_rule_analysis_runs "
+            "ADD COLUMN incomplete_videos INT NOT NULL DEFAULT 0 COMMENT '部分解析独立视频数' AFTER parsed_videos"
+        )
+    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'usable_rule_count'")
+    if not cur.fetchone():
+        cur.execute(
+            "ALTER TABLE geo_rule_analysis_runs "
+            "ADD COLUMN usable_rule_count INT NOT NULL DEFAULT 0 COMMENT '通过校验的有效共性规则数' AFTER missing_media_count"
+        )
+    cur.execute("SHOW COLUMNS FROM geo_rule_analysis_runs LIKE 'scoring_version'")
+    if not cur.fetchone():
+        cur.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN scoring_version INT NOT NULL DEFAULT 0")
+    cur.execute("SHOW INDEX FROM geo_rule_analysis_runs WHERE Key_name = 'idx_geo_ra_latest_v2'")
+    if not cur.fetchone():
+        cur.execute(
+            "CREATE INDEX idx_geo_ra_latest_v2 "
+            "ON geo_rule_analysis_runs (user_id, task_id, source_mode, status, scoring_version, updated_at, run_id)"
+        )
+    _backfill_runs(cur, "%s")
+
+
+def _migrate_rule_analysis_runs_sqlite(conn) -> None:
+    """无损增量迁移 SQLite geo_rule_analysis_runs：补充列、索引与历史回填。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_analysis_runs)").fetchall()}
+    if "incomplete_videos" not in cols:
+        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN incomplete_videos INTEGER NOT NULL DEFAULT 0")
+    if "usable_rule_count" not in cols:
+        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN usable_rule_count INTEGER NOT NULL DEFAULT 0")
+    if "scoring_version" not in cols:
+        conn.execute("ALTER TABLE geo_rule_analysis_runs ADD COLUMN scoring_version INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_geo_ra_latest_v2
+            ON geo_rule_analysis_runs(user_id, task_id, source_mode, status, scoring_version, updated_at, run_id)
+        """
+    )
+    _backfill_runs(conn.cursor(), "?")

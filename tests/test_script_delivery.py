@@ -36,3 +36,25 @@ def test_comparison_checks_both_sides_and_all_numbered_models():
     assert comparison_names(ref, "framework_3") == []
     with pytest.raises(ValueError, match="竞品"):
         comparison_names("产品名称：晨风 A1\n【对比产品参考资料】\n1. **晨风 A1**", "framework_4")
+
+
+def test_headline_never_truncates_mid_model_or_mid_verb():
+    for raw_title in (
+        "iPhone17ProMax和三星S26怎么选？",
+        "iPhone17ProMax和三星S26Ultra怎么选？",
+        "iPhone 17 Pro Max和三星Galaxy S26 Ultra怎么选？",
+        "悠瑞安糖盾和万益蓝SHAPE100怎么选？",
+        "悠瑞安糖盾和万益蓝SHAPE100怎么？",
+    ):
+        h = compress_headline_to_20(raw_title)
+        assert 0 < len(h) <= 20, f"{raw_title} -> {h} (len={len(h)})"
+        assert not h.endswith("怎么？"), f"出现断词残句: {h}"
+        assert not h.endswith("S2？"), f"出现型号硬切: {h}"
+
+    # 即使模型初稿输出了断词残句“怎么？”，finalize_script 也必须拒绝并收敛为完整问句
+    broken_draft = "标题：\n悠瑞安糖盾和万益蓝SHAPE100怎么？\n\n发布文案与话题：\n悠瑞安糖盾和万益蓝SHAPE100怎么？\n#益生菌\n\n脚本正文：\n看重日常便携选悠瑞安糖盾。"
+    out = finalize_script(broken_draft, "", [], "framework_4")
+    title_line = [ln.strip() for ln in out.splitlines() if ln.strip()][1]
+    assert 0 < len(title_line) <= 20
+    assert not title_line.endswith("怎么？")
+    assert "怎么选" in title_line or "咋选" in title_line

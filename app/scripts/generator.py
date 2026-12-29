@@ -9,13 +9,11 @@ import json
 import logging
 import re
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
 import config
 from app.core.llm_client import AuditModelError, complete_model_async
-from app.core.call_log import ModelAttempt, call_batch, count_metric, model_request, record_failure
+from app.core.call_log import ModelAttempt, call_batch, record_failure
 from app.documents.doc_parser import MAX_DOC_CHARS, extract_document_text
 from app.scripts.delivery import (
     check_revision_needed,
@@ -23,6 +21,7 @@ from app.scripts.delivery import (
     comparison_names,
     extract_raw_sections,
     finalize_script,
+    is_complete_headline,
     needs_llm_headline_shrink,
 )
 from app.prompts.scripts import (
@@ -40,7 +39,7 @@ from app.prompts.scripts import (
 )
 from app.documents.reference_compiler import SCRIPT_GEN_REFERENCE_COMPILE_CHARS, compile_reference_async, sanitize_reference_text
 from app.documents.rule_compiler import format_rules_for_stage
-from app.core.runtime import get_doc_semaphore, get_llm_semaphore, get_request_id, track_event
+from app.core.runtime import get_doc_semaphore, get_request_id, track_event
 from app.core.storage import (
     list_rule_documents,
     normalize_user_id,
@@ -55,9 +54,10 @@ ALLOWED_DURATIONS = tuple(DURATION_WORD_BOUNDS)
 MIN_CUSTOM_DURATION_SEC = 5
 MAX_CUSTOM_DURATION_SEC = 1800
 ALLOWED_COUNTS = (1, 2, 3)
-# 脚本生成仅基于已提供参考资料（禁用联网与思考），单模型超时甜点值 25s，整批含降级上限 60s
-SCRIPT_MODEL_TIMEOUT_SEC = 25.0
-SCRIPT_GENERATION_DEADLINE_SEC = 60.0
+# 单模型超时提升至 38s、整批含降级上限 75s，兼顾简短资料联网补全与 Qwen 备选模型长稿生成
+SCRIPT_MODEL_TIMEOUT_SEC = 38.0
+SCRIPT_GENERATION_DEADLINE_SEC = 75.0
+BRIEF_REFERENCE_GROUNDING_CHARS = 200
 
 # 进程级脚本生成幂等去重表（防止同一用户短时间重复连点同一套输入）
 _SCRIPT_GEN_INFLIGHT: dict[str, asyncio.Task[dict]] = {}
@@ -235,171 +235,6 @@ def _merge_reference_with_info(
     return merged, truncated, truncate_info
 
 
-def _prepare_llm_request(
-    provider_cfg: dict[str, str],
-    user_prompt: str,
-) -> tuple[str, dict, bool]:
-    """统一构造脚本生成请求的 base_url、OpenAI kwargs（封闭参考资料源，不启用联网检索与思考模式）。"""
-    base_url = provider_cfg["base_url"].rstrip("/")
-    if base_url.endswith("/chat/completions"):
-        base_url = base_url[: -len("/chat/completions")]
-    kwargs: dict = {
-        "model": provider_cfg["model"],
-        "messages": [
-            {"role": "system", "content": SCRIPT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        "temperature": 0.7,
-    }
-    provider = (provider_cfg.get("provider") or "").lower()
-    model = (provider_cfg.get("model") or "").lower()
-    if provider == "deepseek":
-        kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-    elif provider == "dashscope" and ("qwen3" in model or "qwq" in model):
-        kwargs["extra_body"] = {"enable_thinking": False}
-    return base_url, kwargs, False
-
-
-def _is_unsupported_search_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(k in msg for k in ("tool", "search", "extra", "unsupported"))
-
-
-def _call_llm_script(
-    provider_cfg: dict[str, str],
-    target_question: str,
-    merged_reference: str,
-    requirements: str,
-    duration: str,
-    rules_list: list[str],
-    index: int,
-    total: int,
-    rule_docs: list[dict] | None = None,
-    script_type: str = "",
-) -> str:
-    user_prompt = build_script_user_prompt(
-        target_question=target_question,
-        merged_reference=merged_reference,
-        requirements=requirements,
-        duration=duration,
-        rules_list=rules_list,
-        index=index,
-        total=total,
-        rule_docs=rule_docs,
-        script_type=script_type,
-    )
-    base_url, kwargs, has_search = _prepare_llm_request(provider_cfg, user_prompt)
-
-    try:
-        from openai import OpenAI
-    except ImportError:
-        OpenAI = None
-
-    if OpenAI is not None:
-        client = OpenAI(
-            api_key=provider_cfg["api_key"],
-            base_url=base_url,
-            timeout=60.0,
-            max_retries=2,
-        )
-        try:
-            completion = client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            if has_search and _is_unsupported_search_error(exc):
-                count_metric("retries")
-                kwargs.pop("tools", None)
-                kwargs.pop("extra_body", None)
-                completion = client.chat.completions.create(**kwargs)
-            else:
-                raise
-        return completion.choices[0].message.content or ""
-
-    # 兜底：若未安装 openai SDK，退回标准库 urllib
-    payload = {k: v for k, v in kwargs.items() if k != "extra_body"}
-    if "extra_body" in kwargs:
-        payload.update(kwargs["extra_body"])
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {provider_cfg['api_key']}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data["choices"][0]["message"]["content"] or ""
-
-
-async def _call_llm_script_async(
-    provider_cfg: dict[str, str],
-    target_question: str,
-    merged_reference: str,
-    requirements: str,
-    duration: str,
-    rules_list: list[str],
-    index: int,
-    total: int,
-    rule_docs: list[dict] | None = None,
-    script_type: str = "",
-) -> str:
-    """异步调用大模型（优先 openai.AsyncOpenAI，未安装时回退线程池）。"""
-    user_prompt = build_script_user_prompt(
-        target_question=target_question,
-        merged_reference=merged_reference,
-        requirements=requirements,
-        duration=duration,
-        rules_list=rules_list,
-        index=index,
-        total=total,
-        rule_docs=rule_docs,
-        script_type=script_type,
-    )
-
-    try:
-        from openai import AsyncOpenAI
-    except ImportError:
-        AsyncOpenAI = None
-
-    if AsyncOpenAI is not None:
-        base_url, kwargs, has_search = _prepare_llm_request(provider_cfg, user_prompt)
-        async with AsyncOpenAI(
-            api_key=provider_cfg["api_key"],
-            base_url=base_url,
-            timeout=60.0,
-            max_retries=2,
-        ) as client:
-            try:
-                completion = await client.chat.completions.create(**kwargs)
-            except Exception as exc:
-                if has_search and _is_unsupported_search_error(exc):
-                    count_metric("retries")
-                    kwargs.pop("tools", None)
-                    kwargs.pop("extra_body", None)
-                    completion = await client.chat.completions.create(**kwargs)
-                else:
-                    raise
-        return completion.choices[0].message.content or ""
-
-    return await asyncio.to_thread(
-        _call_llm_script,
-        provider_cfg=provider_cfg,
-        target_question=target_question,
-        merged_reference=merged_reference,
-        requirements=requirements,
-        duration=duration,
-        rules_list=rules_list,
-        index=index,
-        total=total,
-        rule_docs=rule_docs,
-        script_type=script_type,
-    )
-
-
-_ORIG_CALL_LLM_ASYNC = _call_llm_script_async
-
-
 def _build_mock_script(
     target_question: str,
     merged_reference: str,
@@ -449,6 +284,75 @@ def _check_cross_version_similarity(scripts: list[dict]) -> list[tuple[int, int,
             if sim > 0.80:
                 overlaps.append((i + 1, j + 1, round(sim, 3)))
     return overlaps
+
+
+def _build_inflight_key(
+    *,
+    uid: str,
+    tid: str,
+    target_question: str,
+    merged_reference: str,
+    requirements: str,
+    duration: str,
+    script_type: str,
+    count: int,
+    rules_list: list[str],
+    rule_docs: list[dict],
+) -> str:
+    reference_digest = hashlib.sha256(merged_reference.encode("utf-8")).hexdigest()
+    rules_digest = hashlib.sha256(
+        json.dumps(
+            [{"filename": d.get("filename", ""), "content": d.get("markdown_text", "")} for d in rule_docs],
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    sig = hashlib.sha256(
+        json.dumps(
+            [uid, tid, target_question, reference_digest, requirements, duration, script_type, count, rules_list, rules_digest],
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    return f"{uid}:{tid}:{sig}"
+
+
+async def _prepare_effective_reference(
+    *,
+    main_reference: str,
+    compare_text: str,
+    script_type: str,
+    is_comparison: bool,
+    has_models: bool,
+) -> tuple[str, list[str], str]:
+    """统一执行主推资料脱敏/提纯与对比竞品资料审校备注剥离，返回 (effective_reference, comparison_names, compile_status)。"""
+    ref_compile_status = "skipped"
+    effective_reference = main_reference
+    if has_models:
+        compiled_ref = await compile_reference_async(
+            main_reference,
+            min_chars=SCRIPT_GEN_REFERENCE_COMPILE_CHARS,
+        )
+        effective_reference = compiled_ref.get("prompt_text") or sanitize_reference_text(main_reference)[0]
+        ref_compile_status = str(compiled_ref.get("status") or "skipped")
+
+    if compare_text:
+        cleaned_cmp_lines = [
+            ln for ln in compare_text.splitlines()
+            if not re.match(r"^\s*-\s*(?:待核对项|参考来源|来源（待核实）)[：:]", ln)
+        ]
+        comparison, _ = sanitize_reference_text("\n".join(cleaned_cmp_lines), max_chars=MAX_DOC_CHARS)
+        if not comparison:
+            raise ValueError("对比资料清理后为空，请重新匹配或补充竞品资料")
+        logger.info(
+            "对比资料独立处理: main=%d->%d compare=%d->%d status=%s",
+            len(main_reference), len(effective_reference), len(compare_text), len(comparison), ref_compile_status,
+        )
+        effective_reference = f"【主推产品参考资料】\n{effective_reference}\n\n【对比产品参考资料】\n{comparison}"
+
+    names = comparison_names(effective_reference, script_type)
+    if is_comparison and not compare_text and len(names) == 1:
+        raise ValueError("仅识别到一款产品，请自动匹配竞品或补充对比产品资料")
+    return effective_reference, names, ref_compile_status
 
 
 async def generate_scripts_async(
@@ -502,13 +406,13 @@ async def generate_scripts_async(
             parsed_doc["truncated"],
         )
 
-    is_comparison = script_type in ('framework_1', 'framework_4')
-    compare_text = ''
+    is_comparison = script_type in ("framework_1", "framework_4")
+    compare_text = ""
     if is_comparison:
-        main, marker, old_compare = reference_text.partition('【对比产品参考资料】')
+        main, marker, old_compare = reference_text.partition("【对比产品参考资料】")
         if marker:
-            reference_text = main.removeprefix('【主推产品参考资料】').strip()
-        compare_text = fields.get('compare_reference_text', old_compare).strip()
+            reference_text = main.removeprefix("【主推产品参考资料】").strip()
+        compare_text = fields.get("compare_reference_text", old_compare).strip()
 
     merged_reference, merged_truncated, truncate_info = _merge_reference_with_info(
         reference_text,
@@ -545,51 +449,37 @@ async def generate_scripts_async(
         )
         matched_compare_text = str(match_res.get("compare_text") or "").strip()
         if not matched_compare_text:
-            raise ValueError('未匹配到竞品，请重试或补充对比资料')
+            raise ValueError("未匹配到竞品，请重试或补充对比资料")
         compare_text = matched_compare_text
+        # 若主推资料仅为简短产品名/一句话，自动融入竞品检索顺带补齐的主推公开画像，消除主客信息不对等
+        main_profile = str(match_res.get("main_profile_text") or "").strip()
+        if main_profile and len(main_reference.strip()) < BRIEF_REFERENCE_GROUNDING_CHARS:
+            main_reference = f"{main_reference}\n{main_profile}".strip()
     if compare_text:
-        merged_reference = f'【主推产品参考资料】\n{main_reference}\n\n【对比产品参考资料】\n{compare_text}'
+        merged_reference = f"【主推产品参考资料】\n{main_reference}\n\n【对比产品参考资料】\n{compare_text}"
 
     rules_list = parse_rules_json(raw_rules)
     rule_docs = await asyncio.to_thread(list_rule_documents, tid, "rule", uid)
 
     model_chain = config.get_model_chain("text")
-    use_live_pipeline = bool(model_chain) and (_call_llm_script_async is _ORIG_CALL_LLM_ASYNC)
-    if not model_chain and not config.is_test_runtime():
+    has_models = bool(model_chain)
+    if not has_models and not config.is_test_runtime():
         raise RuntimeError("脚本生成模型未配置或当前不可用，无法生成真实脚本")
 
-    # 进程级幂等防重（仅真实生产链路启用，避免连点重复跑整批 LLM）
     inflight_key = ""
-    if use_live_pipeline:
-        reference_digest = hashlib.sha256(merged_reference.encode("utf-8")).hexdigest()
-        rules_digest = hashlib.sha256(
-            json.dumps(
-                [
-                    {"filename": d.get("filename", ""), "content": d.get("markdown_text", "")}
-                    for d in rule_docs
-                ],
-                ensure_ascii=False,
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()
-        sig = hashlib.sha256(
-            json.dumps(
-                [
-                    uid,
-                    tid,
-                    target_question,
-                    reference_digest,
-                    requirements,
-                    duration,
-                    script_type,
-                    count,
-                    rules_list,
-                    rules_digest,
-                ],
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest()[:24]
-        inflight_key = f"{uid}:{tid}:{sig}"
+    if has_models:
+        inflight_key = _build_inflight_key(
+            uid=uid,
+            tid=tid,
+            target_question=target_question,
+            merged_reference=merged_reference,
+            requirements=requirements,
+            duration=duration,
+            script_type=script_type,
+            count=count,
+            rules_list=rules_list,
+            rule_docs=rule_docs,
+        )
         existing_task = _SCRIPT_GEN_INFLIGHT.get(inflight_key)
         if existing_task is not None and not existing_task.done():
             logger.info("脚本生成命中幂等防重，等待已有请求完成: task=%s", tid)
@@ -597,35 +487,14 @@ async def generate_scripts_async(
 
     async def _execute_batch() -> dict:
         deadline_monotonic = time.monotonic() + SCRIPT_GENERATION_DEADLINE_SEC
-
-        # 1. 整个请求只做一次素材与规则准备
         preformatted_rules = format_rules_for_stage(rule_docs, stage="script").payload if rule_docs else []
-
-        ref_compile_status = "skipped"
-        effective_reference = main_reference
-        if use_live_pipeline:
-            compiled_ref = await compile_reference_async(
-                main_reference,
-                min_chars=SCRIPT_GEN_REFERENCE_COMPILE_CHARS,
-            )
-            effective_reference = compiled_ref.get('prompt_text') or sanitize_reference_text(main_reference)[0]
-            ref_compile_status = str(compiled_ref.get('status') or 'skipped')
-
-        # 竞品不参与主推资料的缓存键和截断预算；剔除仅供编导参考的“待核对项/参考来源”行后再入模写稿，防止模型把“公开资料未查到”念进台词。
-        if compare_text:
-            cleaned_cmp_lines = [
-                ln for ln in compare_text.splitlines()
-                if not re.match(r"^\s*-\s*(?:待核对项|参考来源|来源（待核实）)[：:]", ln)
-            ]
-            comparison, _ = sanitize_reference_text("\n".join(cleaned_cmp_lines), max_chars=MAX_DOC_CHARS)
-            if not comparison:
-                raise ValueError('对比资料清理后为空，请重新匹配或补充竞品资料')
-            logger.info('对比资料独立处理: main=%d->%d compare=%d->%d status=%s',
-                        len(main_reference), len(effective_reference), len(compare_text), len(comparison), ref_compile_status)
-            effective_reference = f'【主推产品参考资料】\n{effective_reference}\n\n【对比产品参考资料】\n{comparison}'
-        names = comparison_names(effective_reference, script_type)
-        if is_comparison and not compare_text and len(names) == 1:
-            raise ValueError('仅识别到一款产品，请自动匹配竞品或补充对比产品资料')
+        effective_reference, names, ref_compile_status = await _prepare_effective_reference(
+            main_reference=main_reference,
+            compare_text=compare_text,
+            script_type=script_type,
+            is_comparison=is_comparison,
+            has_models=has_models,
+        )
 
         logger.info(
             "生成参数就绪: task=%s duration=%s script_type=%s "
@@ -642,7 +511,42 @@ async def generate_scripts_async(
             [f"{m['provider']}:{m['model']}" for m in model_chain] or ["mock"],
         )
 
-        llm_sem = get_llm_semaphore()
+        # 当用户主推参考资料十分简短（如仅输入了产品名或一句话卖点）时，自动开放写稿模型轻量联网补全，避免无参数可写
+        enable_brief_grounding = len(main_reference.strip()) < BRIEF_REFERENCE_GROUNDING_CHARS and not config.is_test_runtime()
+
+        # 多版本共享标题浓缩结果（count=3 时对同一超长提问词最多只发 1 次浓缩请求）
+        shrunk_headline_cache: str | None = None
+        shrink_lock = asyncio.Lock()
+
+        async def _get_shared_shrunk_headline(draft_text: str, attempts: list[ModelAttempt]) -> str:
+            nonlocal shrunk_headline_cache
+            overlong = needs_llm_headline_shrink(draft_text, target_question)
+            if not overlong:
+                return ""
+            async with shrink_lock:
+                if shrunk_headline_cache is not None:
+                    return shrunk_headline_cache
+                try:
+                    shrunk, _ = await complete_model_async(
+                        [
+                            {"role": "system", "content": HEADLINE_SHRINK_SYSTEM_PROMPT},
+                            {"role": "user", "content": overlong},
+                        ],
+                        task_type="text",
+                        json_mode=False,
+                        temperature=0.2,
+                        max_tokens=48,
+                        timeout_sec=8.0,
+                        deadline_monotonic=deadline_monotonic,
+                        attempts=attempts,
+                        web_search=False,
+                        disable_thinking=True,
+                    )
+                    cand = clean_headline_candidate(shrunk)
+                    shrunk_headline_cache = cand if is_complete_headline(cand) else ""
+                except Exception:
+                    shrunk_headline_cache = ""
+                return shrunk_headline_cache
 
         async def _generate_one(i: int) -> dict:
             text = ""
@@ -653,8 +557,7 @@ async def generate_scripts_async(
             failure = None
             llm_started = time.perf_counter()
 
-            if use_live_pipeline:
-                # 统一经 audit_client 调用：共享 DeepSeek 60s 熔断、llm_semaphore 限流与剩余 deadline
+            if has_models:
                 user_prompt = build_script_user_prompt(
                     target_question=target_question,
                     merged_reference=effective_reference,
@@ -671,7 +574,7 @@ async def generate_scripts_async(
                     {"role": "user", "content": user_prompt},
                 ]
 
-                async def request_draft():
+                async def request_draft(*, allow_web: bool = False) -> tuple[str, str]:
                     return await complete_model_async(
                         messages,
                         task_type="text",
@@ -681,62 +584,46 @@ async def generate_scripts_async(
                         timeout_sec=SCRIPT_MODEL_TIMEOUT_SEC,
                         deadline_monotonic=deadline_monotonic,
                         attempts=attempts,
-                        web_search=False,
+                        web_search=allow_web,
                         disable_thinking=True,
                     )
 
-                async def shrink_headline_if_needed(draft_text: str) -> str:
-                    overlong = needs_llm_headline_shrink(draft_text, target_question)
-                    if not overlong:
-                        return ""
-                    try:
-                        shrunk, _ = await complete_model_async(
-                            [
-                                {"role": "system", "content": HEADLINE_SHRINK_SYSTEM_PROMPT},
-                                {"role": "user", "content": overlong},
-                            ],
-                            task_type="text",
-                            json_mode=False,
-                            temperature=0.2,
-                            max_tokens=48,
-                            timeout_sec=8.0,
-                            deadline_monotonic=deadline_monotonic,
-                            attempts=attempts,
-                            web_search=False,
-                            disable_thinking=True,
-                        )
-                        cand = clean_headline_candidate(shrunk)
-                        return cand if 0 < len(cand) <= 20 else ""
-                    except Exception:
-                        return ""
-
                 try:
-                    text, model_tag = await request_draft()
-                    if script_type or len(clean_headline_candidate(target_question)) > 20:
-                        lo, hi = get_duration_word_bounds(duration)
-                        raw_body = ""
-                        parse_err = ""
-                        try:
-                            _, _, _, raw_body = extract_raw_sections(text)
-                        except ValueError as exc:
-                            parse_err = str(exc)
+                    text, model_tag = await request_draft(allow_web=enable_brief_grounding)
+                    lo, hi = get_duration_word_bounds(duration)
+                    raw_body = ""
+                    parse_err = ""
+                    try:
+                        _, _, _, raw_body = extract_raw_sections(text)
+                    except ValueError as exc:
+                        parse_err = str(exc)
 
-                        revision_prompt = parse_err or (
-                            check_revision_needed(raw_body, names, script_type, lo, hi) if script_type else ""
-                        )
-                        if revision_prompt:
-                            messages.extend([
-                                {"role": "assistant", "content": text},
-                                {"role": "user", "content": build_script_revision_user_prompt(revision_prompt)},
-                            ])
-                            try:
-                                revised_text, revised_tag = await request_draft()
-                                extract_raw_sections(revised_text)
-                                text, model_tag = revised_text, revised_tag
-                            except Exception:
-                                if parse_err:
-                                    raise
-                        shrunk = await shrink_headline_if_needed(text)
+                    revision_prompt = ""
+                    if parse_err and script_type:
+                        revision_prompt = parse_err
+                    elif not parse_err and script_type:
+                        revision_prompt = check_revision_needed(raw_body, names, script_type, lo, hi)
+
+                    if revision_prompt:
+                        messages.extend([
+                            {"role": "assistant", "content": text},
+                            {"role": "user", "content": build_script_revision_user_prompt(revision_prompt)},
+                        ])
+                        try:
+                            revised_text, revised_tag = await request_draft(allow_web=False)
+                            extract_raw_sections(revised_text)
+                            text, model_tag = revised_text, revised_tag
+                            parse_err = ""
+                        except Exception:
+                            pass
+
+                    need_finalize = (
+                        bool(script_type)
+                        or bool(target_question.strip())
+                        or bool(needs_llm_headline_shrink(text, target_question))
+                    )
+                    if not parse_err and need_finalize:
+                        shrunk = await _get_shared_shrunk_headline(text, attempts)
                         text = finalize_script(
                             text,
                             target_question,
@@ -755,31 +642,6 @@ async def generate_scripts_async(
                     failure = exc
                     if not attempts:
                         record_failure("script_model", exc)
-            else:
-                # 兼容测试 monkeypatch _call_llm_script_async 或无真实模型配置路径
-                for provider_cfg in model_chain:
-                    tag = "{provider}:{model}".format(**provider_cfg)
-                    try:
-                        async with llm_sem:
-                            with model_request(tag, attempts):
-                                text = await _call_llm_script_async(
-                                    provider_cfg=provider_cfg,
-                                    target_question=target_question,
-                                    merged_reference=effective_reference,
-                                    requirements=requirements,
-                                    duration=duration,
-                                    rules_list=rules_list,
-                                    index=i,
-                                    total=count,
-                                    rule_docs=rule_docs,
-                                    script_type=script_type,
-                                )
-                        item_mode = "llm"
-                        item_provider = provider_cfg["provider"]
-                        item_model = provider_cfg["model"]
-                        break
-                    except Exception as exc:
-                        failure = exc
 
             elapsed_ms = int((time.perf_counter() - llm_started) * 1000)
             switched = len({a.model for a in attempts}) > 1
@@ -816,7 +678,7 @@ async def generate_scripts_async(
 
             if item_mode != "llm":
                 if model_chain and not config.is_test_runtime():
-                    if use_live_pipeline and failure is not None:
+                    if failure is not None:
                         err_kind = "timeout" if isinstance(failure, (TimeoutError, asyncio.TimeoutError)) or (
                             isinstance(failure, AuditModelError) and failure.code == "MODEL_TIMEOUT"
                         ) else "model"
@@ -1098,7 +960,7 @@ async def match_competitors_async(
             }
         raise RuntimeError("未配置可用的文本生成模型，无法自动匹配竞品")
 
-    from app.scripts.competitors import parse_competitors
+    from app.scripts.competitors import extract_main_product_profile, parse_competitors
 
     attempts: list[ModelAttempt] = []
     started = time.perf_counter()
@@ -1139,6 +1001,7 @@ async def match_competitors_async(
         anchor=anchor,
     )
 
+    main_profile_text = extract_main_product_profile(content)
     has_search_evidence = bool(search_meta.get("web_search_requests") or sources)
     if not parsed["competitors"]:
         logger.info("首轮竞品检索未命中有效候选，在当前模型链内放宽通用赛道词重搜: task=%s type=%s", tid, norm_type)
@@ -1174,6 +1037,7 @@ async def match_competitors_async(
             sources=sources2 if sources2 else None,
             anchor=anchor,
         )
+        main_profile_text = extract_main_product_profile(content2) or main_profile_text
         model_tag = model_tag2
 
     if not parsed["compare_text"]:
@@ -1185,7 +1049,7 @@ async def match_competitors_async(
         "AI竞品匹配生成完成 (%dms): task=%s script_type=%s model=%s count=%d out_chars=%d",
         elapsed_ms, tid, norm_type, model_tag, len(parsed["competitors"]), len(cleaned),
     )
-    return {
+    out_res = {
         "ok": True,
         "mode": "llm",
         "model": model_tag,
@@ -1193,6 +1057,9 @@ async def match_competitors_async(
         "search_evidence": has_search_evidence,
         **parsed,
     }
+    if main_profile_text:
+        out_res["main_profile_text"] = main_profile_text
+    return out_res
 
 
 def build_script_docx_bytes(text: str, title: str = "") -> bytes:

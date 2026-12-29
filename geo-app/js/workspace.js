@@ -70,6 +70,7 @@ const diagState = {
   scriptIndex: null, // null 表示尚未初始化，-1 表示用户主动选择自由粘贴/独立诊断，>=0 表示关联 state.scripts[i]
   scriptText: '',
   scriptVersion: 1,
+  scriptDirty: false,
   scriptApproved: false,
   scriptReview: null, // [{rule, loc, line_start, line_end, ok, status, why, advice}]
   scriptMeta: null,
@@ -100,6 +101,7 @@ function resetDiagnosisState() {
   diagState.scriptIndex = null;
   diagState.scriptText = '';
   diagState.scriptVersion = 1;
+  diagState.scriptDirty = false;
   diagState.scriptApproved = false;
   diagState.scriptReview = null;
   diagState.scriptMeta = null;

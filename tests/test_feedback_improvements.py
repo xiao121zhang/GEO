@@ -407,12 +407,12 @@ vm.runInContext(`authToken='tok'; currentUser={id:1, username:'alice', role:'use
   assert.match(dom.dialog.innerHTML, /openDocHistoryModal\('diag_rules'\)/);
   assert.match(dom.dialog.innerHTML, /\bmultiple\b/);
 
-  // 3. 校验提问词 AI 生成抽屉包含第 5 处历史记录按钮 + multiple
+  // 3. 校验提问词 AI 生成抽屉支持 multiple 多选上传且不展示历史记录按钮
   vm.runInContext(`Object.assign(state, {name:'T', category:'3C', brand:'联想', product:'充电宝'});`, context);
   let drawerHtml = '';
   context.qDrawer = (_title, bodyHtml) => { drawerHtml = bodyHtml; };
   vm.runInContext(`qGenerate()`, context);
-  assert.match(drawerHtml, /openDocHistoryModal\('question_material'\)/);
+  assert.doesNotMatch(drawerHtml, /openDocHistoryModal/);
   assert.match(drawerHtml, /\bmultiple\b/);
 
   // 4. 校验上传多篇参考资料时文本框内容累加而不覆盖
