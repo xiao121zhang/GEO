@@ -307,49 +307,61 @@ class MockCollectorProvider(VideoCollectorProvider):
 
 
 class DoubaoCrawlerProvider(VideoCollectorProvider):
-    """豆包爬虫采集适配骨架：待爬虫接口确定后补齐 HTTP 调用与媒体交付映射。"""
+    """豆包爬虫采集适配实现：从 geo_douyin_links 读取同事 B 已拉取并下载 MP4 的记录。"""
 
     source_mode = "crawler"
 
-    def __init__(self, *, base_url: str = "", api_token: str = "") -> None:
-        self.base_url = (base_url or "").strip()
-        self.api_token = (api_token or "").strip()
+    def __init__(self, *, base_url: str | None = None, api_token: str | None = None, media_dir: Path | None = None) -> None:
+        self.base_url = (base_url if base_url is not None else config.CRAWLER_DOUYIN_STATS_URL or "").strip()
+        self.api_token = (api_token if api_token is not None else config.CRAWLER_DOUYIN_STATS_API_KEY or "").strip()
+        self.media_dir = Path(media_dir) if media_dir is not None else config.CRAWLER_MEDIA_DIR
 
     @staticmethod
     def map_crawler_record(raw_record: dict[str, Any], question: QuestionSnapshot) -> CollectedVideoSample:
-        """预留字段映射入口：后续按真实爬虫返回结构映射为 CollectedVideoSample。"""
+        """将 geo_douyin_links / 同事 B 采集记录映射为统一的 CollectedVideoSample。"""
+        duration_sec = raw_record.get("duration_sec")
+        if duration_sec is None and raw_record.get("duration_ms"):
+            duration_sec = round(float(raw_record["duration_ms"]) / 1000.0, 2)
+        video_id = str(raw_record.get("aweme_id") or raw_record.get("video_id") or raw_record.get("id") or "").strip()
         return CollectedVideoSample(
             question_text=question.text,
             question_type=normalize_question_type(question.type),
             intent=question.intent,
-            video_id=str(raw_record.get("video_id") or "").strip(),
+            video_id=video_id,
             source_platform=str(raw_record.get("source_platform") or "doubao").strip().lower(),
-            publish_platform=raw_record.get("publish_platform"),
+            publish_platform=raw_record.get("publish_platform") or "douyin",
             media_ref=str(raw_record.get("media_ref") or "").strip(),
-            video_url=raw_record.get("video_url"),
+            video_url=raw_record.get("url") or raw_record.get("video_url"),
             title=raw_record.get("title"),
-            duration_sec=raw_record.get("duration_sec"),
-            published_at=raw_record.get("published_at"),
-            collected_at=raw_record.get("collected_at"),
-            collect_round=raw_record.get("collect_round"),
+            duration_sec=duration_sec,
+            published_at=raw_record.get("publish_time") or raw_record.get("published_at"),
+            collected_at=raw_record.get("updated_at") or raw_record.get("collected_at"),
+            collect_round=raw_record.get("collect_round") or "crawler-r1",
             like_count=raw_record.get("like_count"),
             comment_count=raw_record.get("comment_count"),
-            account_name=raw_record.get("account_name"),
+            account_name=raw_record.get("author_name") or raw_record.get("account_name"),
             fans_count=raw_record.get("fans_count"),
             account_vertical=raw_record.get("account_vertical"),
             raw_payload=sanitize_raw_payload(raw_record),
         )
 
     def ensure_configured(self) -> None:
-        if not self.base_url:
+        if not self.base_url or not self.api_token:
             raise CollectorError(
-                "豆包爬虫采集接口尚未配置接入，请先联调爬虫服务或显式指定 source_mode=mock",
+                "豆包爬虫采集接口尚未配置接入（缺少 CRAWLER_DOUYIN_STATS_API_KEY），请先配置 .env 或使用 source_mode=mock",
                 code="crawler_not_configured",
                 status_code=501,
             )
 
     def resolve_media(self, media_ref: str) -> Path | None:
-        return None
+        clean_ref = validate_media_ref(media_ref)
+        if not clean_ref:
+            return None
+        root_dir = self.media_dir.resolve()
+        candidate = (root_dir / clean_ref).resolve()
+        if candidate.parent != root_dir or not candidate.exists() or not candidate.is_file():
+            return None
+        return candidate
 
     async def collect_samples(
         self,
@@ -358,12 +370,43 @@ class DoubaoCrawlerProvider(VideoCollectorProvider):
         questions: list[QuestionSnapshot],
         mock_samples: list[dict[str, Any]] | None = None,
     ) -> list[CollectedVideoSample]:
+        import asyncio
+        from app.api.crawler import build_crawler_sub_task_id
+        from app.core.storage import list_douyin_videos
+
         self.ensure_configured()
-        raise CollectorError(
-            "豆包爬虫采集接口尚未完成实现，请先完成接口联调或使用 source_mode=mock",
-            code="crawler_not_configured",
-            status_code=501,
+        clean_tid = (task_id or "").strip()
+        sub_id_to_question: dict[str, QuestionSnapshot] = {}
+        for q in questions:
+            sub_id = build_crawler_sub_task_id(clean_tid, q.text)
+            sub_id_to_question[sub_id] = q
+
+        query_ids = list(sub_id_to_question.keys())
+        if clean_tid:
+            query_ids.append(clean_tid)
+
+        rows, _ = await asyncio.to_thread(
+            list_douyin_videos,
+            task_ids=query_ids,
+            limit=MAX_SAMPLES_PER_RUN,
+            offset=0,
         )
+        if not rows:
+            return []
+
+        samples: list[CollectedVideoSample] = []
+        for row in rows:
+            row_tid = str(row.get("task_id") or "").strip()
+            matched_q = sub_id_to_question.get(row_tid) or questions[0]
+            samples.append(self.map_crawler_record(row, matched_q))
+
+        if len(samples) > MAX_SAMPLES_PER_RUN:
+            raise CollectorError(
+                f"本轮匹配到 {len(samples)} 条采集关联，超过上限 {MAX_SAMPLES_PER_RUN} 条，请拆批提交",
+                code="sample_limit_exceeded",
+                status_code=400,
+            )
+        return samples
 
 
 def get_collector_provider(source_mode: str) -> VideoCollectorProvider:

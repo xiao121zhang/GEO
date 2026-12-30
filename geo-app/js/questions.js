@@ -428,11 +428,11 @@ function qRemove(words) {
 function qReview() {
   const selected = qSelected();
   if (!selected.length) return;
-  qDrawer('确认视频采集范围', `<p>采集来源　<b>豆包</b>　·　已选 ${selected.length} 条（含筛选外的选中项）</p><div class="box">${selected.map(w => `<div class="item">${esc(w.text)}</div>`).join('')}</div>`, '查看采集队列', () => {
+  qDrawer('确认视频采集范围', `<p>采集来源　<b>豆包</b>　·　已选 ${selected.length} 条（含筛选外的选中项）</p><div class="box">${selected.map(w => `<div class="item">${esc(w.text)}</div>`).join('')}</div>`, '进入视频采集　→', () => {
     state.confirmed = true;
     qSave();
-    qRefresh();
-    qDrawer('视频采集 · 待采集队列', `<div class="box">${selected.map(w => `<div class="item"><span class="tag blue">待采集</span>　${esc(w.text)}</div>`).join('')}</div>`, '返回清单', () => $('qDialog').close());
+    $('qDialog')?.close();
+    go(2);
   });
 }
 

@@ -17,6 +17,7 @@ from app.core.call_log import count_metric, model_request
 from app.core.llm_client import call_sync_vision_chat
 from app.core.runtime import log_ref
 from app.documents.pdf_parser import extract_pdf_text
+from app.documents.reference_integrity import sanitize_quantity_relations
 from app.prompts.documents import IMAGE_VISION_SYSTEM_PROMPT, build_image_vision_user_text
 
 logger = logging.getLogger(__name__)
@@ -267,6 +268,9 @@ def _extract_image_text(data: bytes, filename: str) -> str:
         raise ValueError(f"图片（{filename}）视觉解析失败：{exc}") from exc
 
     elapsed_ms = int((time.perf_counter() - started) * 1000)
+    text, quantity_issues = sanitize_quantity_relations(text)
+    if quantity_issues:
+        logger.error("图片规格算术校验发现矛盾，已隔离争议数值子句: file_id=%s issues=%d", file_hash[:12], quantity_issues)
     if not text:
         raise ValueError(f"图片（{filename}）未能识别出有效文字或产品信息")
 
@@ -291,6 +295,7 @@ def extract_document_text(
     max_chars: int = MAX_DOC_CHARS,
     *,
     allow_images: bool = True,
+    doc_type: str = "general",
 ) -> dict:
     """根据后缀提取文档/图片文本，并执行空内容校验与超长截断保护。"""
     safe_name = Path(filename or "upload.txt").name
@@ -309,7 +314,7 @@ def extract_document_text(
         raise ValueError(f"不支持的文件格式（{ext}），目前支持：{supported}")
 
     if ext == ".pdf":
-        text = extract_pdf_text(data, safe_name)
+        text = extract_pdf_text(data, safe_name, doc_type=doc_type)
     elif ext == ".docx":
         text = _extract_docx_text(data, safe_name)
     elif ext == ".xlsx":
@@ -401,7 +406,7 @@ MAX_RULE_DOC_CHARS = 80000
 
 def parse_rules_from_document(filename: str, data: bytes) -> dict:
     """从 .txt / .md / .csv / .json / .pdf / .docx / .xlsx / .xls 文件中提取结构化规则列表与完整 Markdown 正文。"""
-    doc = extract_document_text(filename, data, max_chars=MAX_RULE_DOC_CHARS, allow_images=False)
+    doc = extract_document_text(filename, data, max_chars=MAX_RULE_DOC_CHARS, allow_images=False, doc_type="rule")
     raw = doc["text"].strip()
     ext = doc["ext"]
     rules: list[str] = []

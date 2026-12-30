@@ -242,3 +242,17 @@ AUTH_SECRET_KEY = os.getenv("AUTH_SECRET_KEY") or "geo-video-auth-secret-key-202
 AUTH_TOKEN_EXPIRE_HOURS = _env_int("AUTH_TOKEN_EXPIRE_HOURS", 168, min_val=1)
 ADMIN_USERNAME = (os.getenv("ADMIN_USERNAME") or "admin").strip() or "admin"
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD") or "123456"
+
+# 7. 爬虫服务间回调、拉取与提交配置
+CRAWLER_CALLBACK_API_KEY = (os.getenv("CRAWLER_CALLBACK_API_KEY") or "").strip()
+CRAWLER_DOUBAO_TASK_URL = (
+    os.getenv("CRAWLER_DOUBAO_TASK_URL") or "http://101.42.223.208:23302/geo_spider/api/crawl/task"
+).strip()
+CRAWLER_DOUBAO_PHONE = (os.getenv("CRAWLER_DOUBAO_PHONE") or "13800138000").strip()
+CRAWLER_DOUBAO_PLATFORM = (os.getenv("CRAWLER_DOUBAO_PLATFORM") or "doubao_app").strip()
+CRAWLER_WEBHOOK_URL = (os.getenv("CRAWLER_WEBHOOK_URL") or "").strip()
+CRAWLER_DOUYIN_STATS_URL = (
+    os.getenv("CRAWLER_DOUYIN_STATS_URL") or "http://101.42.223.208:23320/api/v1/douyin/video/stats"
+).strip()
+CRAWLER_DOUYIN_STATS_API_KEY = (os.getenv("CRAWLER_DOUYIN_STATS_API_KEY") or "").strip()
+CRAWLER_MEDIA_DIR = DATA_DIR / "crawler_media"

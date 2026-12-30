@@ -75,17 +75,17 @@ def _normalize_for_match(text: str) -> str:
     return re.sub(r"[\s|*_`>#\-—–，。；：、,.!！?？（）()「」“”\"'【】\[\]]+", "", str(text or "")).lower()
 
 
-def _validate_compiled_rules(obj: dict[str, Any], raw_markdown: str) -> list[str]:
+def _validate_compiled_rules(
+    obj: dict[str, Any],
+    raw_markdown: str,
+    *,
+    allow_empty: bool = False,
+) -> list[str]:
     """除 JSON 结构校验外，增加原文锚定、防建议擅自变强制、数字/否定词保真校验。"""
     issues: list[str] = []
     rules = obj.get("rules")
-    if not isinstance(rules, list) or not rules:
-        return ["rules 必须为非空数组"]
-
-    norm_doc = _normalize_for_match(raw_markdown)
-    escalation_errors: list[str] = []
-    negation_errors: list[str] = []
-    numeric_errors: list[str] = []
+    if not isinstance(rules, list):
+        return ["rules 必须为数组"]
 
     # 完整性检测：1) 统计非噪音规则条目行，提取比例明显偏低时拦截；2) 高信号核心词防单条漏提
     candidate_lines = [
@@ -95,7 +95,20 @@ def _validate_compiled_rules(obj: dict[str, Any], raw_markdown: str) -> list[str
         and not re.match(r"^\|[\s\-:|]+\|$", ln.strip())
         and not _NOISE_CANDIDATE_RE.search(ln.strip())
         and not _ZERO_WEIGHT_PITFALL_RE.search(ln.strip())
+        and not _OPS_RULE_RE.search(ln.strip())
     ]
+
+    if not rules:
+        if allow_empty and len(candidate_lines) < 4:
+            missing_kw = [kw for kw in _CRITICAL_RULE_KEYWORDS if any(kw in ln for ln in candidate_lines)]
+            if not missing_kw:
+                return []
+        return ["rules 必须为非空数组"]
+
+    norm_doc = _normalize_for_match(raw_markdown)
+    escalation_errors: list[str] = []
+    negation_errors: list[str] = []
+    numeric_errors: list[str] = []
     # 上限封顶为 12：防止文档含重复检查清单/多行子条目时误把正常去重后的 15~24 条干净规则判成漏提
     min_expected = min(12, max(2, int(len(candidate_lines) * 0.4)))
     if len(candidate_lines) >= 4 and len(rules) < min_expected:
@@ -348,7 +361,11 @@ async def compile_rules_async(
                     {"role": "system", "content": RULE_COMPILE_SYSTEM_PROMPT},
                     {"role": "user", "content": user_payload},
                 ],
-                validate=lambda obj: _validate_compiled_rules(obj, chunk_text),
+                validate=lambda obj: _validate_compiled_rules(
+                    obj,
+                    chunk_text,
+                    allow_empty=(len(chunks) > 1),
+                ),
                 task_type="text",
                 long_context=True,
                 max_repair_rounds=2,

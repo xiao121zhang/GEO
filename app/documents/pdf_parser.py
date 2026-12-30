@@ -43,14 +43,16 @@ _PDF_CACHE_LOCK = threading.Lock()
 _PDFIUM_LOCK = threading.Lock()
 
 
-def _pdf_cache_key(file_hash: str) -> str:
-    """统一内存、Singleflight 与磁盘缓存键（含版本、文件哈希、多模态模型与提示词指纹）。"""
+def _pdf_cache_key(file_hash: str, doc_type: str = "general") -> str:
+    """统一内存、Singleflight 与磁盘缓存键（含版本、文件哈希、多模态模型、文档类型与提示词指纹）。"""
     vision_chain = config.get_model_chain("multimodal")
     vmodel = vision_chain[0]["model"] if vision_chain else "none"
     prompt_sig = hashlib.sha256(PDF_VISION_SYSTEM_PROMPT.encode("utf-8")).hexdigest()[:8]
-    return hashlib.sha256(
-        f"v{PDF_DISK_CACHE_VERSION}|{file_hash}|{vmodel}|{prompt_sig}".encode("utf-8")
-    ).hexdigest()[:24]
+    dtype = (doc_type or "general").strip().lower()
+    raw_key = f"v{PDF_DISK_CACHE_VERSION}|{file_hash}|{vmodel}|{prompt_sig}"
+    if dtype != "general":
+        raw_key = f"{raw_key}|{dtype}"
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
 
 
 def _pdf_disk_cache_path(cache_key: str) -> "Path":
@@ -149,8 +151,28 @@ def _needs_vision(text: str, image_count: int) -> bool:
     return False
 
 
-def _is_vision_result_valid(text: str) -> bool:
+_VISION_EMPTY_PAGE_RE = re.compile(r"^[\s\-—_*#`\[\]【】]*无有效信息[\s\-—_*#`\[\]【】]*$")
+
+
+def _strip_empty_page_markers(text: str) -> str:
+    """移除视觉模型按提示词输出的 [无有效信息] 占位标记行。"""
+    lines = [
+        ln for ln in (text or "").splitlines()
+        if not _VISION_EMPTY_PAGE_RE.match(ln.strip())
+    ]
+    return "\n".join(lines).strip()
+
+
+def _is_vision_empty_page(text: str) -> bool:
+    """判断视觉模型是否显式判定该页为空白/过渡/致谢等无有效信息页。"""
     cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_VISION_EMPTY_PAGE_RE.match(cleaned))
+
+
+def _is_vision_result_valid(text: str) -> bool:
+    cleaned = _strip_empty_page_markers(text)
     if _count_meaningful_chars(cleaned) < 10:
         return False
     if len(cleaned) < 60 and any(marker in cleaned for marker in _VISION_FAILURE_MARKERS):
@@ -543,9 +565,26 @@ def _render_page_images(pdfium_doc, page_idx: int, level: int) -> list[str]:
         page.close()
 
 
-def _call_vision_model(provider_cfg: dict[str, str], image_urls: list[str], page_num: int, level: int) -> str:
+def _call_vision_model(
+    provider_cfg: dict[str, str],
+    image_urls: list[str],
+    page_num: int,
+    level: int,
+    doc_type: str = "general",
+) -> str:
     """调用千问多模态模型将页面图片转写为 Markdown（统一复用 llm_client 同步连接池）。"""
-    user_content: list[dict] = [{"type": "text", "text": build_pdf_page_vision_hint(page_num, level)}]
+    crop_count = max(0, len(image_urls) - 1)
+    user_content: list[dict] = [
+        {
+            "type": "text",
+            "text": build_pdf_page_vision_hint(
+                page_num,
+                level,
+                doc_type=doc_type,
+                crop_count=crop_count,
+            ),
+        }
+    ]
     for url in image_urls:
         user_content.append({"type": "image_url", "image_url": {"url": url}})
     return call_sync_vision_chat(provider_cfg, PDF_VISION_SYSTEM_PROMPT, user_content)
@@ -556,6 +595,7 @@ def _transcribe_page_with_vision(
     page_idx: int,
     provider_cfg: dict[str, str],
     render_lock=None,
+    doc_type: str = "general",
 ) -> tuple[str, int]:
     """逐级提升清晰度调用视觉模型，每页最多尝试 3 次（渲染加锁保证线程安全，网络调用全并发）。"""
     page_num = page_idx + 1
@@ -573,10 +613,16 @@ def _transcribe_page_with_vision(
             continue
         try:
             with model_request(provider_cfg["model"]):
-                result = _call_vision_model(provider_cfg, image_urls, page_num, level)
-                if _is_vision_result_valid(result):
-                    count_metric("output_chars", len(result))
-                    return result, level
+                if doc_type != "general":
+                    result = _call_vision_model(provider_cfg, image_urls, page_num, level, doc_type=doc_type)
+                else:
+                    result = _call_vision_model(provider_cfg, image_urls, page_num, level)
+                if _is_vision_empty_page(result):
+                    return "", level
+                cleaned_result = _strip_empty_page_markers(result)
+                if _is_vision_result_valid(cleaned_result):
+                    count_metric("output_chars", len(cleaned_result))
+                    return cleaned_result, level
                 count_metric("invalid_pages")
         except Exception:
             # model_request 已保存异常，整份文件只输出一次错误摘要。
@@ -644,7 +690,7 @@ def _open_mupdf(data: bytes):
         return None
 
 
-def extract_pdf_text(data: bytes, filename: str) -> str:
+def extract_pdf_text(data: bytes, filename: str, *, doc_type: str = "general") -> str:
     """分层解析 PDF：
     - 表格页：pymupdf 表格结构化提取（Markdown 表格 + 单元格折行合并）
     - 普通文字页：pypdf(layout) -> pypdfium2 文字层兜底
@@ -661,7 +707,7 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
         raise ValueError("后端未安装 pypdfium2，请先执行 pip install -r requirements.txt") from exc
 
     file_hash = hashlib.sha256(data).hexdigest()
-    cache_key = _pdf_cache_key(file_hash)
+    cache_key = _pdf_cache_key(file_hash, doc_type=doc_type)
     logger.info("PDF 解析开始: file_id=%s bytes=%d", file_hash[:12], len(data))
     waited = False
     inflight_event: threading.Event | None = None
@@ -697,7 +743,10 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
             except Exception:
                 pass
 
-        final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
+        if doc_type != "general":
+            final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium, doc_type=doc_type)
+        else:
+            final_text = _extract_pdf_text_uncached(data, filename, PdfReader, pdfium)
         _set_cached_pdf_text(cache_key, final_text)
         if disk_cache is not None:
             try:
@@ -713,7 +762,14 @@ def extract_pdf_text(data: bytes, filename: str) -> str:
             inflight_event.set()
 
 
-def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) -> str:
+def _extract_pdf_text_uncached(
+    data: bytes,
+    filename: str,
+    PdfReader,
+    pdfium,
+    *,
+    doc_type: str = "general",
+) -> str:
     """无缓存时的完整分层 PDF 解析执行体。"""
     try:
         reader = PdfReader(io.BytesIO(data))
@@ -876,11 +932,14 @@ def _extract_pdf_text_uncached(data: bytes, filename: str, PdfReader, pdfium) ->
         if vision_tasks and vision_cfg is not None:
             workers = min(vision_concurrency, len(vision_tasks))
             def _run_vision_task(task: dict) -> tuple[int, str, str, int, int]:
+                vision_kwargs = {"render_lock": _PDFIUM_LOCK}
+                if doc_type != "general":
+                    vision_kwargs["doc_type"] = doc_type
                 vision_text, level = _transcribe_page_with_vision(
                     pdfium_doc,
                     task["idx"],
                     vision_cfg,
-                    render_lock=_PDFIUM_LOCK,
+                    **vision_kwargs,
                 )
                 if vision_text:
                     merged = _merge_vision_and_text_layer(vision_text, task["layer_text"])

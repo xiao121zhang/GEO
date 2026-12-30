@@ -1,5 +1,5 @@
 const names = ['工作台', '提问词管理', '视频采集', '规则分析', '脚本生成', '脚本诊断', '视频诊断', '收录归因', '任务历史'];
-const ENABLED_PAGES = new Set([1, 4, 5, 6]);
+const ENABLED_PAGES = new Set([1, 2, 3, 4, 5, 6]);
 let page = 1;
 
 const fresh = () => ({

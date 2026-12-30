@@ -24,6 +24,14 @@ from .connection import (
     normalize_task_id,
     normalize_user_id,
 )
+from .crawler import (
+    ALLOWED_DOUYIN_LINK_STATUSES,
+    list_douyin_links,
+    list_douyin_videos,
+    save_douyin_links,
+    save_douyin_video,
+    update_douyin_link_status,
+)
 from .diagnosis import (
     list_script_diagnosis,
     list_video_diagnosis,
@@ -78,6 +86,7 @@ from .users import (
 
 __all__ = [
     "ALLOWED_DOC_TYPES",
+    "ALLOWED_DOUYIN_LINK_STATUSES",
     "DEFAULT_TASK_ID",
     "IdempotencyConflictError",
     "_INITIALIZED_TARGETS",
@@ -114,6 +123,8 @@ __all__ = [
     "init_db",
     "list_collected_videos",
     "list_document_history",
+    "list_douyin_links",
+    "list_douyin_videos",
     "list_rule_analysis_runs",
     "list_rule_documents",
     "list_rule_files",
@@ -126,6 +137,8 @@ __all__ = [
     "reconcile_stale_runs",
     "reuse_history_documents",
     "save_collected_videos",
+    "save_douyin_links",
+    "save_douyin_video",
     "save_generated_scripts",
     "save_recommended_questions",
     "save_rule_document",
@@ -135,6 +148,7 @@ __all__ = [
     "sync_task_questions",
     "touch_run_heartbeat",
     "update_collected_video_result",
+    "update_douyin_link_status",
     "update_run_progress",
     "update_script_history",
 ]

@@ -609,7 +609,8 @@ def test_end_to_end_pipeline_dedupe_cache_and_failure_isolation(isolated_db: Pat
 
 # ---------- 4. API 契约、幂等、501、跨用户隔离与 latest 来源隔离 ----------
 
-def test_api_endpoints_auth_idempotency_501_and_isolation(isolated_db: Path):
+def test_api_endpoints_auth_idempotency_501_and_isolation(isolated_db: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(config, "CRAWLER_DOUYIN_STATS_API_KEY", "")
     client = TestClient(fastapi_app)
     h_admin = _auth_headers("admin", "admin")
     h_other = _auth_headers("other_user", "user")

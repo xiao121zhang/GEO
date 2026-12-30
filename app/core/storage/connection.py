@@ -218,6 +218,156 @@ def _ensure_default_admin_sqlite(conn) -> None:
     _ensure_default_admin_row(conn, "?")
 
 
+def _migrate_geo_douyin_links_mysql(cur) -> None:
+    cur.execute("SHOW COLUMNS FROM geo_douyin_links")
+    cols = {row["Field"] for row in cur.fetchall()}
+    if "url_hash" in cols:
+        cur.execute("SHOW INDEX FROM geo_douyin_links WHERE Key_name = 'uk_geo_dy_task_url'")
+        if cur.fetchone():
+            cur.execute("ALTER TABLE geo_douyin_links DROP INDEX uk_geo_dy_task_url")
+        cur.execute(
+            "ALTER TABLE geo_douyin_links MODIFY COLUMN url VARCHAR(512) NOT NULL COMMENT '筛选后的抖音视频链接'"
+        )
+        cur.execute("ALTER TABLE geo_douyin_links DROP COLUMN url_hash")
+        cur.execute("ALTER TABLE geo_douyin_links ADD UNIQUE KEY uk_geo_dy_task_url (task_id, url)")
+    if "answer" not in cols:
+        cur.execute(
+            "ALTER TABLE geo_douyin_links ADD COLUMN answer MEDIUMTEXT NULL COMMENT '豆包回答正文' AFTER url"
+        )
+    # 清理已拆分至 geo_douyin_videos 的视频详情列，保持 geo_douyin_links 精简为 8 列
+    obsolete_cols = (
+        "platform_name",
+        "aweme_id",
+        "content",
+        "author_name",
+        "author_id",
+        "publish_time",
+        "like_count",
+        "comment_count",
+        "collect_count",
+        "share_count",
+        "duration_ms",
+        "video_url",
+        "cover_url",
+        "media_ref",
+        "error_message",
+    )
+    for col_name in obsolete_cols:
+        if col_name in cols:
+            cur.execute(f"ALTER TABLE geo_douyin_links DROP COLUMN {col_name}")
+
+
+def _migrate_geo_douyin_videos_mysql(cur) -> None:
+    """清理 geo_douyin_videos 表中无用/重复列，仅保留业务与规则分析必需字段。"""
+    cur.execute("SHOW COLUMNS FROM geo_douyin_videos")
+    cols = {row["Field"] for row in cur.fetchall()}
+    obsolete_cols = (
+        "detail_url",
+        "content_type",
+        "author_id",
+        "cover_url",
+        "detail_images",
+        "source_url",
+        "collect_time",
+    )
+    for col_name in obsolete_cols:
+        if col_name in cols:
+            cur.execute(f"ALTER TABLE geo_douyin_videos DROP COLUMN {col_name}")
+
+
+def _migrate_geo_douyin_videos_sqlite(conn) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_douyin_videos)").fetchall()}
+    expected = {
+        "id",
+        "link_id",
+        "task_id",
+        "aweme_id",
+        "title",
+        "content",
+        "author_name",
+        "publish_time",
+        "like_count",
+        "comment_count",
+        "collect_count",
+        "share_count",
+        "duration_ms",
+        "video_url",
+        "media_ref",
+        "created_at",
+        "updated_at",
+    }
+    if cols == expected:
+        return
+    conn.executescript(
+        """
+        CREATE TABLE geo_douyin_videos_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            link_id INTEGER NOT NULL,
+            task_id TEXT NOT NULL,
+            aweme_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            author_name TEXT NOT NULL DEFAULT '',
+            publish_time TEXT NOT NULL DEFAULT '',
+            like_count INTEGER,
+            comment_count INTEGER,
+            collect_count INTEGER,
+            share_count INTEGER,
+            duration_ms INTEGER,
+            video_url TEXT NOT NULL DEFAULT '',
+            media_ref TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(link_id)
+        );
+        INSERT OR IGNORE INTO geo_douyin_videos_new (
+            id, link_id, task_id, aweme_id, title, content, author_name, publish_time,
+            like_count, comment_count, collect_count, share_count, duration_ms,
+            video_url, media_ref, created_at, updated_at
+        )
+        SELECT
+            id, link_id, task_id, aweme_id, title, content, author_name, publish_time,
+            like_count, comment_count, collect_count, share_count, duration_ms,
+            video_url, media_ref, created_at, updated_at
+        FROM geo_douyin_videos;
+        DROP TABLE geo_douyin_videos;
+        ALTER TABLE geo_douyin_videos_new RENAME TO geo_douyin_videos;
+        CREATE INDEX IF NOT EXISTS idx_geo_dyv_task ON geo_douyin_videos(task_id);
+        CREATE INDEX IF NOT EXISTS idx_geo_dyv_aweme ON geo_douyin_videos(aweme_id);
+        """
+    )
+
+
+def _migrate_geo_douyin_links_sqlite(conn) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_douyin_links)").fetchall()}
+    expected = {"id", "task_id", "title", "url", "answer", "status", "created_at", "updated_at"}
+    if cols == expected:
+        return
+    answer_expr = "answer" if "answer" in cols else "''"
+    conn.executescript(
+        f"""
+        CREATE TABLE geo_douyin_links_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL,
+            answer TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(task_id, url)
+        );
+        INSERT OR IGNORE INTO geo_douyin_links_new (id, task_id, title, url, answer, status, created_at, updated_at)
+        SELECT id, task_id, title, substr(url, 1, 512), {answer_expr}, status, created_at, updated_at
+        FROM geo_douyin_links;
+        DROP TABLE geo_douyin_links;
+        ALTER TABLE geo_douyin_links_new RENAME TO geo_douyin_links;
+        CREATE INDEX IF NOT EXISTS idx_geo_dy_status_id ON geo_douyin_links(status, id);
+        CREATE INDEX IF NOT EXISTS idx_geo_dy_task_status ON geo_douyin_links(task_id, status);
+        """
+    )
+
+
 def _init_db_once() -> None:
     """执行建表、无损迁移与默认管理员初始化逻辑。"""
     if _use_mysql():
@@ -427,10 +577,57 @@ def _init_db_once() -> None:
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='GEO单视频版本化内容画像表'
                     """
                 )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_douyin_links (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        task_id VARCHAR(128) NOT NULL COMMENT '提问词对应的唯一任务ID',
+                        title VARCHAR(512) NOT NULL DEFAULT '' COMMENT '视频标题',
+                        url VARCHAR(512) NOT NULL COMMENT '筛选后的抖音视频链接',
+                        answer MEDIUMTEXT NULL COMMENT '豆包回答正文',
+                        status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '采集状态：pending / fetched / failed',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        updated_at DATETIME NOT NULL COMMENT '更新时间',
+                        PRIMARY KEY (id),
+                        UNIQUE KEY uk_geo_dy_task_url (task_id, url),
+                        KEY idx_geo_dy_status_id (status, id),
+                        KEY idx_geo_dy_task_status (task_id, status)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='豆包回调筛选后的抖音视频链接表'
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS geo_douyin_videos (
+                        id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+                        link_id BIGINT NOT NULL COMMENT '关联geo_douyin_links.id',
+                        task_id VARCHAR(128) NOT NULL COMMENT '提问词对应的唯一任务ID',
+                        aweme_id VARCHAR(64) NOT NULL DEFAULT '' COMMENT '抖音视频ID',
+                        title VARCHAR(512) NOT NULL DEFAULT '' COMMENT '视频标题',
+                        content MEDIUMTEXT NULL COMMENT '发布文案正文',
+                        author_name VARCHAR(128) NOT NULL DEFAULT '' COMMENT '作者昵称',
+                        publish_time VARCHAR(64) NOT NULL DEFAULT '' COMMENT '发布时间',
+                        like_count INT NULL COMMENT '点赞数',
+                        comment_count INT NULL COMMENT '评论数',
+                        collect_count INT NULL COMMENT '收藏数',
+                        share_count INT NULL COMMENT '转发数',
+                        duration_ms INT NULL COMMENT '视频时长(毫秒)',
+                        video_url VARCHAR(1024) NOT NULL DEFAULT '' COMMENT 'MP4播放直链',
+                        media_ref VARCHAR(128) NOT NULL DEFAULT '' COMMENT '本地MP4文件名(data/crawler_media/)',
+                        created_at DATETIME NOT NULL COMMENT '创建时间',
+                        updated_at DATETIME NOT NULL COMMENT '更新时间',
+                        PRIMARY KEY (id),
+                        UNIQUE KEY uk_geo_dyv_link (link_id),
+                        KEY idx_geo_dyv_task (task_id),
+                        KEY idx_geo_dyv_aweme (aweme_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='同事B采集的抖音视频详情与本地MP4表'
+                    """
+                )
                 _ensure_default_admin_mysql(cur)
                 _migrate_mysql_task_isolation(cur)
                 _migrate_geo_questions_mysql(cur)
                 _migrate_rule_analysis_runs_mysql(cur)
+                _migrate_geo_douyin_links_mysql(cur)
+                _migrate_geo_douyin_videos_mysql(cur)
                 cur.execute("SHOW COLUMNS FROM geo_rule_documents LIKE 'structured_rules_json'")
                 if not cur.fetchone():
                     cur.execute(
@@ -611,11 +808,54 @@ def _init_db_once() -> None:
                     updated_at TEXT NOT NULL,
                     UNIQUE(user_id, task_id, video_sha256, profile_version)
                 );
+
+                CREATE TABLE IF NOT EXISTS geo_douyin_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL,
+                    answer TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(task_id, url)
+                );
+                CREATE INDEX IF NOT EXISTS idx_geo_dy_status_id
+                    ON geo_douyin_links(status, id);
+                CREATE INDEX IF NOT EXISTS idx_geo_dy_task_status
+                    ON geo_douyin_links(task_id, status);
+
+                CREATE TABLE IF NOT EXISTS geo_douyin_videos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    link_id INTEGER NOT NULL,
+                    task_id TEXT NOT NULL,
+                    aweme_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL DEFAULT '',
+                    author_name TEXT NOT NULL DEFAULT '',
+                    publish_time TEXT NOT NULL DEFAULT '',
+                    like_count INTEGER,
+                    comment_count INTEGER,
+                    collect_count INTEGER,
+                    share_count INTEGER,
+                    duration_ms INTEGER,
+                    video_url TEXT NOT NULL DEFAULT '',
+                    media_ref TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(link_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_geo_dyv_task
+                    ON geo_douyin_videos(task_id);
+                CREATE INDEX IF NOT EXISTS idx_geo_dyv_aweme
+                    ON geo_douyin_videos(aweme_id);
                 """
             )
             _ensure_default_admin_sqlite(conn)
             _migrate_geo_questions_sqlite(conn)
             _migrate_rule_analysis_runs_sqlite(conn)
+            _migrate_geo_douyin_links_sqlite(conn)
+            _migrate_geo_douyin_videos_sqlite(conn)
             rdoc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_rule_documents)").fetchall()}
             if "structured_rules_json" not in rdoc_cols:
                 conn.execute("ALTER TABLE geo_rule_documents ADD COLUMN structured_rules_json TEXT")
