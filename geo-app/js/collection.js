@@ -9,8 +9,10 @@ let crawlDouyinVideos = [];
 let crawlWordFilter = '';
 let crawlPollTimer = null;
 let crawlPollAttempts = 0;
+let crawlPollStartedAt = 0;
 let crawlShowAdvanced = false;
 let crawlLoadedForTaskId = null;
+let crawlStatusInfo = null;
 
 let ruleAnalysisSourceMode = 'crawler';
 let ruleAnalysisSubmitting = false;
@@ -75,22 +77,45 @@ function _stopCrawlPoll() {
   }
 }
 
+function _nextCrawlPollIntervalMs(elapsedSec) {
+  if (elapsedSec < 60) return 3000;
+  if (elapsedSec < 180) return 6000;
+  return 10000;
+}
+
 function _scheduleCrawlPoll() {
   _stopCrawlPoll();
   if (page !== 2) return;
-  if (crawlPollAttempts >= 40) return;
+  if (!crawlPollStartedAt) crawlPollStartedAt = Date.now();
+  const elapsedSec = Math.floor((Date.now() - crawlPollStartedAt) / 1000);
+  if (elapsedSec >= 360) return;
+
+  const delayMs = _nextCrawlPollIntervalMs(elapsedSec);
   crawlPollTimer = setTimeout(async () => {
     crawlPollAttempts += 1;
     await loadDouyinLinks({ silent: true });
+    const stage = crawlStatusInfo?.stage || '';
     const hasPending = crawlDouyinLinks.some(l => l.status === 'pending');
-    if (page === 2 && (hasPending || (crawlLastSubmission?.ok && crawlDouyinVideos.length === 0 && crawlPollAttempts < 15))) {
+    const terminalStages = new Set(['completed', 'partial', 'callback_empty', 'callback_failed', 'timed_out', 'failed']);
+    const nowElapsed = Math.floor((Date.now() - crawlPollStartedAt) / 1000);
+    const shouldContinue =
+      page === 2 &&
+      nowElapsed < 360 &&
+      !terminalStages.has(stage) &&
+      (hasPending || stage === 'waiting_callback' || stage === 'fetching_b' || (crawlLastSubmission?.ok && crawlDouyinVideos.length === 0));
+
+    if (shouldContinue) {
       _scheduleCrawlPoll();
+    } else if (stage === 'callback_empty') {
+      toast(crawlStatusInfo.message || '同事 A 已回调，但本次回答未包含抖音视频链接');
+    } else if (stage === 'timed_out') {
+      toast('等待同事 A 回调已超 5 分钟，请查看日志 [采集链路] 或重新采集');
     } else if (crawlDouyinVideos.length > 0 && !state.collected) {
       state.collected = true;
       save();
       render();
     }
-  }, 3000);
+  }, delayMs);
 }
 
 function mountCollectionPage() {
@@ -125,23 +150,32 @@ function collectionPage() {
     ${done ? `<button class="primary" onclick="go(3)" ${busy ? 'disabled' : ''}>进入规则分析　→</button>` : ''}
   </div>`;
 
-  const progressBanner =
-    busy || pendingLinks > 0 || (crawlLastSubmission?.ok && !hasVideos)
-      ? `<div id="progress" style="margin-top:14px">
-          <div class="row between small muted">
-            <span>${
-              busy
-                ? '正在向豆包采集服务（同事 A）提交提问词…'
-                : pendingLinks > 0
-                  ? `已收到 ${crawlDouyinLinks.length} 条抖音回调链接，后台正在自动调用同事 B 拉取视频数据并下载 MP4（剩余 ${pendingLinks} 条）…`
-                  : '已发送给同事 A（HTTP 200），等待豆包采集回调后自动触发同事 B 拉取 MP4 与数据…'
-            }</span>
-            <span>已完成 ${crawlDouyinVideos.length} 条</span>
-          </div>
-          <div class="bar"><i style="width:${
-            crawlDouyinLinks.length ? Math.max(15, Math.round((crawlDouyinVideos.length / crawlDouyinLinks.length) * 100)) : 25
-          }%"></i></div>
-        </div>`
+  const stStage = crawlStatusInfo?.stage || '';
+  const stMsg = crawlStatusInfo?.message || '';
+  const isWaiting = busy || pendingLinks > 0 || stStage === 'waiting_callback' || stStage === 'fetching_b';
+  const isWarnStage = stStage === 'callback_empty' || stStage === 'callback_failed' || stStage === 'timed_out' || stStage === 'failed';
+
+  const progressBanner = isWaiting
+    ? `<div id="progress" style="margin-top:14px">
+        <div class="row between small muted">
+          <span>${esc(
+            busy
+              ? '正在向豆包采集服务（同事 A）提交提问词…'
+              : stMsg ||
+                  (pendingLinks > 0
+                    ? `已收到 ${crawlDouyinLinks.length} 条抖音回调链接，后台正在自动调用同事 B 拉取视频数据并下载 MP4（剩余 ${pendingLinks} 条）…`
+                    : '已发送给同事 A（dispatchPriority=1），等待豆包采集回调（预计 2 分钟内）…')
+          )}</span>
+          <span>已完成 ${crawlDouyinVideos.length} 条</span>
+        </div>
+        <div class="bar"><i style="width:${
+          crawlDouyinLinks.length
+            ? Math.max(15, Math.round((crawlDouyinVideos.length / crawlDouyinLinks.length) * 100))
+            : Math.min(85, Math.max(15, Math.round(((crawlStatusInfo?.elapsed_sec || 10) / 150) * 80)))
+        }%"></i></div>
+      </div>`
+    : isWarnStage && stMsg
+      ? `<div class="note" style="margin-top:12px"><b>采集状态提示：</b>${esc(stMsg)}</div>`
       : '';
 
   const advancedBox = crawlShowAdvanced
@@ -280,6 +314,8 @@ async function collect() {
 
   busy = true;
   crawlPollAttempts = 0;
+  crawlPollStartedAt = Date.now();
+  crawlStatusInfo = null;
   render();
   try {
     const res = await apiFetch('/api/crawler/doubao/tasks', {
@@ -318,7 +354,7 @@ async function fetchDouyinFromB() {
     const res = await apiFetch('/api/crawler/douyin-links/fetch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ limit: 20, download_video: true }),
+      body: JSON.stringify({ limit: 20, download_video: true, include_failed: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -340,18 +376,21 @@ async function loadDouyinLinks(opts = {}) {
   crawlLinksLoading = true;
   if (!opts.silent) render();
   try {
-    const [resLinks, resVideos] = await Promise.all([
+    const [resLinks, resVideos, resStatus] = await Promise.all([
       apiFetch('/api/crawler/douyin-links?status=all&limit=100', { method: 'GET' }),
       apiFetch('/api/crawler/douyin-videos?limit=100', { method: 'GET' }),
+      apiFetch('/api/crawler/status', { method: 'GET' }),
     ]);
     const dataLinks = await resLinks.json();
     const dataVideos = await resVideos.json();
+    const dataStatus = resStatus.ok ? await resStatus.json() : null;
     if (!resLinks.ok || !dataLinks.ok) {
       if (!opts.silent) toast(dataLinks.error || '刷新链接失败');
       return;
     }
     crawlDouyinLinks = Array.isArray(dataLinks.links) ? dataLinks.links : [];
     crawlDouyinVideos = resVideos.ok && dataVideos.ok && Array.isArray(dataVideos.videos) ? dataVideos.videos : [];
+    if (dataStatus && dataStatus.ok) crawlStatusInfo = dataStatus;
     if (crawlDouyinVideos.length > 0 && !state.collected) {
       state.collected = true;
       save();

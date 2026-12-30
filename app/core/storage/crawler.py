@@ -152,9 +152,11 @@ def list_douyin_links(
             clauses.append("(task_id = ? OR task_id LIKE ?)")
             params.extend([clean_tid, f"{clean_tid}__q_%"])
     clean_status = (status or "").strip().lower()
-    if clean_status and clean_status != "all":
+    if clean_status == "unfinished":
+        clauses.append("status IN ('pending', 'failed')")
+    elif clean_status and clean_status != "all":
         if clean_status not in ALLOWED_DOUYIN_LINK_STATUSES:
-            raise ValueError(f"不支持的 status={clean_status}，仅支持 pending / fetched / failed / all")
+            raise ValueError(f"不支持的 status={clean_status}，仅支持 pending / fetched / failed / unfinished / all")
         clauses.append("status = ?")
         params.append(clean_status)
     if link_ids:

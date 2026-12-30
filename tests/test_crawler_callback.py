@@ -142,7 +142,7 @@ def test_submit_doubao_crawl_task_payload_format(isolated_env: Path):
         "taskId": "202612300001",
         "phone": "13800138000",
         "platform": "doubao_app",
-        "dispatchPriority": "1",
+        "dispatchPriority": 1,
         "webhook_url": "http://my-host/api/crawler/doubao/callback",
         "task_list": [
             {"taskId": "sub-001", "prompt": "推荐一款性价比高的平板"},
@@ -357,6 +357,94 @@ def test_workspace_task_id_consistency_end_to_end(isolated_env: Path, monkeypatc
     assert by_q["推荐一款性价比高的平板"].intent == "预算选购"
     assert by_q["3000元档手机推荐"].intent == "产品推荐"
     assert provider.resolve_media(by_q["推荐一款性价比高的平板"].media_ref).exists()
+
+
+def test_crawler_status_tracking_empty_and_dispatch_priority_str(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    client = TestClient(fastapi_app)
+    captured: dict = {}
+
+    def fake_post(url, payload, timeout_sec):
+        captured["payload"] = payload
+        return 200, {"code": 0}
+
+    with patch.object(crawler_api, "_post_json_sync", side_effect=fake_post):
+        r_sub = client.post(
+            "/api/crawler/doubao/tasks",
+            headers={**_admin_headers(), "X-GEO-Task-Id": "task_status_001"},
+            json={"questions": ["华为Mate60 Pro 怎么样"]},
+        )
+    assert r_sub.status_code == 200
+    assert captured["payload"]["dispatchPriority"] == 1 and isinstance(captured["payload"]["dispatchPriority"], int)
+    sub_id = captured["payload"]["task_list"][0]["taskId"]
+
+    # 提交后未回调：waiting_callback
+    st1 = client.get("/api/crawler/status", headers={"X-GEO-Task-Id": "task_status_001"}).json()
+    assert st1["ok"] is True and st1["stage"] == "waiting_callback"
+
+    # 同事 A 回调但无抖音链接：callback_empty
+    r_cb = client.post(
+        "/api/crawler/doubao/callback",
+        json={
+            "taskId": sub_id,
+            "status": "success",
+            "references": [{"title": "新闻", "url": "https://www.example-news.com/a.html"}],
+        },
+    )
+    assert r_cb.status_code == 200 and r_cb.json()["saved_count"] == 0
+    st2 = client.get("/api/crawler/status", headers={"X-GEO-Task-Id": "task_status_001"}).json()
+    assert st2["ok"] is True and st2["stage"] == "callback_empty"
+    assert st2["counts"]["total_references"] == 1
+
+
+def test_colleague_b_retry_and_include_failed_manual_retry(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    client = TestClient(fastapi_app)
+    monkeypatch.setattr(config, "CRAWLER_DOUYIN_STATS_API_KEY", "test-b-key")
+    monkeypatch.setattr(crawler_api.time, "sleep", lambda _s: None)
+
+    with patch.object(crawler_api, "_schedule_auto_fetch_from_b", return_value=False):
+        r_cb = client.post(
+            "/api/crawler/doubao/callback",
+            json={
+                "taskId": "sub-retry-001",
+                "status": "success",
+                "references": [{"title": "测试抖音", "url": "https://www.douyin.com/video/7653443102727818559"}],
+            },
+        )
+    assert r_cb.status_code == 200
+
+    # 1. 首次调用全部超时 -> 触发 3 次重试后标为 failed
+    attempts = {"n": 0}
+
+    def always_timeout(url, *, endpoint, api_key, timeout_sec=30.0):
+        attempts["n"] += 1
+        raise TimeoutError("simulated timeout")
+
+    with patch.object(crawler_api, "_fetch_douyin_stats_sync", side_effect=always_timeout):
+        r1 = client.post(
+            "/api/crawler/douyin-links/fetch",
+            headers=_admin_headers(),
+            json={"task_id": "sub-retry-001", "download_video": False},
+        )
+    assert r1.status_code == 200 and r1.json()["failed"] == 1
+    assert attempts["n"] == crawler_api.CRAWLER_B_STATS_MAX_ATTEMPTS
+
+    # 2. 手动重试未完成项（默认 include_failed=True）：先失败 1 次再成功 -> 自动退避重试拉回 fetched
+    retry_attempts = {"n": 0}
+
+    def flaky_stats(url, *, endpoint, api_key, timeout_sec=30.0):
+        retry_attempts["n"] += 1
+        if retry_attempts["n"] == 1:
+            raise TimeoutError("transient timeout")
+        return {"aweme_id": "7653443102727818559", "title": "重试成功", "like_count": 99}
+
+    with patch.object(crawler_api, "_fetch_douyin_stats_sync", side_effect=flaky_stats):
+        r2 = client.post(
+            "/api/crawler/douyin-links/fetch",
+            headers=_admin_headers(),
+            json={"task_id": "sub-retry-001", "download_video": False, "include_failed": True},
+        )
+    assert r2.status_code == 200 and r2.json()["fetched"] == 1 and r2.json()["failed"] == 0
+    assert retry_attempts["n"] == 2
 
 
 def test_openapi_contains_crawler_endpoints():
