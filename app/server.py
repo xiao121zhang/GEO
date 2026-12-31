@@ -72,10 +72,10 @@ async def request_context_middleware(request: Request, call_next):
     # 仅记录注册路径，避免任意路径、查询参数或请求体进入日志。
     path = request.scope["path"]
     route = path if path in _registered_paths else "other"
-    is_static_or_other = route == "other"
+    is_quiet_route = route == "other" or (request.method == "GET" and route == "/api/crawler/results")
     try:
         logger.log(
-            logging.DEBUG if is_static_or_other else logging.INFO,
+            logging.DEBUG if is_quiet_route else logging.INFO,
             "HTTP 请求开始: method=%s route=%s", request.method, route,
         )
         response = await call_next(request)
@@ -87,7 +87,7 @@ async def request_context_middleware(request: Request, call_next):
             level = logging.ERROR
         elif response.status_code >= 400:
             level = logging.WARNING
-        elif is_static_or_other:
+        elif is_quiet_route:
             level = logging.DEBUG
         else:
             level = logging.INFO

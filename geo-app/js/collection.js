@@ -376,21 +376,15 @@ async function loadDouyinLinks(opts = {}) {
   crawlLinksLoading = true;
   if (!opts.silent) render();
   try {
-    const [resLinks, resVideos, resStatus] = await Promise.all([
-      apiFetch('/api/crawler/douyin-links?status=all&limit=100', { method: 'GET' }),
-      apiFetch('/api/crawler/douyin-videos?limit=100', { method: 'GET' }),
-      apiFetch('/api/crawler/status', { method: 'GET' }),
-    ]);
-    const dataLinks = await resLinks.json();
-    const dataVideos = await resVideos.json();
-    const dataStatus = resStatus.ok ? await resStatus.json() : null;
-    if (!resLinks.ok || !dataLinks.ok) {
-      if (!opts.silent) toast(dataLinks.error || '刷新链接失败');
+    const res = await apiFetch('/api/crawler/results?link_status=all&limit=100', { method: 'GET' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (!opts.silent) toast(data.error || '刷新采集结果失败');
       return;
     }
-    crawlDouyinLinks = Array.isArray(dataLinks.links) ? dataLinks.links : [];
-    crawlDouyinVideos = resVideos.ok && dataVideos.ok && Array.isArray(dataVideos.videos) ? dataVideos.videos : [];
-    if (dataStatus && dataStatus.ok) crawlStatusInfo = dataStatus;
+    crawlDouyinLinks = Array.isArray(data.links) ? data.links : [];
+    crawlDouyinVideos = Array.isArray(data.videos) ? data.videos : [];
+    if (data.status) crawlStatusInfo = data.status;
     if (crawlDouyinVideos.length > 0 && !state.collected) {
       state.collected = true;
       save();
@@ -459,7 +453,7 @@ function analysisPage() {
             <option value="crawler" ${ruleAnalysisSourceMode === 'crawler' ? 'selected' : ''}>真实采集（crawler）</option>
             <option value="mock" ${ruleAnalysisSourceMode === 'mock' ? 'selected' : ''}>模拟样本（mock）</option>
           </select>
-          <button class="primary" onclick="analyze()" ${ruleAnalysisSubmitting || !queue.length ? 'disabled' : ''}>${
+          <button class="primary" onclick="analyze()" ${ruleAnalysisSubmitting ? 'disabled' : ''}>${
             ruleAnalysisSubmitting ? '提交中…' : isRunning ? '分析中…' : run ? '重新分析' : '开始分析'
           }</button>
         </div>
@@ -693,14 +687,23 @@ async function loadRuleAnalysisHistory() {
 
 async function analyze() {
   if (ruleAnalysisSubmitting) return;
-  const queue = collectionWords();
-  if (!queue.length) {
-    toast('请先在提问词管理中添加提问词');
-    go(1);
-    return;
-  }
   const sourceMode = $('ruleSourceMode')?.value || ruleAnalysisSourceMode || 'crawler';
   ruleAnalysisSourceMode = sourceMode;
+  let queue = collectionWords();
+  if (!queue.length) {
+    if (sourceMode === 'mock') {
+      queue = [
+        { text: '家用空调怎么选不踩坑', type: 'generic', intent: '选购避坑' },
+        { text: '客厅空调一级能效值不值得买', type: 'generic', intent: '选购避坑' },
+        { text: '某品牌旗舰空调实际体验怎么样', type: 'brand', intent: '产品测评' },
+      ];
+      toast('当前任务暂无提问词，已自动使用默认模拟提问词发起规则分析');
+    } else {
+      toast('请先在提问词管理中添加提问词');
+      go(1);
+      return;
+    }
+  }
   ruleAnalysisSubmitting = true;
   selectedRuleKeys = new Set();
   render();

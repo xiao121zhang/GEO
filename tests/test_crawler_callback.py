@@ -96,19 +96,19 @@ def test_crawler_callback_no_key_and_optional_key_auth(isolated_env: Path, monke
     monkeypatch.setattr(config, "CRAWLER_CALLBACK_API_KEY", "prod-secret")
     assert client.post("/api/crawler/doubao/callback", json=payload).status_code == 401
     assert client.post("/api/crawler/doubao/callback?token=prod-secret", json=payload).status_code == 200
-    assert client.get("/api/crawler/douyin-links", headers={"X-API-Key": "prod-secret"}).status_code == 200
+    assert client.get("/api/crawler/results", headers={"X-API-Key": "prod-secret"}).status_code == 200
 
-    # 3. 同事 B 拉取与状态筛选
+    # 3. 统一结果接口按 task_id 与 link_status 筛选
     r_pull = client.get(
-        "/api/crawler/douyin-links?task_id=7823f9a1-4b2c-4e5d-9a8b-1234567890ab&status=pending",
+        "/api/crawler/results?task_id=7823f9a1-4b2c-4e5d-9a8b-1234567890ab&link_status=pending",
         headers={"X-API-Key": "prod-secret"},
     )
     assert r_pull.status_code == 200
-    assert r_pull.json()["total"] == 2
+    assert r_pull.json()["links_total"] == 2
     first_id = r_pull.json()["links"][0]["id"]
     assert update_douyin_link_status(first_id, "fetched") is True
-    assert client.get("/api/crawler/douyin-links?status=pending", headers={"X-API-Key": "prod-secret"}).json()["total"] == 1
-    assert client.get("/api/crawler/douyin-links?status=all", headers={"X-API-Key": "prod-secret"}).json()["total"] == 2
+    assert client.get("/api/crawler/results?link_status=pending", headers={"X-API-Key": "prod-secret"}).json()["links_total"] == 1
+    assert client.get("/api/crawler/results?link_status=all", headers={"X-API-Key": "prod-secret"}).json()["links_total"] == 2
 
 
 def test_submit_doubao_crawl_task_payload_format(isolated_env: Path):
@@ -214,14 +214,12 @@ def test_fetch_douyin_links_from_b_and_download_mp4(isolated_env: Path, monkeypa
     assert data["ok"] is True and data["fetched"] == 1 and data["failed"] == 0
     assert data["items"][0]["media_ref"] == "dy_7653443102727818559.mp4"
 
-    # 3. 核对 geo_douyin_links 仅更新 status='fetched'，同事 B 全字段独立存入 geo_douyin_videos
-    pulled_links = client.get("/api/crawler/douyin-links?task_id=sub-b-001&status=fetched").json()
-    assert pulled_links["total"] == 1
-    assert set(pulled_links["links"][0].keys()) == {"id", "task_id", "title", "url", "answer", "status", "created_at", "updated_at"}
-
-    pulled_videos = client.get("/api/crawler/douyin-videos?task_id=sub-b-001").json()
-    assert pulled_videos["total"] == 1
-    vrow = pulled_videos["videos"][0]
+    # 3. 通过统一查询接口核对 geo_douyin_links 与 geo_douyin_videos
+    pulled = client.get("/api/crawler/results?task_id=sub-b-001&link_status=fetched").json()
+    assert pulled["links_total"] == 1
+    assert set(pulled["links"][0].keys()) == {"id", "task_id", "title", "url", "answer", "status", "created_at", "updated_at"}
+    assert pulled["videos_total"] == 1
+    vrow = pulled["videos"][0]
     assert set(vrow.keys()) == {
         "id",
         "link_id",
@@ -378,8 +376,8 @@ def test_crawler_status_tracking_empty_and_dispatch_priority_str(isolated_env: P
     sub_id = captured["payload"]["task_list"][0]["taskId"]
 
     # 提交后未回调：waiting_callback
-    st1 = client.get("/api/crawler/status", headers={"X-GEO-Task-Id": "task_status_001"}).json()
-    assert st1["ok"] is True and st1["stage"] == "waiting_callback"
+    st1 = client.get("/api/crawler/results", headers={"X-GEO-Task-Id": "task_status_001"}).json()
+    assert st1["ok"] is True and st1["status"]["stage"] == "waiting_callback"
 
     # 同事 A 回调但无抖音链接：callback_empty
     r_cb = client.post(
@@ -391,9 +389,9 @@ def test_crawler_status_tracking_empty_and_dispatch_priority_str(isolated_env: P
         },
     )
     assert r_cb.status_code == 200 and r_cb.json()["saved_count"] == 0
-    st2 = client.get("/api/crawler/status", headers={"X-GEO-Task-Id": "task_status_001"}).json()
-    assert st2["ok"] is True and st2["stage"] == "callback_empty"
-    assert st2["counts"]["total_references"] == 1
+    st2 = client.get("/api/crawler/results", headers={"X-GEO-Task-Id": "task_status_001"}).json()
+    assert st2["ok"] is True and st2["status"]["stage"] == "callback_empty"
+    assert st2["status"]["counts"]["total_references"] == 1
 
 
 def test_colleague_b_retry_and_include_failed_manual_retry(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
@@ -451,5 +449,5 @@ def test_openapi_contains_crawler_endpoints():
     spec = json.loads((config.ROOT_DIR / "openapi.json").read_text(encoding="utf-8"))
     assert "/api/crawler/doubao/tasks" in spec["paths"]
     assert "/api/crawler/doubao/callback" in spec["paths"]
-    assert "/api/crawler/douyin-links" in spec["paths"]
+    assert "/api/crawler/results" in spec["paths"]
     assert "/api/crawler/douyin-links/fetch" in spec["paths"]

@@ -1196,23 +1196,21 @@
         }
       }
     },
-    "/api/crawler/douyin-links": {
+    "/api/crawler/results": {
       "get": {
         "tags": ["爬虫回调与分发"],
-        "summary": "分页拉取已筛选落库的抖音视频链接（同事 B 调用）",
-        "description": "使用请求头 X-API-Key（兼容 X-Callback-Secret）校验服务间密钥，按 task_id 与 status 分页返回抖音视频链接列表。",
+        "summary": "统一查询视频采集进度、回调抖音链接与同事 B 视频列表",
+        "description": "合并原状态查询、抖音链接列表与视频详情列表为单一接口，一次返回 status、links、videos。",
         "parameters": [
-          { "name": "X-API-Key", "in": "header", "required": true, "schema": { "type": "string" } },
           { "name": "task_id", "in": "query", "required": false, "schema": { "type": "string" } },
-          { "name": "status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["pending", "fetched", "failed", "all"], "default": "pending" } },
-          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 } },
+          { "name": "link_status", "in": "query", "required": false, "schema": { "type": "string", "enum": ["pending", "fetched", "failed", "unfinished", "all"], "default": "all" } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 } },
           { "name": "offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0, "default": 0 } }
         ],
         "responses": {
-          "200": { "description": "查询成功（返回 total、limit、offset 与 links[]）" },
-          "400": { "description": "status 参数非法", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
-          "401": { "description": "X-API-Key 鉴权失败", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
-          "503": { "description": "服务端未配置 CRAWLER_CALLBACK_API_KEY", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
+          "200": { "description": "查询成功（返回 status、links、links_total、videos、videos_total）" },
+          "400": { "description": "link_status 参数非法", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } },
+          "401": { "description": "X-API-Key 鉴权失败（当配置了 CRAWLER_CALLBACK_API_KEY 时）", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ErrorResponse" } } } }
         }
       }
     }

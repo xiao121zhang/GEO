@@ -260,7 +260,7 @@ def test_association_coverage_and_selected_refs():
     videos[0]["associations"].append(dict(sample_key="other", title="另一个标题"))
     profile = videos[0]["profile"]
     profile["evidence_summary"]["evidence_index"] += [dict(evidence_id=f"E{i:03}", source="visual:ocr",
-        start_sec=i, end_sec=i, text="字幕") for i in range(3, 101)]
+        start_sec=i, end_sec=i, text="字幕") for i in range(3, 151)]
     profile["features"]["core_claims"] = [{"evidence_ids": ["E067"]}]
     prompt, lookup = _build_group_context(question_type="generic", intent="选购", questions=[], unique_videos=videos)
     assert "sample_key=other" in prompt and "E067" in lookup["V1"]["evidence_map"]
@@ -276,7 +276,7 @@ def test_association_coverage_and_selected_refs():
     rule = _rule(1, dimension="title", evidence_scope="title", temporal_scope="not_applicable", time_window_sec=None)
     rule["video_judgments"][0]["evidence_refs"] = ["T002"]
     assert issues([a, b], [rule])
-    profile["features"]["core_claims"][0]["evidence_ids"] = [f"E{i:03}" for i in range(1, 101)]
+    profile["features"]["core_claims"][0]["evidence_ids"] = [f"E{i:03}" for i in range(1, 130)]
     assert _summary(videos + _videos(2)[1:], {})["status"] == "context_limit_exceeded"
 
 

@@ -75,7 +75,7 @@ def _build_group_context(*, question_type: str, intent: str, questions: list[Que
         facts = features.get("facts") or summary.get("facts") or {}
         selected, meta = select_evidence_for_prompt(
             summary.get("evidence_index") or [], duration_sec=facts.get("duration_sec") or 0,
-            max_items=45, pinned_ids=collect_referenced_evidence_ids(features),
+            max_items=120, pinned_ids=collect_referenced_evidence_ids(features),
         )
         associations = entry.get("associations") or []
         titles = {}

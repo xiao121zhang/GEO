@@ -976,16 +976,20 @@ async def api_fetch_douyin_links(request: Request, user: CurrentUser) -> JSONRes
     return json_resp({"ok": True, **res})
 
 
-@router.get("/api/crawler/status")
-async def api_get_crawler_status(
-    request: Request,
-    task_id: str = Query(default=""),
-) -> JSONResponse:
-    """查询当前任务最近一次采集批次的阶段状态（区分等待回调、回调无抖音链接、回调失败、超5分钟超时、拉取B中、已完成）。"""
-    ws_key = extract_task_id(request, task_id)
+def _build_crawler_status_payload(ws_key: str) -> dict[str, Any]:
+    """汇总当前任务最近一次采集批次的阶段状态。"""
     job = _CRAWL_JOB_STATES.get(ws_key)
     if not job:
-        return json_resp({"ok": True, "workspace_task_id": ws_key, "stage": "idle", "elapsed_sec": 0, "sub_tasks": []})
+        return {
+            "workspace_task_id": ws_key,
+            "batch_id": "",
+            "stage": "idle",
+            "message": "",
+            "elapsed_sec": 0,
+            "timeout_sec": CRAWLER_CALLBACK_TIMEOUT_SEC,
+            "counts": {},
+            "sub_tasks": [],
+        }
 
     now_ts = time.time()
     elapsed_sec = max(0, int(now_ts - float(job.get("submitted_at") or now_ts)))
@@ -1028,97 +1032,81 @@ async def api_get_crawler_status(
         overall = "idle"
         message = ""
 
-    return json_resp(
-        {
-            "ok": True,
-            "workspace_task_id": ws_key,
-            "batch_id": job.get("batch_id", ""),
-            "stage": overall,
-            "message": message,
-            "elapsed_sec": elapsed_sec,
-            "timeout_sec": timeout_sec,
-            "counts": {
-                "total": total,
-                "waiting_a": waiting_a,
-                "empty_a": empty_a,
-                "failed_a": failed_a,
-                "fetching_b": fetching_b,
-                "done": done_cnt,
-                "failed_b": failed_b,
-                "total_references": total_refs,
-                "saved_douyin": total_saved,
-            },
-            "sub_tasks": sub_list,
-        }
-    )
-
-
-@router.get("/api/crawler/douyin-videos")
-async def api_list_douyin_videos(
-    request: Request,
-    task_id: str = Query(default=""),
-    limit: int = Query(default=50, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-) -> JSONResponse:
-    """分页查询 geo_douyin_videos 中已采集的视频详情与本地 MP4 记录。"""
-    auth_err = _verify_crawler_api_key(request)
-    if auth_err is not None:
-        return auth_err
-
-    videos, total = await asyncio.to_thread(
-        list_douyin_videos,
-        task_id=task_id.strip() or None,
-        limit=limit,
-        offset=offset,
-    )
-    return json_resp(
-        {
-            "ok": True,
+    return {
+        "workspace_task_id": ws_key,
+        "batch_id": job.get("batch_id", ""),
+        "stage": overall,
+        "message": message,
+        "elapsed_sec": elapsed_sec,
+        "timeout_sec": timeout_sec,
+        "counts": {
             "total": total,
-            "limit": limit,
-            "offset": offset,
-            "videos": videos,
-        }
-    )
+            "waiting_a": waiting_a,
+            "empty_a": empty_a,
+            "failed_a": failed_a,
+            "fetching_b": fetching_b,
+            "done": done_cnt,
+            "failed_b": failed_b,
+            "total_references": total_refs,
+            "saved_douyin": total_saved,
+        },
+        "sub_tasks": sub_list,
+    }
 
 
-@router.get("/api/crawler/douyin-links")
-async def api_list_douyin_links(
+@router.get("/api/crawler/results")
+async def api_get_crawler_results(
     request: Request,
     task_id: str = Query(default=""),
-    status: str = Query(default="pending"),
-    limit: int = Query(default=50, ge=1, le=200),
+    link_status: str = Query(default="all"),
+    limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
 ) -> JSONResponse:
-    """供同事 B 拉取已筛选落库的抖音视频链接列表。"""
+    """统一查询接口：一次返回采集批次阶段状态、已回调抖音链接列表与同事 B 视频详情列表。"""
     auth_err = _verify_crawler_api_key(request)
     if auth_err is not None:
         return auth_err
 
-    clean_status = (status or "pending").strip().lower()
-    if clean_status != "all" and clean_status not in ALLOWED_DOUYIN_LINK_STATUSES:
+    clean_status = (link_status or "all").strip().lower()
+    if clean_status not in ("all", "unfinished") and clean_status not in ALLOWED_DOUYIN_LINK_STATUSES:
         return json_resp(
             {
                 "ok": False,
-                "error": f"status 仅支持 {' / '.join(ALLOWED_DOUYIN_LINK_STATUSES)} / all",
+                "error": f"link_status 仅支持 {' / '.join(ALLOWED_DOUYIN_LINK_STATUSES)} / unfinished / all",
                 "code": "invalid_status",
             },
             400,
         )
 
-    links, total = await asyncio.to_thread(
-        list_douyin_links,
-        task_id=task_id.strip() or None,
-        status=clean_status,
-        limit=limit,
-        offset=offset,
+    filter_tid = task_id.strip() or None
+    ws_key = extract_task_id(request, task_id)
+    status_info = _build_crawler_status_payload(ws_key)
+
+    (links, links_total), (videos, videos_total) = await asyncio.gather(
+        asyncio.to_thread(
+            list_douyin_links,
+            task_id=filter_tid,
+            status=clean_status,
+            limit=limit,
+            offset=offset,
+        ),
+        asyncio.to_thread(
+            list_douyin_videos,
+            task_id=filter_tid,
+            limit=limit,
+            offset=offset,
+        ),
     )
     return json_resp(
         {
             "ok": True,
-            "total": total,
+            "workspace_task_id": ws_key,
+            "status": status_info,
+            "links": links,
+            "links_total": links_total,
+            "videos": videos,
+            "videos_total": videos_total,
             "limit": limit,
             "offset": offset,
-            "links": links,
         }
     )
