@@ -445,6 +445,46 @@ def test_colleague_b_retry_and_include_failed_manual_retry(isolated_env: Path, m
     assert retry_attempts["n"] == 2
 
 
+def test_colleague_b_parallel_fetch_respects_concurrency(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import time
+
+    client = TestClient(fastapi_app)
+    monkeypatch.setattr(config, "CRAWLER_DOUYIN_STATS_API_KEY", "test-b-key")
+    monkeypatch.setattr(config, "CRAWLER_B_FETCH_CONCURRENCY", 3)
+
+    refs = [{"title": f"视频{i}", "url": f"https://www.douyin.com/video/765344310272781850{i}"} for i in range(6)]
+    with patch.object(crawler_api, "_schedule_auto_fetch_from_b", return_value=False):
+        r_cb = client.post("/api/crawler/doubao/callback", json={"taskId": "sub-par-001", "status": "success", "references": refs})
+    assert r_cb.status_code == 200 and r_cb.json()["saved_count"] == 6
+
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def slow_stats(url, *, endpoint, api_key, timeout_sec=30.0):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            time.sleep(0.08)
+            vid = url.rstrip("/").split("/")[-1]
+            return {"aweme_id": vid, "title": f"标题-{vid}", "like_count": 100}
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    with patch.object(crawler_api, "_fetch_douyin_stats_sync", side_effect=slow_stats):
+        r_fetch = client.post(
+            "/api/crawler/douyin-links/fetch",
+            headers=_admin_headers(),
+            json={"task_id": "sub-par-001", "download_video": False},
+        )
+    assert r_fetch.status_code == 200
+    body = r_fetch.json()
+    assert body["fetched"] == 6 and body["failed"] == 0 and body["concurrency"] == 3
+    assert 2 <= state["peak"] <= 3
+
+
 def test_openapi_contains_crawler_endpoints():
     spec = json.loads((config.ROOT_DIR / "openapi.json").read_text(encoding="utf-8"))
     assert "/api/crawler/doubao/tasks" in spec["paths"]

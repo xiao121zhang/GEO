@@ -255,4 +255,5 @@ CRAWLER_DOUYIN_STATS_URL = (
     os.getenv("CRAWLER_DOUYIN_STATS_URL") or "http://101.42.223.208:23320/api/v1/douyin/video/stats"
 ).strip()
 CRAWLER_DOUYIN_STATS_API_KEY = (os.getenv("CRAWLER_DOUYIN_STATS_API_KEY") or "").strip()
+CRAWLER_B_FETCH_CONCURRENCY = _env_int("CRAWLER_B_FETCH_CONCURRENCY", 4, min_val=1, max_val=8)
 CRAWLER_MEDIA_DIR = DATA_DIR / "crawler_media"

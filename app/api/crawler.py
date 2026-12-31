@@ -1,7 +1,7 @@
 """豆包爬虫任务提交、回调接收与抖音视频链接分发接口。
 
 链路：
-1. 本系统调用 POST /api/crawler/doubao/tasks -> 向同事 A 提交提问词任务（固定 dispatchPriority='1'）。
+1. 本系统调用 POST /api/crawler/doubao/tasks -> 向同事 A 提交提问词任务（固定 dispatchPriority=1）。
 2. 同事 A 回调 POST /api/crawler/doubao/callback（带 taskId 与 references[]）
    -> 筛选仅保留抖音视频链接 -> 幂等写入 geo_douyin_links。
 3. 同事 B 调用 GET /api/crawler/douyin-links
@@ -818,108 +818,130 @@ async def fetch_douyin_links_from_b_async(
     if not rows:
         return {"processed": 0, "fetched": 0, "failed": 0, "items": []}
 
-    fetched_cnt = 0
-    failed_cnt = 0
-    results: list[dict[str, Any]] = []
-    touched_task_ids: set[str] = set()
+    concurrency = max(1, min(int(getattr(config, "CRAWLER_B_FETCH_CONCURRENCY", 4) or 4), 8))
+    sem = asyncio.Semaphore(concurrency)
+    batch_t0 = time.monotonic()
+    logger.info(
+        "[采集链路][3/4 批量并发拉取同事B] 开始: total_links=%d concurrency=%d download_video=%s",
+        len(rows),
+        concurrency,
+        download_video,
+    )
 
-    for row in rows:
+    async def _process_one(row: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
         link_id = int(row["id"])
         row_tid = str(row["task_id"] or "")
-        touched_task_ids.add(row_tid)
         url = str(row["url"] or "").strip()
-        try:
-            logger.info("[采集链路][3/4 拉取同事B] 开始: link_id=%d task_id=%s url=%s", link_id, row_tid, url)
-            t_b = time.monotonic()
-            stats = await asyncio.to_thread(
-                _call_with_retry_sync,
-                lambda u=url: _fetch_douyin_stats_sync(u, endpoint=endpoint, api_key=api_key),
-                max_attempts=CRAWLER_B_STATS_MAX_ATTEMPTS,
-                base_delay=2.0,
-                stage_label="3/4 拉取同事B",
-                context=f"link_id={link_id} task_id={row_tid}",
-            )
-            aweme_id = str(stats.get("aweme_id") or "").strip()
-            video_url = str(stats.get("video_url") or "").strip()
-            logger.info(
-                "[采集链路][3/4 拉取同事B] 成功: link_id=%d aweme_id=%s like=%s duration_ms=%s has_video_url=%s cost_ms=%d",
-                link_id,
-                aweme_id,
-                stats.get("like_count"),
-                stats.get("duration_ms"),
-                bool(video_url),
-                int((time.monotonic() - t_b) * 1000),
-            )
-            media_ref = ""
-            if download_video:
-                logger.info("[采集链路][4/4 下载MP4] 开始: link_id=%d aweme_id=%s", link_id, aweme_id)
-                t_dl = time.monotonic()
-                media_ref = await asyncio.to_thread(
+        async with sem:
+            try:
+                logger.info("[采集链路][3/4 拉取同事B] 开始: link_id=%d task_id=%s url=%s", link_id, row_tid, url)
+                t_b = time.monotonic()
+                stats = await asyncio.to_thread(
                     _call_with_retry_sync,
-                    lambda vu=video_url, aid=aweme_id: _download_mp4_sync(
-                        vu,
-                        aweme_id=aid,
-                        media_dir=config.CRAWLER_MEDIA_DIR,
-                    ),
-                    max_attempts=CRAWLER_B_MP4_MAX_ATTEMPTS,
-                    base_delay=3.0,
-                    stage_label="4/4 下载MP4",
-                    context=f"link_id={link_id} aweme_id={aweme_id}",
+                    lambda u=url: _fetch_douyin_stats_sync(u, endpoint=endpoint, api_key=api_key),
+                    max_attempts=CRAWLER_B_STATS_MAX_ATTEMPTS,
+                    base_delay=2.0,
+                    stage_label="3/4 拉取同事B",
+                    context=f"link_id={link_id} task_id={row_tid}",
                 )
-                mp4_path = config.CRAWLER_MEDIA_DIR / media_ref
-                size_mb = (mp4_path.stat().st_size / (1024 * 1024)) if mp4_path.exists() else 0.0
+                aweme_id = str(stats.get("aweme_id") or "").strip()
+                video_url = str(stats.get("video_url") or "").strip()
                 logger.info(
-                    "[采集链路][4/4 下载MP4] 完成: link_id=%d aweme_id=%s media_ref=%s size_mb=%.2f cost_ms=%d",
+                    "[采集链路][3/4 拉取同事B] 成功: link_id=%d aweme_id=%s like=%s duration_ms=%s has_video_url=%s cost_ms=%d",
                     link_id,
                     aweme_id,
-                    media_ref,
-                    size_mb,
-                    int((time.monotonic() - t_dl) * 1000),
+                    stats.get("like_count"),
+                    stats.get("duration_ms"),
+                    bool(video_url),
+                    int((time.monotonic() - t_b) * 1000),
                 )
-            saved_video = await asyncio.to_thread(
-                save_douyin_video,
-                link_id=link_id,
-                task_id=row_tid,
-                stats=stats,
-                media_ref=media_ref,
-            )
-            await asyncio.to_thread(update_douyin_link_status, link_id, "fetched")
-            fetched_cnt += 1
-            results.append(
-                {
-                    "id": link_id,
-                    "video_record_id": saved_video.get("id"),
-                    "task_id": row_tid,
-                    "url": url,
-                    "aweme_id": aweme_id,
-                    "media_ref": media_ref,
-                    "status": "fetched",
-                }
-            )
-        except Exception as exc:
-            err_msg = str(exc) or type(exc).__name__
-            logger.warning(
-                "[采集链路][3/4-4/4] 失败已标记failed: link_id=%d task_id=%s err=%s",
-                link_id,
-                row_tid,
-                err_msg[:240],
-            )
-            await asyncio.to_thread(update_douyin_link_status, link_id, "failed")
-            failed_cnt += 1
-            results.append(
-                {
-                    "id": link_id,
-                    "task_id": row_tid,
-                    "url": url,
-                    "status": "failed",
-                    "error": err_msg,
-                }
-            )
+                media_ref = ""
+                if download_video:
+                    logger.info("[采集链路][4/4 下载MP4] 开始: link_id=%d aweme_id=%s", link_id, aweme_id)
+                    t_dl = time.monotonic()
+                    media_ref = await asyncio.to_thread(
+                        _call_with_retry_sync,
+                        lambda vu=video_url, aid=aweme_id: _download_mp4_sync(
+                            vu,
+                            aweme_id=aid,
+                            media_dir=config.CRAWLER_MEDIA_DIR,
+                        ),
+                        max_attempts=CRAWLER_B_MP4_MAX_ATTEMPTS,
+                        base_delay=3.0,
+                        stage_label="4/4 下载MP4",
+                        context=f"link_id={link_id} aweme_id={aweme_id}",
+                    )
+                    mp4_path = config.CRAWLER_MEDIA_DIR / media_ref
+                    size_mb = (mp4_path.stat().st_size / (1024 * 1024)) if mp4_path.exists() else 0.0
+                    logger.info(
+                        "[采集链路][4/4 下载MP4] 完成: link_id=%d aweme_id=%s media_ref=%s size_mb=%.2f cost_ms=%d",
+                        link_id,
+                        aweme_id,
+                        media_ref,
+                        size_mb,
+                        int((time.monotonic() - t_dl) * 1000),
+                    )
+                saved_video = await asyncio.to_thread(
+                    save_douyin_video,
+                    link_id=link_id,
+                    task_id=row_tid,
+                    stats=stats,
+                    media_ref=media_ref,
+                )
+                await asyncio.to_thread(update_douyin_link_status, link_id, "fetched")
+                return (
+                    True,
+                    row_tid,
+                    {
+                        "id": link_id,
+                        "video_record_id": saved_video.get("id"),
+                        "task_id": row_tid,
+                        "url": url,
+                        "aweme_id": aweme_id,
+                        "media_ref": media_ref,
+                        "status": "fetched",
+                    },
+                )
+            except Exception as exc:
+                err_msg = str(exc) or type(exc).__name__
+                logger.warning(
+                    "[采集链路][3/4-4/4] 失败已标记failed: link_id=%d task_id=%s err=%s",
+                    link_id,
+                    row_tid,
+                    err_msg[:240],
+                )
+                await asyncio.to_thread(update_douyin_link_status, link_id, "failed")
+                return (
+                    False,
+                    row_tid,
+                    {
+                        "id": link_id,
+                        "task_id": row_tid,
+                        "url": url,
+                        "status": "failed",
+                        "error": err_msg,
+                    },
+                )
 
+    outcomes = await asyncio.gather(*[_process_one(row) for row in rows])
+    fetched_cnt = sum(1 for ok, _, _ in outcomes if ok)
+    failed_cnt = len(outcomes) - fetched_cnt
+    touched_task_ids = {tid for _, tid, _ in outcomes if tid}
+    results = [item for _, _, item in outcomes]
+
+    logger.info(
+        "[采集链路][3/4 批量并发拉取同事B] 完成: processed=%d fetched=%d failed=%d concurrency=%d cost_ms=%d",
+        len(rows),
+        fetched_cnt,
+        failed_cnt,
+        concurrency,
+        int((time.monotonic() - batch_t0) * 1000),
+    )
     summary = {
         "processed": len(rows),
         "fetched": fetched_cnt,
         "failed": failed_cnt,
+        "concurrency": concurrency,
         "media_dir": str(config.CRAWLER_MEDIA_DIR),
         "items": results,
     }
