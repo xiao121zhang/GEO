@@ -246,10 +246,17 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD") or "123456"
 # 7. 爬虫服务间回调、拉取与提交配置
 CRAWLER_CALLBACK_API_KEY = (os.getenv("CRAWLER_CALLBACK_API_KEY") or "").strip()
 CRAWLER_DOUBAO_TASK_URL = (
-    os.getenv("CRAWLER_DOUBAO_TASK_URL") or "http://101.42.223.208:23302/geo_spider/api/crawl/task"
+    os.getenv("CRAWLER_DOUBAO_TASK_URL") or "http://101.42.223.208:23301/geo_spider/api/crawl/task"
 ).strip()
-CRAWLER_DOUBAO_PHONE = (os.getenv("CRAWLER_DOUBAO_PHONE") or "13800138000").strip()
+CRAWLER_DOUBAO_PHONE = (os.getenv("CRAWLER_DOUBAO_PHONE") or "").strip()
+CRAWLER_DOUBAO_LOGIN_ID = (os.getenv("CRAWLER_DOUBAO_LOGIN_ID") or CRAWLER_DOUBAO_PHONE or "").strip()
+CRAWLER_DOUBAO_LOGIN_PWD = os.getenv("CRAWLER_DOUBAO_LOGIN_PWD") or ""
 CRAWLER_DOUBAO_PLATFORM = (os.getenv("CRAWLER_DOUBAO_PLATFORM") or "doubao_app").strip()
+CRAWLER_DOUBAO_CRAWL_MODE = _env_int("CRAWLER_DOUBAO_CRAWL_MODE", 0, min_val=0)
+CRAWLER_DOUBAO_WEB_SEARCH = _env_int("CRAWLER_DOUBAO_WEB_SEARCH", 1, min_val=0)
+CRAWLER_DOUBAO_PROXY_SERVER = (os.getenv("CRAWLER_DOUBAO_PROXY_SERVER") or "").strip()
+CRAWLER_DOUBAO_PROXY_USERNAME = (os.getenv("CRAWLER_DOUBAO_PROXY_USERNAME") or "").strip()
+CRAWLER_DOUBAO_PROXY_PASSWORD = os.getenv("CRAWLER_DOUBAO_PROXY_PASSWORD") or ""
 CRAWLER_WEBHOOK_URL = (os.getenv("CRAWLER_WEBHOOK_URL") or "").strip()
 CRAWLER_DOUYIN_STATS_URL = (
     os.getenv("CRAWLER_DOUYIN_STATS_URL") or "http://101.42.223.208:23320/api/v1/douyin/video/stats"

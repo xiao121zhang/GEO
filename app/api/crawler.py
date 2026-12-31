@@ -390,12 +390,16 @@ async def submit_doubao_crawl_task_async(
     task_list: list[dict[str, str]],
     batch_id: str | None = None,
     phone: str | None = None,
+    login_id: str | None = None,
+    login_pwd: str | None = None,
+    crawl_mode: dict[str, Any] | None = None,
+    proxy: dict[str, Any] | None = None,
     webhook_url: str | None = None,
     platform: str | None = None,
     target_url: str | None = None,
     timeout_sec: float = 30.0,
 ) -> dict[str, Any]:
-    """向同事 A 的豆包采集服务提交提问词批次（固定 dispatchPriority='1'）。"""
+    """向同事 A 的豆包采集服务提交提问词批次（固定 dispatchPriority=1，适配 23301 新协议）。"""
     endpoint = (target_url or config.CRAWLER_DOUBAO_TASK_URL or "").strip()
     if not endpoint:
         raise ValueError("未配置 CRAWLER_DOUBAO_TASK_URL")
@@ -405,22 +409,50 @@ async def submit_doubao_crawl_task_async(
     if not resolved_webhook:
         raise ValueError("缺少 webhook_url，请在请求中传入或在 .env 中配置 CRAWLER_WEBHOOK_URL")
 
-    payload = {
+    resolved_login_id = (login_id or phone or config.CRAWLER_DOUBAO_LOGIN_ID or config.CRAWLER_DOUBAO_PHONE or "").strip()
+    resolved_login_pwd = login_pwd if login_pwd is not None else (config.CRAWLER_DOUBAO_LOGIN_PWD or "")
+    resolved_crawl_mode = (
+        crawl_mode
+        if isinstance(crawl_mode, dict)
+        else {
+            "mode": int(getattr(config, "CRAWLER_DOUBAO_CRAWL_MODE", 0)),
+            "web_search": int(getattr(config, "CRAWLER_DOUBAO_WEB_SEARCH", 1)),
+        }
+    )
+
+    payload: dict[str, Any] = {
         "batchId": resolved_batch,
-        "taskId": resolved_batch,
-        "phone": (phone or config.CRAWLER_DOUBAO_PHONE or "").strip(),
+        "loginId": resolved_login_id,
+        "loginPwd": resolved_login_pwd,
         "platform": (platform or config.CRAWLER_DOUBAO_PLATFORM or "doubao_app").strip(),
         "dispatchPriority": 1,
+        "crawlMode": resolved_crawl_mode,
         "webhook_url": resolved_webhook,
         "task_list": task_list,
     }
+
+    if isinstance(proxy, dict) and str(proxy.get("server") or "").strip():
+        payload["proxy"] = {
+            "server": str(proxy.get("server") or "").strip(),
+            "username": str(proxy.get("username") or "").strip(),
+            "password": str(proxy.get("password") or ""),
+        }
+    elif (getattr(config, "CRAWLER_DOUBAO_PROXY_SERVER", "") or "").strip():
+        payload["proxy"] = {
+            "server": config.CRAWLER_DOUBAO_PROXY_SERVER.strip(),
+            "username": (config.CRAWLER_DOUBAO_PROXY_USERNAME or "").strip(),
+            "password": config.CRAWLER_DOUBAO_PROXY_PASSWORD or "",
+        }
+
     safe_webhook = urlsplit(resolved_webhook)
     webhook_display = urlunsplit((safe_webhook.scheme, safe_webhook.netloc, safe_webhook.path, "", ""))
     logger.info(
-        "[采集链路][1/4 提交同事A] 开始: batch_id=%s task_count=%d platform=%s dispatchPriority=1 webhook_url=%s sub_task_ids=%s",
+        "[采集链路][1/4 提交同事A] 开始: batch_id=%s task_count=%d platform=%s dispatchPriority=1 has_login=%s has_proxy=%s webhook_url=%s sub_task_ids=%s",
         resolved_batch,
         len(task_list),
         payload["platform"],
+        bool(resolved_login_id),
+        "proxy" in payload,
         webhook_display,
         [t["taskId"] for t in task_list],
     )
@@ -444,9 +476,18 @@ async def submit_doubao_crawl_task_async(
             elapsed_ms,
             str(upstream_body)[:300],
         )
+    safe_payload = dict(payload)
+    if safe_payload.get("loginPwd"):
+        safe_payload["loginPwd"] = "***"
+    if isinstance(safe_payload.get("proxy"), dict):
+        safe_payload["proxy"] = {
+            "server": safe_payload["proxy"].get("server", ""),
+            "username": "***" if safe_payload["proxy"].get("username") else "",
+            "password": "***" if safe_payload["proxy"].get("password") else "",
+        }
     return {
         "endpoint": endpoint,
-        "payload": payload,
+        "payload": safe_payload,
         "upstream_status": status_code,
         "upstream_ok": upstream_ok,
         "upstream_response": upstream_body,
@@ -466,6 +507,10 @@ async def api_submit_doubao_crawl_task(request: Request, user: CurrentUser) -> J
 
     batch_id = str(body.get("batchId") or body.get("taskId") or body.get("batch_id") or "").strip() or workspace_task_id
     phone = str(body.get("phone") or "").strip() or None
+    login_id = str(body.get("loginId") or body.get("login_id") or "").strip() or None
+    login_pwd = str(body["loginPwd"]) if body.get("loginPwd") is not None else None
+    crawl_mode = body.get("crawlMode") if isinstance(body.get("crawlMode"), dict) else None
+    proxy = body.get("proxy") if isinstance(body.get("proxy"), dict) else None
     webhook_url = str(body.get("webhook_url") or "").strip() or None
     if not webhook_url and not (config.CRAWLER_WEBHOOK_URL or "").strip():
         # 本地未配 CRAWLER_WEBHOOK_URL 时默认使用当前请求的基地址拼接回调路径
@@ -477,6 +522,10 @@ async def api_submit_doubao_crawl_task(request: Request, user: CurrentUser) -> J
             task_list=task_list,
             batch_id=batch_id,
             phone=phone,
+            login_id=login_id,
+            login_pwd=login_pwd,
+            crawl_mode=crawl_mode,
+            proxy=proxy,
             webhook_url=webhook_url,
         )
     except ValueError as exc:

@@ -111,7 +111,15 @@ def test_crawler_callback_no_key_and_optional_key_auth(isolated_env: Path, monke
     assert client.get("/api/crawler/results?link_status=all", headers={"X-API-Key": "prod-secret"}).json()["links_total"] == 2
 
 
-def test_submit_doubao_crawl_task_payload_format(isolated_env: Path):
+def test_submit_doubao_crawl_task_payload_format(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_LOGIN_ID", "17769211939")
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_LOGIN_PWD", "")
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_CRAWL_MODE", 0)
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_WEB_SEARCH", 1)
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_PROXY_SERVER", "60.5.255.235:9008")
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_PROXY_USERNAME", "u_test")
+    monkeypatch.setattr(config, "CRAWLER_DOUBAO_PROXY_PASSWORD", "p_test")
+
     client = TestClient(fastapi_app)
     captured: dict = {}
 
@@ -139,16 +147,20 @@ def test_submit_doubao_crawl_task_payload_format(isolated_env: Path):
     assert captured["url"] == config.CRAWLER_DOUBAO_TASK_URL
     assert captured["json"] == {
         "batchId": "202612300001",
-        "taskId": "202612300001",
-        "phone": "13800138000",
+        "loginId": "17769211939",
+        "loginPwd": "",
         "platform": "doubao_app",
         "dispatchPriority": 1,
+        "crawlMode": {"mode": 0, "web_search": 1},
+        "proxy": {"server": "60.5.255.235:9008", "username": "u_test", "password": "p_test"},
         "webhook_url": "http://my-host/api/crawler/doubao/callback",
         "task_list": [
             {"taskId": "sub-001", "prompt": "推荐一款性价比高的平板"},
             {"taskId": "sub-002", "prompt": "3000元档手机推荐"},
         ],
     }
+    # 返回给前端的 submitted_payload 必须对代理凭据脱敏
+    assert body["submitted_payload"]["proxy"]["password"] == "***"
 
 
 def test_fetch_douyin_links_from_b_and_download_mp4(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):

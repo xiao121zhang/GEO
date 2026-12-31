@@ -1,6 +1,6 @@
 let busy = false;
 let crawlWebhookDraft = '';
-let crawlPhoneDraft = '13800138000';
+let crawlPhoneDraft = '';
 let crawlLastSubmission = null;
 let crawlLinksLoading = false;
 let crawlFetchingB = false;
@@ -185,8 +185,8 @@ function collectionPage() {
           <input id="crawlWebhook" value="${esc(webhookVal)}" oninput="crawlWebhookDraft=this.value.trim()" placeholder="http://你的可达地址/api/crawler/doubao/callback">
         </div>
         <div>
-          <label for="crawlPhone">手机号（phone）</label>
-          <input id="crawlPhone" value="${esc(crawlPhoneDraft)}" oninput="crawlPhoneDraft=this.value.trim()" placeholder="13800138000">
+          <label for="crawlPhone">采集账号（loginId，留空则用服务端配置）</label>
+          <input id="crawlPhone" value="${esc(crawlPhoneDraft)}" oninput="crawlPhoneDraft=this.value.trim()" placeholder="留空默认使用 .env 的 CRAWLER_DOUBAO_LOGIN_ID">
         </div>
       </div>`
     : '';
@@ -308,7 +308,7 @@ async function collect() {
     return;
   }
   const webhookUrl = ($('crawlWebhook')?.value || defaultCrawlWebhookUrl()).trim();
-  const phone = ($('crawlPhone')?.value || crawlPhoneDraft || '13800138000').trim();
+  const phone = ($('crawlPhone')?.value || crawlPhoneDraft || '').trim();
   crawlWebhookDraft = webhookUrl;
   crawlPhoneDraft = phone;
 
