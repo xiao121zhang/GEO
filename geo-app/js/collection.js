@@ -16,11 +16,79 @@ let crawlStatusInfo = null;
 
 let ruleAnalysisSourceMode = 'crawler';
 let ruleAnalysisSubmitting = false;
+let ruleAnalysisApplying = false;
 let ruleAnalysisRun = null;
 let ruleAnalysisPollTimer = null;
 let ruleAnalysisHistory = [];
 let ruleGroupFilter = '';
 let selectedRuleKeys = new Set();
+
+const RULE_ANALYSIS_EXPORT_FILENAME = 'GEO样本分析规则.md';
+
+function _ruleSectionLabel(r) {
+  const sec = String(r?.section || '').trim();
+  if (sec) return sec;
+  const dim = r?.dimension || '';
+  const temporal = r?.temporal_scope || '';
+  if (dim === 'title' || r?.evidence_scope === 'title') return '标题';
+  if (r?.evidence_scope === 'metadata') return '时长';
+  if (temporal === 'opening') return '开场';
+  if (temporal === 'ending') return '结尾';
+  if (dim === 'proof_credibility') return '论证';
+  if (dim === 'visual_subtitle') return '画面';
+  if (temporal === 'body' || dim === 'script_structure') return '正文';
+  return '全局';
+}
+
+function _ruleDisplayName(item) {
+  const r = item.rule || {};
+  const explicit = String(r.rule_name || '').trim();
+  if (explicit) return explicit;
+  if (item.isDynamic && String(r.feature_name || '').trim()) return String(r.feature_name).trim();
+  const raw = String(r.rule || '').trim();
+  return raw.length > 14 ? `${raw.slice(0, 14)}…` : raw || '未命名规则';
+}
+
+function _buildSelectedRulesMarkdown(selectedItems, run) {
+  const lines = [
+    '# GEO 样本分析规则',
+    '',
+    `> 来源：规则分析任务 \`${run?.run_id || '-'}\` · 共选用 ${selectedItems.length} 条可执行创作规则`,
+    '',
+  ];
+  const byGroup = new Map();
+  for (const item of selectedItems) {
+    const gk = item.groupLabel || '默认分组';
+    if (!byGroup.has(gk)) byGroup.set(gk, []);
+    byGroup.get(gk).push(item);
+  }
+  let idx = 0;
+  for (const [groupLabel, items] of byGroup.entries()) {
+    lines.push(`## 适用分组：${groupLabel}`, '');
+    for (const item of items) {
+      idx += 1;
+      const r = item.rule || {};
+      const st = r.stats || {};
+      const sec = _ruleSectionLabel(r);
+      const name = _ruleDisplayName(item);
+      const srcLabel = item.isDynamic ? 'AI发现' : '样本分析';
+      lines.push(`### ${idx}. [${sec}] ${name}`);
+      lines.push(`- **执行要求**：${String(r.rule || '').trim()}`);
+      if (String(r.actionable_suggestion || '').trim()) {
+        lines.push(`- **写稿建议**：${String(r.actionable_suggestion).trim()}`);
+      }
+      if (String(r.shooting_requirement || '').trim()) {
+        lines.push(`- **拍摄/剪辑要求**：${String(r.shooting_requirement).trim()}`);
+      }
+      if (String(r.applicable_condition || '').trim()) {
+        lines.push(`- **适用条件**：${String(r.applicable_condition).trim()}`);
+      }
+      lines.push(`- **来源与支持率**：${srcLabel} · ${st.support_rate_display || '样本核验通过'}`);
+      lines.push('');
+    }
+  }
+  return lines.join('\n').trim() + '\n';
+}
 
 function collectionWords() {
   const words = state.words || [];
@@ -63,9 +131,11 @@ function _subTaskQuestionMap() {
 }
 
 function _resolveVideoQuestionText(videoRow) {
+  if (videoRow.question_text) return videoRow.question_text;
   const subMap = _subTaskQuestionMap();
   if (subMap.has(videoRow.task_id)) return subMap.get(videoRow.task_id);
   const link = crawlDouyinLinks.find(l => l.id === videoRow.link_id || l.task_id === videoRow.task_id);
+  if (link?.question_text) return link.question_text;
   if (link && subMap.has(link.task_id)) return subMap.get(link.task_id);
   return videoRow.task_id || '-';
 }
@@ -107,9 +177,9 @@ function _scheduleCrawlPoll() {
     if (shouldContinue) {
       _scheduleCrawlPoll();
     } else if (stage === 'callback_empty') {
-      toast(crawlStatusInfo.message || '同事 A 已回调，但本次回答未包含抖音视频链接');
+      toast(crawlStatusInfo.message || '豆包检索已完成，但本次回答未引用抖音视频');
     } else if (stage === 'timed_out') {
-      toast('等待同事 A 回调已超 5 分钟，请查看日志 [采集链路] 或重新采集');
+      toast('采集等待已超 5 分钟，请稍后点击「刷新结果」或重新采集');
     } else if (crawlDouyinVideos.length > 0 && !state.collected) {
       state.collected = true;
       save();
@@ -160,11 +230,11 @@ function collectionPage() {
         <div class="row between small muted">
           <span>${esc(
             busy
-              ? '正在向豆包采集服务（同事 A）提交提问词…'
+              ? '正在提交采集任务…'
               : stMsg ||
                   (pendingLinks > 0
-                    ? `已收到 ${crawlDouyinLinks.length} 条抖音回调链接，后台正在自动调用同事 B 拉取视频数据并下载 MP4（剩余 ${pendingLinks} 条）…`
-                    : '已发送给同事 A（dispatchPriority=1），等待豆包采集回调（预计 2 分钟内）…')
+                    ? `已筛选出 ${crawlDouyinLinks.length} 条抖音视频链接，正在获取视频数据与素材（剩余 ${pendingLinks} 条）…`
+                    : '采集任务已提交，正在等待豆包检索结果返回（预计 2 分钟内）…')
           )}</span>
           <span>已完成 ${crawlDouyinVideos.length} 条</span>
         </div>
@@ -195,17 +265,17 @@ function collectionPage() {
     <div class="row between" style="flex-wrap:wrap;gap:12px">
       <div>
         <h2>视频采集</h2>
-        <p class="muted small">提交提问词给同事 A → 回调自动筛选抖音链接 → 后台自动调用同事 B 拉取完整视频数据并下载 MP4 至 <code>data/crawler_media/</code>。</p>
+        <p class="muted small">提交提问词后，系统将自动检索豆包引用结果、筛选抖音视频并获取视频素材与互动数据。</p>
       </div>
       ${rightBtns}
     </div>
     <div class="params">
-      <span>采集来源 <b>豆包（doubao_app）</b></span>
+      <span>采集来源 <b>豆包</b></span>
       <span>已确认提问词 <b>${queue.length} 个</b></span>
-      <span>已回调抖音链接 <b>${crawlDouyinLinks.length} 条</b></span>
-      <span>已获取视频与 MP4 <b>${crawlDouyinVideos.length} 条</b></span>
+      <span>已匹配抖音链接 <b>${crawlDouyinLinks.length} 条</b></span>
+      <span>已就绪视频 <b>${crawlDouyinVideos.length} 条</b></span>
       <button class="link" onclick="listWords()">查看提问词</button>
-      <button class="link" onclick="crawlShowAdvanced=!crawlShowAdvanced;render()">${crawlShowAdvanced ? '收起回调配置' : '配置回调地址'}</button>
+      <button class="link" onclick="crawlShowAdvanced=!crawlShowAdvanced;render()">${crawlShowAdvanced ? '收起高级设置' : '高级设置'}</button>
     </div>
     ${advancedBox}
     ${progressBanner}
@@ -222,12 +292,12 @@ function collectionPage() {
       </div>
       <div class="row" style="gap:8px;flex-wrap:wrap">
         <select class="compactSelect" aria-label="按提问词筛选" onchange="crawlWordFilter=this.value;render()">
-          <option value="">全部提问词 / 任务</option>
+          <option value="">全部提问词</option>
           ${questionNames.map(q => `<option value="${esc(q)}" ${crawlWordFilter === q ? 'selected' : ''}>${esc(q)}</option>`).join('')}
         </select>
         ${
           pendingLinks > 0 || failedLinks > 0
-            ? `<button onclick="fetchDouyinFromB()" ${crawlFetchingB ? 'disabled' : ''}>${crawlFetchingB ? '拉取中…' : '手动重试未完成项'}</button>`
+            ? `<button onclick="fetchDouyinFromB()" ${crawlFetchingB ? 'disabled' : ''}>${crawlFetchingB ? '重试中…' : '重试未完成项'}</button>`
             : ''
         }
         <button onclick="loadDouyinLinks()" ${crawlLinksLoading ? 'disabled' : ''}>${crawlLinksLoading ? '刷新中…' : '刷新结果'}</button>
@@ -239,7 +309,7 @@ function collectionPage() {
             <thead>
               <tr>
                 <th>视频标题 / 链接</th>
-                <th>关联提问词 / task_id</th>
+                <th>关联提问词</th>
                 <th>时长</th>
                 <th>点赞</th>
                 <th>评论</th>
@@ -271,14 +341,14 @@ function collectionPage() {
         : `<div class="empty">
             <p>${
               crawlDouyinLinks.length
-                ? `已收到 ${crawlDouyinLinks.length} 条抖音回调链接，正在自动拉取同事 B 视频数据与 MP4，请稍候或点击右上角「刷新结果」。`
-                : '暂无采集结果，点击上方「启动采集」发送提问词给同事 A，回调完成后将自动拉取同事 B 的视频数据并展示在此。'
+                ? `已筛选出 ${crawlDouyinLinks.length} 条抖音视频链接，正在获取视频数据与素材，请稍候或点击右上角「刷新结果」。`
+                : '暂无采集结果，点击上方「启动采集」后，系统将自动采集豆包引用的抖音视频并展示在此。'
             }</p>
           </div>`
     }
   </div>`;
 
-  return head('视频采集', '自动衔接同事 A 豆包采集回调与同事 B 抖音视频数据拉取，采集完成后直接进入规则分析。') + topCard + resultCard;
+  return head('视频采集', '自动采集豆包回答中引用的抖音视频及互动数据，完成后可直接进入规则分析。') + topCard + resultCard;
 }
 
 function videoDetail(idx) {
@@ -293,7 +363,7 @@ function videoDetail(idx) {
     <p class="muted small">作者：<b>${esc(v.author_name || '-')}</b>　·　发布时间：${esc(v.publish_time || '-')}　·　时长：${_formatDurationMs(v.duration_ms)}</p>
     <p>点赞：<b>${_formatCount(v.like_count)}</b>　评论：<b>${_formatCount(v.comment_count)}</b>　收藏：<b>${_formatCount(v.collect_count)}</b>　转发：<b>${_formatCount(v.share_count)}</b></p>
     ${videoLink ? `<p>抖音链接：<a href="${esc(videoLink)}" target="_blank" rel="noopener noreferrer">${esc(videoLink)}</a></p>` : ''}
-    <p>本地 MP4：<code>${esc(v.media_ref ? `data/crawler_media/${v.media_ref}` : '未下载')}</code></p>
+    <p>视频素材：${v.media_ref ? '<span class="tag green">已就绪</span>' : '<span class="tag orange">未获取</span>'}</p>
     ${v.content ? `<h3>发布文案</h3><p>${esc(v.content)}</p>` : ''}
     ${linkRow?.answer ? `<h3>豆包回答摘要</h3><p class="small muted">${esc(linkRow.answer)}</p>` : ''}`
   );
@@ -332,14 +402,14 @@ async function collect() {
     if (res.ok && data.ok) {
       state.confirmed = true;
       save();
-      toast(`已发送 ${data.task_count} 条提问词给同事 A，回调后将自动拉取同事 B 视频数据`);
+      toast(`已提交 ${data.task_count} 条提问词，正在等待豆包检索并自动获取视频数据`);
       _scheduleCrawlPoll();
     } else {
-      toast(data.error || `发送失败（HTTP ${data.upstream_status || res.status}）`);
+      toast(data.error || `提交失败（HTTP ${data.upstream_status || res.status}）`);
     }
   } catch (err) {
     crawlLastSubmission = { ok: false, error: err.message || '请求异常' };
-    toast(err.message || '发送失败，请检查网络连接');
+    toast(err.message || '提交失败，请检查网络连接');
   } finally {
     busy = false;
     render();
@@ -358,13 +428,13 @@ async function fetchDouyinFromB() {
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
-      toast(data.error || '拉取同事 B 数据失败');
+      toast(data.error || '重试获取视频数据失败');
       return;
     }
-    toast(`处理 ${data.processed} 条：成功 ${data.fetched} 条，失败 ${data.failed} 条`);
+    toast(`重试完成（共 ${data.processed} 条）：成功 ${data.fetched} 条，失败 ${data.failed} 条`);
     await loadDouyinLinks({ silent: true });
   } catch (err) {
-    toast(err.message || '拉取同事 B 数据失败');
+    toast(err.message || '重试获取视频数据失败');
   } finally {
     crawlFetchingB = false;
     render();
@@ -518,10 +588,10 @@ function analysisPage() {
           <thead>
             <tr>
               <th style="width:36px"><input type="checkbox" aria-label="全选规则" ${selectedCount === allRules.length && allRules.length > 0 ? 'checked' : ''} onchange="toggleAnalyzedRules(this.checked)"></th>
-              <th>规则 / 分组与维度</th>
-              <th>可执行建议 / 适用条件</th>
-              <th>来源 & 样本支持率</th>
-              <th>操作</th>
+              <th style="width:24%">规则名称</th>
+              <th>执行要求 / 拍摄要求</th>
+              <th style="width:18%">来源与支持率</th>
+              <th style="width:84px">样本</th>
             </tr>
           </thead>
           <tbody>
@@ -530,19 +600,28 @@ function analysisPage() {
                 const r = item.rule;
                 const st = r.stats || {};
                 const checked = selectedRuleKeys.has(item.key);
+                const sectionLabel = _ruleSectionLabel(r);
+                const displayName = _ruleDisplayName(item);
+                const sourceLabel = item.isDynamic ? 'AI发现' : '样本分析';
+                const shootingReq = String(r.shooting_requirement || '').trim();
+                const writeSug = String(r.actionable_suggestion || '').trim();
                 return `<tr>
                   <td><input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleOneAnalyzedRule('${item.key}', this.checked)"></td>
                   <td>
-                    <b>${item.isDynamic ? `[动态·${esc(r.feature_name || '特征')}] ` : ''}${esc(r.rule || '')}</b>
-                    <span class="subline">${esc(item.groupLabel)} · ${esc(r.dimension || '')} (${esc(r.evidence_scope || '')} / ${esc(r.temporal_scope || '')})</span>
+                    <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center">
+                      <b>${esc(displayName)}</b>
+                      <span class="tag">${esc(sectionLabel)}</span>
+                    </div>
+                    <span class="subline">${esc(item.groupLabel)}</span>
                   </td>
                   <td>
-                    ${esc(r.actionable_suggestion || '-')}
-                    ${r.applicable_condition ? `<span class="subline">适用：${esc(r.applicable_condition)}</span>` : ''}
+                    <div>${esc(r.rule || '')}</div>
+                    ${writeSug ? `<span class="subline">写稿建议：${esc(writeSug)}</span>` : ''}
+                    ${shootingReq ? `<span class="subline">拍摄/剪辑：${esc(shootingReq)}</span>` : ''}
                   </td>
                   <td>
-                    <span class="tag">${item.isDynamic ? '动态发现' : '样本分析'}</span>
-                    <span class="subline">支持率 ${esc(st.support_rate_display || '无')}（支持 ${st.support_count ?? 0} / 反例 ${st.counterexample_count ?? 0} / 有效 ${st.valid_video_count ?? 0}）</span>
+                    <span class="tag">${sourceLabel}</span>
+                    <span class="subline">支持率 ${esc(st.support_rate_display || '无')}</span>
                   </td>
                   <td><button class="link" onclick="showRuleEvidenceModal('${item.key}')">查看样本</button></td>
                 </tr>`;
@@ -553,9 +632,11 @@ function analysisPage() {
         <div class="row between cardEnd">
           <div>
             <b>已选择 ${selectedCount} / ${allRules.length} 条规则</b>
-            <span class="subline">运行编号 ${esc(run.run_id)} · 来源 ${esc(run.source)}</span>
+            <span class="subline">将自动保存为当前任务规则文档 <code>${RULE_ANALYSIS_EXPORT_FILENAME}</code>（同名自动更新）并带入脚本生成</span>
           </div>
-          <button class="primary" onclick="go(4)">进入脚本生成　→</button>
+          <button class="primary" onclick="applySelectedRulesAndGoToScript()" ${ruleAnalysisApplying ? 'disabled' : ''}>${
+            ruleAnalysisApplying ? '正在写入规则库…' : '应用选中规则，进入脚本生成　→'
+          }</button>
         </div>
       </div>`
     : !isRunning && !run
@@ -600,13 +681,18 @@ function showRuleEvidenceModal(key) {
   if (!item) return;
   const r = item.rule;
   const st = r.stats || {};
+  const sectionLabel = _ruleSectionLabel(r);
+  const displayName = _ruleDisplayName(item);
+  const sourceLabel = item.isDynamic ? 'AI发现' : '样本分析';
   const supHtml = (r.support_videos || [])
     .map(sv => {
       const evs = (sv.evidence || [])
         .map(e =>
           e.ref_type === 'title_snapshot'
             ? `[标题] ${esc(e.title || '')}`
-            : `[${esc(e.time_range || e.evidence_id || '')}] ${esc(e.text || '')}`
+            : e.ref_type === 'metadata'
+              ? `[时长] ${esc(String(e.duration_sec ?? ''))}秒`
+              : `[${esc(e.time_range || e.evidence_id || '')}] ${esc(e.text || '')}`
         )
         .join('<br>');
       return `<div style="padding:8px 0;border-bottom:1px solid #edf0f5"><b>支持 · ${esc((sv.video_ids || []).join(',') || sv.video_key)}</b><div class="small muted">${evs || esc(sv.reason || '')}</div></div>`;
@@ -617,13 +703,64 @@ function showRuleEvidenceModal(key) {
     .join('');
   modal(
     '规则样本依据',
-    `<h3>${esc(r.rule || '')}</h3>
-    <p class="muted small">${esc(item.groupLabel)} · 维度 ${esc(r.dimension || '')} · 支持率 <b>${esc(st.support_rate_display || '无')}</b></p>
-    ${r.actionable_suggestion ? `<p><b>可执行建议：</b>${esc(r.actionable_suggestion)}</p>` : ''}
+    `<h3>${esc(displayName)} <span class="tag">${esc(sectionLabel)}</span> <span class="tag">${sourceLabel}</span></h3>
+    <p class="muted small">${esc(item.groupLabel)} · 支持率 <b>${esc(st.support_rate_display || '无')}</b></p>
+    <p><b>执行要求：</b>${esc(r.rule || '')}</p>
+    ${r.actionable_suggestion ? `<p><b>写稿建议：</b>${esc(r.actionable_suggestion)}</p>` : ''}
+    ${r.shooting_requirement ? `<p><b>拍摄/剪辑要求：</b>${esc(r.shooting_requirement)}</p>` : ''}
+    ${r.applicable_condition ? `<p><b>适用条件：</b>${esc(r.applicable_condition)}</p>` : ''}
     <h3 style="margin-top:14px">支持样本（${(r.support_videos || []).length}）</h3>
     ${supHtml || '<p class="muted small">无</p>'}
     ${ceHtml ? `<h3 style="margin-top:14px">反例样本（${(r.counterexamples || []).length}）</h3>${ceHtml}` : ''}`
   );
+}
+
+async function applySelectedRulesAndGoToScript() {
+  if (ruleAnalysisApplying) return;
+  const allRules = _flattenAnalyzedRules(ruleAnalysisRun);
+  const selected = allRules.filter(x => selectedRuleKeys.has(x.key));
+  if (!selected.length) {
+    toast('请先勾选至少 1 条要应用的规则');
+    return;
+  }
+
+  ruleAnalysisApplying = true;
+  render();
+  try {
+    const mdText = _buildSelectedRulesMarkdown(selected, ruleAnalysisRun);
+    const formData = new FormData();
+    const blob = new Blob([mdText], { type: 'text/markdown;charset=utf-8' });
+    formData.append('rules_file', blob, RULE_ANALYSIS_EXPORT_FILENAME);
+    if (typeof currentTaskId !== 'undefined' && currentTaskId) {
+      formData.append('task_id', currentTaskId);
+    }
+
+    const resp = await apiFetch('/api/rules', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      toast(data.error || `保存规则到当前任务失败（HTTP ${resp.status}）`);
+      return;
+    }
+    if (typeof scriptDraft !== 'undefined' && scriptDraft) {
+      scriptDraft.ruleFiles = Array.isArray(data.files) ? data.files : [];
+      if (!Array.isArray(scriptDraft.customRuleFiles)) scriptDraft.customRuleFiles = [];
+      if (!scriptDraft.customRuleFiles.includes(RULE_ANALYSIS_EXPORT_FILENAME)) {
+        scriptDraft.customRuleFiles.push(RULE_ANALYSIS_EXPORT_FILENAME);
+      }
+    }
+    state.rules = true;
+    save();
+    toast(`已将 ${selected.length} 条规则写入 ${RULE_ANALYSIS_EXPORT_FILENAME}，进入脚本生成`);
+    go(4);
+  } catch (err) {
+    toast(err?.message || '写入规则库失败，请确认后端服务已启动');
+  } finally {
+    ruleAnalysisApplying = false;
+    if (page === 3) render();
+  }
 }
 
 function restoreRuleSelection() {

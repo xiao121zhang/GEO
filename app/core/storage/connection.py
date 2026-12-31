@@ -230,6 +230,10 @@ def _migrate_geo_douyin_links_mysql(cur) -> None:
         )
         cur.execute("ALTER TABLE geo_douyin_links DROP COLUMN url_hash")
         cur.execute("ALTER TABLE geo_douyin_links ADD UNIQUE KEY uk_geo_dy_task_url (task_id, url)")
+    if "question_text" not in cols:
+        cur.execute(
+            "ALTER TABLE geo_douyin_links ADD COLUMN question_text VARCHAR(255) NOT NULL DEFAULT '' COMMENT '对应提问词' AFTER task_id"
+        )
     if "answer" not in cols:
         cur.execute(
             "ALTER TABLE geo_douyin_links ADD COLUMN answer MEDIUMTEXT NULL COMMENT '豆包回答正文' AFTER url"
@@ -258,9 +262,13 @@ def _migrate_geo_douyin_links_mysql(cur) -> None:
 
 
 def _migrate_geo_douyin_videos_mysql(cur) -> None:
-    """清理 geo_douyin_videos 表中无用/重复列，仅保留业务与规则分析必需字段。"""
+    """清理 geo_douyin_videos 表中无用/重复列并补齐 question_text，仅保留业务与规则分析必需字段。"""
     cur.execute("SHOW COLUMNS FROM geo_douyin_videos")
     cols = {row["Field"] for row in cur.fetchall()}
+    if "question_text" not in cols:
+        cur.execute(
+            "ALTER TABLE geo_douyin_videos ADD COLUMN question_text VARCHAR(255) NOT NULL DEFAULT '' COMMENT '对应提问词' AFTER task_id"
+        )
     obsolete_cols = (
         "detail_url",
         "content_type",
@@ -281,6 +289,7 @@ def _migrate_geo_douyin_videos_sqlite(conn) -> None:
         "id",
         "link_id",
         "task_id",
+        "question_text",
         "aweme_id",
         "title",
         "content",
@@ -298,12 +307,14 @@ def _migrate_geo_douyin_videos_sqlite(conn) -> None:
     }
     if cols == expected:
         return
+    q_expr = "question_text" if "question_text" in cols else "''"
     conn.executescript(
-        """
+        f"""
         CREATE TABLE geo_douyin_videos_new (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             link_id INTEGER NOT NULL,
             task_id TEXT NOT NULL,
+            question_text TEXT NOT NULL DEFAULT '',
             aweme_id TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL DEFAULT '',
             content TEXT NOT NULL DEFAULT '',
@@ -321,12 +332,12 @@ def _migrate_geo_douyin_videos_sqlite(conn) -> None:
             UNIQUE(link_id)
         );
         INSERT OR IGNORE INTO geo_douyin_videos_new (
-            id, link_id, task_id, aweme_id, title, content, author_name, publish_time,
+            id, link_id, task_id, question_text, aweme_id, title, content, author_name, publish_time,
             like_count, comment_count, collect_count, share_count, duration_ms,
             video_url, media_ref, created_at, updated_at
         )
         SELECT
-            id, link_id, task_id, aweme_id, title, content, author_name, publish_time,
+            id, link_id, task_id, {q_expr}, aweme_id, title, content, author_name, publish_time,
             like_count, comment_count, collect_count, share_count, duration_ms,
             video_url, media_ref, created_at, updated_at
         FROM geo_douyin_videos;
@@ -340,15 +351,17 @@ def _migrate_geo_douyin_videos_sqlite(conn) -> None:
 
 def _migrate_geo_douyin_links_sqlite(conn) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(geo_douyin_links)").fetchall()}
-    expected = {"id", "task_id", "title", "url", "answer", "status", "created_at", "updated_at"}
+    expected = {"id", "task_id", "question_text", "title", "url", "answer", "status", "created_at", "updated_at"}
     if cols == expected:
         return
+    q_expr = "question_text" if "question_text" in cols else "''"
     answer_expr = "answer" if "answer" in cols else "''"
     conn.executescript(
         f"""
         CREATE TABLE geo_douyin_links_new (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL,
+            question_text TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL DEFAULT '',
             url TEXT NOT NULL,
             answer TEXT NOT NULL DEFAULT '',
@@ -357,8 +370,8 @@ def _migrate_geo_douyin_links_sqlite(conn) -> None:
             updated_at TEXT NOT NULL,
             UNIQUE(task_id, url)
         );
-        INSERT OR IGNORE INTO geo_douyin_links_new (id, task_id, title, url, answer, status, created_at, updated_at)
-        SELECT id, task_id, title, substr(url, 1, 512), {answer_expr}, status, created_at, updated_at
+        INSERT OR IGNORE INTO geo_douyin_links_new (id, task_id, question_text, title, url, answer, status, created_at, updated_at)
+        SELECT id, task_id, {q_expr}, title, substr(url, 1, 512), {answer_expr}, status, created_at, updated_at
         FROM geo_douyin_links;
         DROP TABLE geo_douyin_links;
         ALTER TABLE geo_douyin_links_new RENAME TO geo_douyin_links;
@@ -582,6 +595,7 @@ def _init_db_once() -> None:
                     CREATE TABLE IF NOT EXISTS geo_douyin_links (
                         id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
                         task_id VARCHAR(128) NOT NULL COMMENT '提问词对应的唯一任务ID',
+                        question_text VARCHAR(255) NOT NULL DEFAULT '' COMMENT '对应提问词',
                         title VARCHAR(512) NOT NULL DEFAULT '' COMMENT '视频标题',
                         url VARCHAR(512) NOT NULL COMMENT '筛选后的抖音视频链接',
                         answer MEDIUMTEXT NULL COMMENT '豆包回答正文',
@@ -601,6 +615,7 @@ def _init_db_once() -> None:
                         id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
                         link_id BIGINT NOT NULL COMMENT '关联geo_douyin_links.id',
                         task_id VARCHAR(128) NOT NULL COMMENT '提问词对应的唯一任务ID',
+                        question_text VARCHAR(255) NOT NULL DEFAULT '' COMMENT '对应提问词',
                         aweme_id VARCHAR(64) NOT NULL DEFAULT '' COMMENT '抖音视频ID',
                         title VARCHAR(512) NOT NULL DEFAULT '' COMMENT '视频标题',
                         content MEDIUMTEXT NULL COMMENT '发布文案正文',
@@ -812,6 +827,7 @@ def _init_db_once() -> None:
                 CREATE TABLE IF NOT EXISTS geo_douyin_links (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id TEXT NOT NULL,
+                    question_text TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL DEFAULT '',
                     url TEXT NOT NULL,
                     answer TEXT NOT NULL DEFAULT '',
@@ -829,6 +845,7 @@ def _init_db_once() -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     link_id INTEGER NOT NULL,
                     task_id TEXT NOT NULL,
+                    question_text TEXT NOT NULL DEFAULT '',
                     aweme_id TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL DEFAULT '',
                     content TEXT NOT NULL DEFAULT '',

@@ -20,7 +20,7 @@ MISSING_INTENT_KEY = "missing_intent"
 # 首版可调整保护上限：超过上限明确提示拆批，不静默丢弃或截断
 MAX_SAMPLES_PER_RUN = 20
 MAX_UNIQUE_VIDEOS_PER_RUN = 10
-MAX_GROUP_PROMPT_CHARS = 36000
+MAX_GROUP_PROMPT_CHARS = 120000
 MAX_QUESTIONS_PER_RUN = 20
 
 RUN_STATUSES = (
@@ -68,6 +68,7 @@ RAW_PAYLOAD_WHITELIST = frozenset(
         "collect_round",
         "like_count",
         "comment_count",
+        "collect_count",
         "account_name",
         "fans_count",
         "account_vertical",
@@ -350,6 +351,7 @@ class CollectedVideoSample:
     collect_round: str | None = None
     like_count: int | None = None
     comment_count: int | None = None
+    collect_count: int | None = None
     account_name: str | None = None
     fans_count: int | None = None
     account_vertical: str | None = None
@@ -376,6 +378,7 @@ class CollectedVideoSample:
         self.collect_round = _optional_str(self.collect_round, 64)
         self.like_count = _optional_non_negative_int(self.like_count, "like_count")
         self.comment_count = _optional_non_negative_int(self.comment_count, "comment_count")
+        self.collect_count = _optional_non_negative_int(self.collect_count, "collect_count")
         self.account_name = _optional_str(self.account_name, 128)
         self.fans_count = _optional_non_negative_int(self.fans_count, "fans_count")
         self.account_vertical = _optional_str(self.account_vertical, 128)

@@ -22,6 +22,7 @@ ALLOWED_DOUYIN_LINK_STATUSES = ("pending", "fetched", "failed")
 def _hydrate_link_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     out["id"] = int(out["id"])
+    out["question_text"] = out.get("question_text") or ""
     out["title"] = out.get("title") or ""
     out["answer"] = out.get("answer") or ""
     out["created_at"] = _format_dt(out.get("created_at"))
@@ -35,6 +36,7 @@ def _hydrate_video_row(row: dict[str, Any]) -> dict[str, Any]:
     out["link_id"] = int(out["link_id"])
     for text_key in (
         "task_id",
+        "question_text",
         "aweme_id",
         "title",
         "content",
@@ -57,8 +59,9 @@ def save_douyin_links(
     task_id: str,
     links: list[dict[str, Any]],
     answer: str = "",
+    question_text: str = "",
 ) -> list[dict[str, Any]]:
-    """按 (task_id, url) 幂等写入抖音视频链接与豆包回答正文，返回本批落库记录。"""
+    """按 (task_id, url) 幂等写入抖音视频链接、提问词与豆包回答正文，返回本批落库记录。"""
     clean_tid = str(task_id or "").strip()[:128]
     if not clean_tid:
         raise ValueError("task_id 不能为空")
@@ -68,13 +71,15 @@ def save_douyin_links(
     init_db()
     now = _now_str()
     clean_answer = str(answer or "").strip()
+    clean_question = str(question_text or "").strip()[:255]
     if _use_mysql():
         sql = _sql(
             """
             INSERT INTO geo_douyin_links (
-                task_id, title, url, answer, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                task_id, question_text, title, url, answer, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
             ON DUPLICATE KEY UPDATE
+                question_text = IF(VALUES(question_text) != '', VALUES(question_text), question_text),
                 title = IF(VALUES(title) != '', VALUES(title), title),
                 answer = IF(VALUES(answer) != '', VALUES(answer), answer),
                 updated_at = VALUES(updated_at)
@@ -84,9 +89,10 @@ def save_douyin_links(
         sql = _sql(
             """
             INSERT INTO geo_douyin_links (
-                task_id, title, url, answer, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                task_id, question_text, title, url, answer, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
             ON CONFLICT(task_id, url) DO UPDATE SET
+                question_text = CASE WHEN excluded.question_text != '' THEN excluded.question_text ELSE geo_douyin_links.question_text END,
                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE geo_douyin_links.title END,
                 answer = CASE WHEN excluded.answer != '' THEN excluded.answer ELSE geo_douyin_links.answer END,
                 updated_at = excluded.updated_at
@@ -104,6 +110,7 @@ def save_douyin_links(
             urls.append(url)
             params = (
                 clean_tid,
+                clean_question,
                 str(item.get("title") or "").strip()[:512],
                 url,
                 clean_answer,
@@ -121,7 +128,7 @@ def save_douyin_links(
     placeholders = ", ".join("?" for _ in urls)
     rows = _fetch_all(
         f"""
-        SELECT id, task_id, title, url, answer, status, created_at, updated_at
+        SELECT id, task_id, question_text, title, url, answer, status, created_at, updated_at
         FROM geo_douyin_links
         WHERE task_id = ? AND url IN ({placeholders})
         ORDER BY id ASC
@@ -173,7 +180,7 @@ def list_douyin_links(
     safe_offset = max(0, int(offset))
     rows = _fetch_all(
         f"""
-        SELECT id, task_id, title, url, answer, status, created_at, updated_at
+        SELECT id, task_id, question_text, title, url, answer, status, created_at, updated_at
         FROM geo_douyin_links
         {where_sql}
         ORDER BY id ASC
@@ -190,8 +197,9 @@ def save_douyin_video(
     task_id: str,
     stats: dict[str, Any],
     media_ref: str = "",
+    question_text: str = "",
 ) -> dict[str, Any]:
-    """将同事 B 返回的全部视频字段与本地 MP4 引用按 link_id 幂等存入 geo_douyin_videos。"""
+    """将同事 B 返回的视频字段、提问词与本地 MP4 引用按 link_id 幂等存入 geo_douyin_videos。"""
     init_db()
     now = _now_str()
 
@@ -206,6 +214,7 @@ def save_douyin_video(
     params = (
         int(link_id),
         str(task_id or "").strip()[:128],
+        str(question_text or "").strip()[:255],
         str(stats.get("aweme_id") or "").strip()[:64],
         str(stats.get("title") or "").strip()[:512],
         str(stats.get("content") or "").strip(),
@@ -225,12 +234,13 @@ def save_douyin_video(
     if _use_mysql():
         sql = """
             INSERT INTO geo_douyin_videos (
-                link_id, task_id, aweme_id, title, content, author_name, publish_time,
+                link_id, task_id, question_text, aweme_id, title, content, author_name, publish_time,
                 like_count, comment_count, collect_count, share_count, duration_ms,
                 video_url, media_ref, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 task_id = VALUES(task_id),
+                question_text = IF(VALUES(question_text) != '', VALUES(question_text), question_text),
                 aweme_id = VALUES(aweme_id),
                 title = VALUES(title),
                 content = VALUES(content),
@@ -248,12 +258,13 @@ def save_douyin_video(
     else:
         sql = """
             INSERT INTO geo_douyin_videos (
-                link_id, task_id, aweme_id, title, content, author_name, publish_time,
+                link_id, task_id, question_text, aweme_id, title, content, author_name, publish_time,
                 like_count, comment_count, collect_count, share_count, duration_ms,
                 video_url, media_ref, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(link_id) DO UPDATE SET
                 task_id = excluded.task_id,
+                question_text = CASE WHEN excluded.question_text != '' THEN excluded.question_text ELSE geo_douyin_videos.question_text END,
                 aweme_id = excluded.aweme_id,
                 title = excluded.title,
                 content = excluded.content,
@@ -271,7 +282,7 @@ def save_douyin_video(
     _execute(sql, params)
     row = _fetch_one(
         """
-        SELECT id, link_id, task_id, aweme_id, title, content, author_name, publish_time,
+        SELECT id, link_id, task_id, question_text, aweme_id, title, content, author_name, publish_time,
                like_count, comment_count, collect_count, share_count, duration_ms,
                video_url, media_ref, created_at, updated_at
         FROM geo_douyin_videos
@@ -317,7 +328,7 @@ def list_douyin_videos(
     safe_offset = max(0, int(offset))
     rows = _fetch_all(
         f"""
-        SELECT id, link_id, task_id, aweme_id, title, content, author_name, publish_time,
+        SELECT id, link_id, task_id, question_text, aweme_id, title, content, author_name, publish_time,
                like_count, comment_count, collect_count, share_count, duration_ms,
                video_url, media_ref, created_at, updated_at
         FROM geo_douyin_videos

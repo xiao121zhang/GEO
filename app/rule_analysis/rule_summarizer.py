@@ -25,8 +25,43 @@ from .video_analyzer import collect_referenced_evidence_ids, select_evidence_for
 logger = logging.getLogger(__name__)
 ALLOWED_COMMON_DIMENSIONS = ("title", "script_structure", "proof_credibility", "visual_subtitle", "production_style")
 ALLOWED_VERDICTS = ("support", "counterexample", "unknown")
+ALLOWED_SECTIONS = ("标题", "开场", "正文", "论证", "画面", "结尾", "时长", "全局")
 VISUAL = ("visual:description", "visual:element", "visual:ocr", "visual:overlay")
 SUBTITLE = ("visual:ocr", "visual:overlay")
+_RELAXED_TEMPORAL_DIMENSIONS = ("script_structure", "proof_credibility")
+
+
+def _default_section(rule: dict[str, Any]) -> str:
+    sec = str(rule.get("section") or "").strip()
+    if sec in ALLOWED_SECTIONS:
+        return sec
+    dim = rule.get("dimension")
+    temporal = rule.get("temporal_scope")
+    if dim == "title" or rule.get("evidence_scope") == "title":
+        return "标题"
+    if rule.get("evidence_scope") == "metadata":
+        return "时长"
+    if temporal == "opening":
+        return "开场"
+    if temporal == "ending":
+        return "结尾"
+    if dim == "proof_credibility":
+        return "论证"
+    if dim == "visual_subtitle":
+        return "画面"
+    if temporal == "body" or dim == "script_structure":
+        return "正文"
+    return "全局"
+
+
+def _default_rule_name(rule: dict[str, Any], *, is_dynamic: bool = False) -> str:
+    name = str(rule.get("rule_name") or "").strip()
+    if name:
+        return name[:20]
+    if is_dynamic and _text(rule.get("feature_name")):
+        return str(rule["feature_name"]).strip()[:20]
+    raw_rule = str(rule.get("rule") or "").strip()
+    return raw_rule[:14] + ("…" if len(raw_rule) > 14 else "")
 
 
 def _latest_valid_value(associations: list[dict[str, Any]], field: str) -> Any:
@@ -40,7 +75,7 @@ def _latest_valid_value(associations: list[dict[str, Any]], field: str) -> Any:
 
 def compute_external_stats(unique_video_entries: list[dict[str, Any]]) -> dict[str, Any]:
     """每个指标独立取最近有效快照，不用零填充缺失值。"""
-    fields = ("duration_sec", "like_count", "comment_count", "fans_count", "account_vertical")
+    fields = ("duration_sec", "like_count", "comment_count", "collect_count", "fans_count", "account_vertical")
     total = len(unique_video_entries)
     stats = {"unique_video_count": total, "missing_fields": [], "note": "外部变量仅作样本分布参考，不解释为平台收录原因。"}
     for field in fields:
@@ -73,9 +108,10 @@ def _build_group_context(*, question_type: str, intent: str, questions: list[Que
         features = profile.get("features") or {}
         summary = profile.get("evidence_summary") or {}
         facts = features.get("facts") or summary.get("facts") or {}
+        per_video_budget = max(60, min(120, 320 // max(1, len(unique_videos))))
         selected, meta = select_evidence_for_prompt(
             summary.get("evidence_index") or [], duration_sec=facts.get("duration_sec") or 0,
-            max_items=120, pinned_ids=collect_referenced_evidence_ids(features),
+            max_items=per_video_budget, pinned_ids=collect_referenced_evidence_ids(features),
         )
         associations = entry.get("associations") or []
         titles = {}
@@ -211,30 +247,52 @@ def _time_matches(ev, facts, rule):
         return False
     start, end = ev.get("start_sec"), ev.get("end_sec")
     duration = facts.get("duration_sec") or math.inf
-    if not all(type(t) in (int, float) and math.isfinite(t) for t in (start, end)) or not 0 <= start <= end <= duration:
+    if not all(type(t) in (int, float) and math.isfinite(t) for t in (start, end)) or not 0 <= start <= end <= (duration + 0.5):
         return False
+    end_clamped = min(end, duration) if math.isfinite(duration) else end
     temporal = rule["temporal_scope"]
     window = rule.get("time_window_sec")
+    dim = rule.get("dimension")
     if temporal == "not_applicable" or (temporal in ("ending", "body") and not math.isfinite(duration)):
         return False
     lo, hi = {"opening": (0, min(5, duration)), "ending": (max(0, duration - 5), duration),
               "body": (5, duration - 5), "global": (0, duration)}[temporal]
     if window:
         lo, hi = max(lo, window[0]), min(hi, window[1])
-    match = re.search(r"前\s*([35三五])\s*(?:秒|s)", rule.get("rule", ""), re.I)
+    match = re.search(r"前\s*([35三五])\s*(?:秒|s)", rule.get("rule", ""), re.I) if temporal == "opening" else None
     if match:
         hi = min(hi, 3 if match[1] in "3三" else 5)
-    if not lo <= start <= end <= hi or hi <= lo:
-        return False
-    if audio and (start == end or start + (ev.get("span_sec") or 0) > hi + 1e-6):
-        return False
-    # 全局规则只核验所引证据，局部规则还要核验整个声明窗口。
-    if temporal == "global" and not window and not match:
-        lo, hi = start, end
+    strict_window = bool(window or match)
+    relaxed_narrative = (dim in _RELAXED_TEMPORAL_DIMENSIONS) and not strict_window
+
+    if relaxed_narrative and temporal in ("opening", "body", "ending"):
+        if temporal == "body":
+            if duration <= 15:
+                in_range = True
+            else:
+                in_range = (end_clamped > lo and start < hi) and (hi > lo)
+        elif temporal == "opening":
+            in_range = (start <= 12 and end_clamped <= min(20, duration) + 0.5)
+        else:  # ending
+            tail_start = max(0, duration - 20)
+            in_range = (end_clamped >= max(0, duration - 5) and start >= tail_start)
+        if not in_range:
+            return False
+        if audio and start == end:
+            return False
+        check_lo, check_hi = start, end_clamped
+    else:
+        if not lo <= start <= end_clamped <= hi or hi <= lo:
+            return False
+        if audio and (start == end or start + (ev.get("span_sec") or 0) > hi + 1e-6):
+            return False
+        # 全局规则只核验所引证据，局部规则还要核验整个声明窗口。
+        check_lo, check_hi = (start, end_clamped) if (temporal == "global" and not strict_window) else (lo, hi)
+
     for gap in gaps:
         left = gap.get("start_sec", gap.get("start", 0))
         right = gap.get("end_sec", gap.get("end", duration))
-        if left <= lo < right or lo < left < hi:
+        if left <= check_lo < right or check_lo < left < check_hi:
             return False
     return True
 
@@ -314,6 +372,9 @@ def verify_and_score_rules(raw_rules: list[dict[str, Any]], *, video_lookup: dic
             display += f"，另 {uncertain} 相关性未知"
         item = {k: rule.get(k) for k in ("dimension", "rule", "actionable_suggestion", "applicable_condition",
                                          "evidence_scope", "temporal_scope", "time_window_sec")}
+        item["rule_name"] = _default_rule_name(rule, is_dynamic=is_dynamic)
+        item["section"] = _default_section(rule)
+        item["shooting_requirement"] = str(rule.get("shooting_requirement") or "").strip()
         item.update(support_videos=buckets["support"], counterexamples=buckets["counterexample"], unknown_videos=buckets["unknown"],
                     stats=dict(support_count=s, counterexample_count=c, unknown_count=u, decidable_count=s + c,
                                unknown_relevance_video_count=uncertain, valid_video_count=len(eligible),

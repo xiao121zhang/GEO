@@ -56,6 +56,7 @@ _RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 # 进程内按 workspace_task_id 追踪最近一次采集批次状态，解决“已回调但无抖音链接”与“超时未回调”前端不可见问题
 _CRAWL_JOB_STATES: dict[str, dict[str, Any]] = {}
 _SUB_TASK_TO_WORKSPACE: dict[str, str] = {}
+_SUB_TASK_TO_PROMPT: dict[str, str] = {}
 _MAX_TRACKED_JOBS = 200
 
 
@@ -77,6 +78,8 @@ def _record_crawl_submit(workspace_task_id: str, batch_id: str, task_list: list[
     for item in task_list:
         sub_id = item["taskId"]
         _SUB_TASK_TO_WORKSPACE[sub_id] = ws_key
+        if item.get("prompt"):
+            _SUB_TASK_TO_PROMPT[sub_id] = str(item["prompt"]).strip()[:255]
         sub_states[sub_id] = {
             "task_id": sub_id,
             "prompt": item["prompt"],
@@ -539,7 +542,7 @@ async def api_submit_doubao_crawl_task(request: Request, user: CurrentUser) -> J
             error_type=type(exc).__name__,
             duration_ms=timer.elapsed_ms(),
         )
-        return json_resp({"ok": False, "error": f"调用同事 A 采集接口失败: {exc}", "code": "crawler_upstream_error"}, 502)
+        return json_resp({"ok": False, "error": f"提交豆包采集任务失败: {exc}", "code": "crawler_upstream_error"}, 502)
 
     if res["upstream_ok"]:
         _record_crawl_submit(
@@ -644,7 +647,7 @@ async def api_doubao_crawler_callback(request: Request) -> JSONResponse:
         _record_crawl_callback(
             task_id=task_id,
             status=status,
-            reason=reason or f"同事 A 返回状态 {status}",
+            reason=reason or f"豆包采集返回状态 {status}",
             total_references=len(raw_refs),
             saved_count=0,
             filtered_out_count=len(raw_refs),
@@ -687,7 +690,38 @@ async def api_doubao_crawler_callback(request: Request) -> JSONResponse:
         )
 
     answer_text = str(body.get("answer") or "").strip()
-    saved = await asyncio.to_thread(save_douyin_links, task_id=task_id, links=douyin_items, answer=answer_text)
+    question_text = str(body.get("prompt") or body.get("question_text") or body.get("question") or "").strip()[:255]
+    if not question_text:
+        question_text = _SUB_TASK_TO_PROMPT.get(task_id, "")
+    if not question_text and "__q_" in task_id:
+        ws_tid = task_id.split("__q_", 1)[0]
+        try:
+            from app.core.storage.connection import _fetch_all as _db_fetch_all, _parse_json_field
+            qrows = await asyncio.to_thread(
+                _db_fetch_all,
+                "SELECT question_text FROM geo_questions WHERE task_id = ?",
+                (ws_tid,),
+            )
+            for qr in qrows:
+                raw_q = qr.get("question_text")
+                q_list = _parse_json_field(raw_q, []) if isinstance(raw_q, str) and raw_q.strip().startswith("[") else ([raw_q] if raw_q else [])
+                for cand in q_list:
+                    cand_text = str(cand or "").strip()
+                    if cand_text and build_crawler_sub_task_id(ws_tid, cand_text) == task_id:
+                        question_text = cand_text[:255]
+                        break
+                if question_text:
+                    break
+        except Exception:
+            pass
+
+    saved = await asyncio.to_thread(
+        save_douyin_links,
+        task_id=task_id,
+        links=douyin_items,
+        answer=answer_text,
+        question_text=question_text,
+    )
     auto_fetch_triggered = _schedule_auto_fetch_from_b([int(item["id"]) for item in saved], task_id=task_id)
     _record_crawl_callback(
         task_id=task_id,
@@ -936,6 +970,7 @@ async def fetch_douyin_links_from_b_async(
                     task_id=row_tid,
                     stats=stats,
                     media_ref=media_ref,
+                    question_text=str(row.get("question_text") or ""),
                 )
                 await asyncio.to_thread(update_douyin_link_status, link_id, "fetched")
                 return (
@@ -1078,27 +1113,27 @@ def _build_crawler_status_payload(ws_key: str) -> dict[str, Any]:
 
     if fetching_b > 0 or job.get("b_fetching"):
         overall = "fetching_b"
-        message = f"已收到 {total_saved} 条抖音回调链接，后台正在自动拉取同事 B 视频数据并下载 MP4…"
+        message = f"已筛选出 {total_saved} 条抖音视频链接，正在获取视频数据与素材…"
     elif waiting_a > 0:
         if elapsed_sec >= timeout_sec:
             overall = "timed_out"
-            message = f"已等待 {elapsed_sec} 秒（超过 {timeout_sec // 60} 分钟）仍未收到同事 A 回调，请查看日志 [采集链路] 或联系爬虫侧排查"
+            message = f"已等待 {elapsed_sec} 秒（超过 {timeout_sec // 60} 分钟）暂未收到采集结果，请稍后点击「刷新结果」或重新采集"
         else:
             overall = "waiting_callback"
-            message = f"已发送给同事 A（dispatchPriority=1），已等待 {elapsed_sec} 秒（预计 2 分钟内回调）…"
+            message = f"采集任务已提交，正在等待豆包检索结果返回，已等待 {elapsed_sec} 秒（预计 2 分钟内）…"
     elif done_cnt > 0:
         overall = "completed" if failed_b == 0 and failed_a == 0 else "partial"
-        message = f"本批采集已完成（成功 {done_cnt} 组）"
+        message = f"本批视频采集已完成（成功 {done_cnt} 组）"
     elif empty_a > 0 and failed_a == 0:
         overall = "callback_empty"
-        message = f"同事 A 已回调（共返回 {total_refs} 条参考链接），但本次豆包回答未引用抖音视频链接，可调整提问词或重新采集"
+        message = f"豆包检索已完成（共返回 {total_refs} 条参考链接），但本次回答未引用抖音视频，可调整提问词后重新采集"
     elif failed_a > 0:
         reasons = [s.get("reason") for s in sub_list if s.get("reason")]
         overall = "callback_failed"
-        message = f"同事 A 回调返回失败：{reasons[0] if reasons else '未知原因'}"
+        message = f"豆包采集返回异常：{reasons[0] if reasons else '未知原因'}"
     elif failed_b > 0:
         overall = "failed"
-        message = "同事 B 拉取视频数据或下载 MP4 失败，可点击「手动重试未完成项」"
+        message = "部分视频数据或素材获取失败，可点击「重试未完成项」"
     else:
         overall = "idle"
         message = ""

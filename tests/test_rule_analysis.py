@@ -677,3 +677,76 @@ def test_openapi_json_is_valid_and_contains_rule_analysis_paths():
     spec = json.loads((config.ROOT_DIR / "openapi.json").read_text(encoding="utf-8"))
     for path in ("/api/rule-analysis/runs", "/api/rule-analysis/runs/{run_id}", "/api/rule-analysis/latest"):
         assert path in spec["paths"]
+
+
+def test_relaxed_narrative_asr_and_structured_rule_fields():
+    videos = _videos(2)
+    for v in videos:
+        v["associations"][0]["collect_count"] = 88
+        v["profile"]["evidence_summary"]["evidence_index"].append(
+            dict(evidence_id="E003", source="asr", start_sec=85, end_sec=100, text="结尾总结与选购建议")
+        )
+    _, lookup = _build_group_context(question_type="generic", intent="选购", questions=[], unique_videos=videos)
+
+    # 1. script_structure 在 opening/body/ending 下，不硬写前3秒时，15秒粗粒度 ASR 可正常通过核验
+    opening_rule = _rule(
+        2,
+        dimension="script_structure",
+        rule_name="开场先抛核心痛点",
+        section="开场",
+        rule="开场应优先抛出用户核心痛点并直给结论",
+        actionable_suggestion="第一句点出核心对比问题",
+        shooting_requirement="配合大字痛点标题卡",
+        evidence_scope="audio",
+        temporal_scope="opening",
+        time_window_sec=None,
+    )
+    for j in opening_rule["video_judgments"]:
+        j["evidence_refs"] = ["E002"]
+
+    body_proof_rule = _rule(
+        2,
+        dimension="proof_credibility",
+        rule_name="实测数据对比论证",
+        section="论证",
+        rule="正文论证需结合实测口播与画面对比",
+        evidence_scope="multimodal",
+        temporal_scope="body",
+        time_window_sec=None,
+    )
+    for j in body_proof_rule["video_judgments"]:
+        j["evidence_refs"] = ["E001", "E002"]  # E001(0-2)不重叠body(5-95)，需测试主体画面
+
+    ending_rule = _rule(
+        2,
+        dimension="script_structure",
+        rule_name="结尾分层人群推荐",
+        section="结尾",
+        rule="结尾应按预算或人群分层给出明确选购结论",
+        evidence_scope="audio",
+        temporal_scope="ending",
+        time_window_sec=None,
+    )
+    for j in ending_rule["video_judgments"]:
+        j["evidence_refs"] = ["E003"]
+
+    accepted, filtered = verify_and_score_rules(
+        [opening_rule, body_proof_rule, ending_rule],
+        video_lookup=lookup,
+        failed_video_count=0,
+    )
+    assert len(accepted) == 2
+    assert filtered == 1
+    assert accepted[0]["rule_name"] == "开场先抛核心痛点"
+    assert accepted[0]["section"] == "开场"
+    assert accepted[0]["shooting_requirement"] == "配合大字痛点标题卡"
+    assert accepted[1]["section"] == "结尾"
+
+    # 2. 明确宣称“前3秒”时，15秒 ASR 仍然被严格拦截
+    strict_opening = dict(opening_rule, rule="前3秒必须直给痛点结论")
+    strict_acc, _ = verify_and_score_rules([strict_opening], video_lookup=lookup, failed_video_count=0)
+    assert strict_acc == []
+
+    # 3. collect_count 纳入外部统计
+    ext = compute_external_stats(videos)
+    assert ext["collect_count"] == {"valid_count": 2, "min": 88.0, "max": 88.0, "median": 88.0}

@@ -86,7 +86,7 @@ def test_crawler_callback_no_key_and_optional_key_auth(isolated_env: Path, monke
     body1 = r_open.json()
     assert body1["saved_count"] == 2
     assert body1["filtered_out_count"] == 3
-    assert set(body1["links"][0].keys()) == {"id", "task_id", "title", "url", "answer", "status", "created_at", "updated_at"}
+    assert set(body1["links"][0].keys()) == {"id", "task_id", "question_text", "title", "url", "answer", "status", "created_at", "updated_at"}
     assert body1["links"][0]["answer"] == "豆包回答内容..."
 
     # 重试回调幂等不重复
@@ -229,13 +229,14 @@ def test_fetch_douyin_links_from_b_and_download_mp4(isolated_env: Path, monkeypa
     # 3. 通过统一查询接口核对 geo_douyin_links 与 geo_douyin_videos
     pulled = client.get("/api/crawler/results?task_id=sub-b-001&link_status=fetched").json()
     assert pulled["links_total"] == 1
-    assert set(pulled["links"][0].keys()) == {"id", "task_id", "title", "url", "answer", "status", "created_at", "updated_at"}
+    assert set(pulled["links"][0].keys()) == {"id", "task_id", "question_text", "title", "url", "answer", "status", "created_at", "updated_at"}
     assert pulled["videos_total"] == 1
     vrow = pulled["videos"][0]
     assert set(vrow.keys()) == {
         "id",
         "link_id",
         "task_id",
+        "question_text",
         "aweme_id",
         "title",
         "content",
